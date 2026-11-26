@@ -128,7 +128,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-qwen35 os-check os-iso os-run isa-check train train-check check-all export-check clean
+.PHONY: all inference test-math check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check clean
 
 all: inference $(TEST) os train
 
@@ -222,6 +222,13 @@ endif
 .PHONY: need-isa
 need-isa:
 	@test "$(AVX1)" = 1 -o "$(SSE2)" = 1 || { echo "isa-check needs AVX1=1 or SSE2=1 (it scans the AVX1 / SSE2 binaries)" >&2; exit 2; }
+
+# One ISO with a GRUB menu: Qwen3-0.6B (default kernel) and Qwen3.5-2B (qwen35 kernel); needs a 4G+ VM
+MODEL2  ?= models/qwen35-2b-q8_0-v3.asmbin
+os-iso-dual:
+	$(MAKE) os
+	$(MAKE) os-qwen35
+	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2=$(MODEL2) bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf models/qwen3-0.6b-q8_0.asmbin $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
