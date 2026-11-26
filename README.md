@@ -101,7 +101,7 @@ make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phas
 ```
 
 - **01 · Qwen3 Inference (`15.1 KB`):** `python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin --scale-dtype fp16 && ./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --chat -t 16` → [01-qwen3-inference/README.md](01-qwen3-inference/README.md)
-- **02 · Bare-Metal OS (`27.2 KB`):** `make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16` *(or `make os-iso` for BIOS+UEFI ISO)* → [02-baremetal-os/README.md](02-baremetal-os/README.md)
+- **02 · Bare-Metal OS (`27.2 KB`):** `make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16` *(or `make os-iso` for BIOS+UEFI ISO; Qwen3.5-2B runs on a separate kernel, `make os-qwen35`)* → [02-baremetal-os/README.md](02-baremetal-os/README.md)
   - **USB boot:** there is no prebuilt ISO to download - build it with `make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin` (needs the `grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso` packages from the 02 README). It produces a hybrid BIOS+UEFI ISO at `build/asm-llm-os.iso` (~661 MiB); write that file to a USB stick (e.g. `dd`, Rufus, or balenaEtcher) and boot the machine from USB. Full steps: `02-baremetal-os/README.md`, Option B.
 - **03 · Mini-GPT Trainer (`33.9 KB`):** `./build/asm-gpt-train --data data/tinyshakespeare.txt --steps 400 --seq 128 -t 16 --save checkpoints/shakespeare.ckpt` → [03-minigpt-train/README.md](03-minigpt-train/README.md)
 - **04 · Ring `-1` Kernel Surgeon (`75.4 KB`):** `cd 04-ring1-kernel-surgeon && make hv && python3 verifier/kvm_verifier.py --selftest` → [04-ring1-kernel-surgeon/README.md](04-ring1-kernel-surgeon/README.md)
