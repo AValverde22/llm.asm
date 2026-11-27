@@ -36,6 +36,8 @@ extern model_init
 extern g_model_err
 extern model_free
 extern transformer_forward
+extern transformer_prefill
+extern g_prefill_batch
 
 ; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
 %if AVX1
@@ -309,8 +311,17 @@ _start:
     lea     rsi, [rel flg_pretok]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_nobatch
     mov     qword [rel g_tok_pretok], 1
+    jmp     .arg_next
+
+.chk_nobatch:
+    mov     rdi, r14
+    lea     rsi, [rel flg_nobatch]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     dword [rel g_prefill_batch], 1   ; per token
     jmp     .arg_next
 
 .chk_help:
@@ -661,6 +672,18 @@ run_tokens:
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
+    ; --dump-all-logits needs logits at every position: token by token
+    cmp     qword [rel dump_all_fd], 0
+    jge     .prefill_lp
+    ; Batched prefill (chunks of g_prefill_batch tokens, bit-identical to the
+    ; per-token path); logits of the last prompt token in CTX_BUF_LOGITS.
+    mov     rdi, r14
+    mov     rsi, r12
+    mov     rdx, r13
+    call    transformer_prefill
+    mov     rbx, r12                    ; i = n_prompt
+    add     r13, r12                    ; pos = g_chat_pos + n_prompt
+    jmp     .prefill_done
 .prefill_lp:
     cmp     rbx, r12
     jae     .prefill_done
@@ -1049,6 +1072,7 @@ flg_dump_all:   db "--dump-all-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_pretok:     db "--pretok", 0
+flg_nobatch:    db "--no-batch", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1110,7 +1134,8 @@ msg_usage:
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
-    db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10, 0
+    db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
+    db "  --no-batch           Prefill token by token (default: batches of 32)", 10, 0
 
 section .bss
 alignb 8
