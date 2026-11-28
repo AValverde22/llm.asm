@@ -1459,8 +1459,25 @@ print_boot_banner:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
     call    print_model_name
-    mov     edi, 1
+    ; weight type: Q8_0 (v1/v2); v4: Q4_0 (all projections Q4, embedding Q8),
+    ; Q4_0-mix (some projections Q8), Q4_0-all (embedding / LM head Q4 too)
     lea     rsi, [rel ban_q8]
+%ifndef QWEN35
+    lea     rax, [rel g_ctx]
+    mov     ecx, [rax + CTX_Q4_LAYERS]
+    test    ecx, ecx
+    jz      .quant_str
+    lea     rsi, [rel ban_q4]
+    cmp     ecx, Q4C_ALL
+    je      .quant_emb
+    lea     rsi, [rel ban_q4_mix]       ; some projections kept Q8_0
+.quant_emb:
+    cmp     dword [rax + CTX_Q4_EMBED], 0
+    je      .quant_str
+    lea     rsi, [rel ban_q4_all]       ; embedding / LM head Q4_0 too
+.quant_str:
+%endif
+    mov     edi, 1
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -1507,7 +1524,7 @@ print_boot_banner:
 ; ----------------------------------------------------------------------------
 ; print_model_name â€” emit "Qwen3-<size>B" from the loaded .asmbin header.
 ; .asmbin has no GGUF general.name / general.size_label, so the size label is
-; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
+; computed from vocab, dim, n_layers, head/KV dims and the Qwen3 layout
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
 ; ----------------------------------------------------------------------------
 print_model_name:
@@ -2016,6 +2033,11 @@ ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
 ban_qwen3:      db "Qwen3-", 0
 ban_q8:         db " Q8_0 (", 0
+%ifndef QWEN35
+ban_q4:         db " Q4_0 (", 0
+ban_q4_mix:     db " Q4_0-mix (", 0
+ban_q4_all:     db " Q4_0-all (", 0
+%endif
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
