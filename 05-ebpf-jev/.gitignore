@@ -1,3 +1,6 @@
+!ml/out/ebpf_jev_model.bin
+!ml/out/ebpf_jev_gbdt.bin
+!ml/out/stateless_mlp.bin
 bpf/*.o
 src/jev.skel.h
 src/warden
