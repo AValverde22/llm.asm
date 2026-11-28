@@ -110,6 +110,9 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
