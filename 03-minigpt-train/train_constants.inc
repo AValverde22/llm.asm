@@ -138,8 +138,7 @@
 %define TRN_LOFF_WUP        584             ; u64 (= 2*D + 4*D*D + FF*D)
 %define TRN_LOFF_WDOWN      592             ; u64 (= 2*D + 4*D*D + 2*FF*D)
 
-; Dataset mmap & train/val encoded token arrays
-%define TRN_DATA_MMAP       600             ; void*
+; Encoded dataset and its train/validation split
 %define TRN_DATA_SIZE       608             ; u64 (raw file bytes)
 %define TRN_TOK_IDS         616             ; u8* (encoded dataset, same len as DATA_SIZE)
 %define TRN_TRAIN_LEN       624             ; u64 (90% split)

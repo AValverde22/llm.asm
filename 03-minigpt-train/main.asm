@@ -789,7 +789,6 @@ load_dataset:
     test    r15, r15
     js      .err
 
-    mov     [rbx + TRN_DATA_MMAP], r15
     mov     [rbx + TRN_DATA_SIZE], r14
 
     test    r12d, r12d
@@ -845,7 +844,7 @@ load_dataset:
     mov     rdi, r14
     call    sys_mmap_anon
     test    rax, rax
-    js      .err
+    js      .release_source
     mov     [rbx + TRN_TOK_IDS], rax
 
     xor     rcx, rcx
@@ -875,6 +874,12 @@ load_dataset:
     mov     [rbx + TRN_VAL_LEN], rcx
 
     xor     eax, eax
+.release_source:
+    mov     r12, rax                    ; preserve import result across munmap
+    mov     rdi, r15
+    mov     rsi, r14
+    call    sys_munmap
+    mov     rax, r12
     jmp     .ret
 .err_close:
     mov     rdi, r13
