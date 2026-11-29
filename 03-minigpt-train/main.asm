@@ -236,8 +236,10 @@ _start:
     jmp     .arg_lp
 
 .args_done:
-    ; Kernels need D, head_dim and FF on a 16-float boundary, and H dividing D
+    ; Kernels need D, head_dim and FF on a positive 16-float boundary, and H dividing D
     mov     rax, [rbp + TRN_DIM]
+    test    rax, rax
+    jz      .err_shape
     test    al, 15
     jnz     .err_shape
     mov     rcx, [rbp + TRN_HEADS]
@@ -250,6 +252,8 @@ _start:
     test    al, 15
     jnz     .err_shape
     mov     rax, [rbp + TRN_HIDDEN]
+    test    rax, rax
+    jz      .err_shape
     test    al, 15
     jnz     .err_shape
 

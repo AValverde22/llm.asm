@@ -43,7 +43,7 @@ particular reference implementation drops sharply.
 Self-contained: builds the dump itself by invoking the trainer.
 
 ```bash
-python3 scripts/verify_train_np.py \
+python3 scripts/verify-train-np/verify_train_np.py \
     --bin build/asm-gpt-train \
     --data data/tinyshakespeare.txt
 ```
@@ -51,7 +51,7 @@ python3 scripts/verify_train_np.py \
 Verify an already-produced dump directory (no trainer invocation):
 
 ```bash
-python3 scripts/verify_train_np.py --dump-dir /tmp/mydump
+python3 scripts/verify-train-np/verify_train_np.py --dump-dir /tmp/mydump
 ```
 
 All trainer options mirror `verify_train_ref.py` (`--layers --dim --heads
@@ -120,7 +120,7 @@ directory, copies it to a temp dir, adds `1e-2` to the first 64 float32 values o
 `step0_grads.bin`, and re-runs the harness (the original dump is never touched):
 
 ```
-$ python _negative_test.py /tmp/mydump        # any --dump-debug output
+$ python3 scripts/verify-train-np/_negative_test.py /tmp/mydump        # any --dump-debug output
 ```
 
 Output on this machine:

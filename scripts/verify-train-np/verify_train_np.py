@@ -57,15 +57,15 @@ PATHS
 
 USAGE
     # 1. point at the freshly built binary; this script runs it for you
-    python scripts/verify_train_np.py --bin build/asm-gpt-train \
-           --data data/tinyshakespeare.txt
+    python3 scripts/verify-train-np/verify_train_np.py --bin build/asm-gpt-train \
+            --data data/tinyshakespeare.txt
 
     # 2. or verify an already-produced dump directory (offline)
-    python scripts/verify_train_np.py --dump-dir /tmp/np_verify/run1
+    python3 scripts/verify-train-np/verify_train_np.py --dump-dir /tmp/np_verify/run1
 
     # 3. quick pass with a shorter run
-    python scripts/verify_train_np.py --bin build/asm-gpt-train \
-           --data data/tinyshakespeare.txt --steps 10 --keep-dump
+    python3 scripts/verify-train-np/verify_train_np.py --bin build/asm-gpt-train \
+            --data data/tinyshakespeare.txt --steps 10 --keep-dump
 
     Exit code: 0 = all gates PASS, 1 = a gate FAILED, 2 = usage/IO error.
 """
@@ -84,9 +84,11 @@ import numpy as np
 # --------------------------------------------------------------------------
 _HERE = Path(__file__).resolve()
 
-# Expect to live at <repo>/scripts/verify_train_np.py. Fall back to the
-# containing directory so the file also works when copied elsewhere.
-REPO_ROOT = _HERE.parent.parent if _HERE.parent.name == "scripts" else _HERE.parent
+# Locate repository root (works from scripts/verify-train-np/ or scripts/).
+REPO_ROOT = next(
+    (p for p in _HERE.parents if (p / "Makefile").is_file()),
+    _HERE.parents[2] if len(_HERE.parents) > 2 else _HERE.parent,
+)
 
 F32 = np.float32
 F64 = np.float64
