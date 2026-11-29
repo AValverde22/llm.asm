@@ -912,12 +912,10 @@ sample_batch:
     mov     r13, [rbx + TRN_VAL_LEN]
 .src_ok:
     mov     r14, [rbx + TRN_SEQ]        ; T
-    sub     r13, r14
-    dec     r13                         ; max_start = len - T - 1
-    cmp     r13, 1
-    jge     .ms_ok
-    mov     r13, 1
-.ms_ok:
+    test    r14, r14
+    jz      _start.err_data
+    sub     r13, r14                    ; number of legal starts = len - T
+    jbe     _start.err_data             ; need T inputs and one more target byte
     mov     r8,  [rbx + TRN_BUF_BATCH_X]
     mov     r9,  [rbx + TRN_BUF_BATCH_Y]
     xor     r15d, r15d                  ; b = 0
@@ -927,7 +925,7 @@ sample_batch:
     mov     rdi, rbp
     call    rng_next_u64
     xor     edx, edx
-    div     r13                         ; rdx = start in [0, max_start)
+    div     r13                         ; rdx = start in [0, len - T)
     lea     rsi, [r12 + rdx]            ; src ptr
     xor     ecx, ecx
 .t_lp:
