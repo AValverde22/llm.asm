@@ -130,6 +130,6 @@ Building an external port, language binding, or downstream OS on `llm.asm`? Host
 
 ## Contributing
 
-We keep `main` strictly focused on zero-bloat x86-64 assembly, bare-metal hypervisors, and in-kernel ML with hard numerical verification. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
+We keep `main` strictly focused on zero-bloat x86-64 assembly, bare-metal OSes, hypervisors, and in-kernel ML with hard numerical verification. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
 
 **License:** [MIT](LICENSE)

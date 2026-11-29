@@ -10,7 +10,7 @@ Every component in this repository is built around four rules:
 
 - **Zero runtime bloat:** Core binaries must ship with zero dynamic libraries (`readelf -d` reports no dynamic section) and zero unnecessary runtime dependencies.
 - **Phases `01–03` (Pure Assembly):** Strictly **100% pure x86-64 NASM** (`nasm` + `ld`). Zero C, zero C++, zero Rust, zero libc, zero libm.
-- **Phases `04–05+` (Hypervisor & Kernel ML):** Freestanding Ring `-1` hypervisors (NASM + zero-libc C) and verifier-clean in-kernel eBPF ML (`0` floats, bounded loops, verifiable safety).
+- **Phases `04+` (Kernel, Hypervisor & Bare-Metal AI):** Bare-metal OSes, Ring `-1` hypervisors (NASM + zero-libc C), firmware/boot-sector AI, and verifier-clean in-kernel ML (`0` floats, bounded loops, verifiable safety).
 - **Hard verification:** Every math kernel, binary format change, and performance claim must be backed by reproducible parity and benchmark evidence.
 
 ## What Belongs Upstream (In Scope)
