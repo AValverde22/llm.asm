@@ -49,7 +49,7 @@ _start:
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 32
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_ctx_len], 2048
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -282,6 +282,7 @@ _start:
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -994,7 +995,7 @@ msg_usage:
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: 32)", 10
+    db "  -t <threads>         Thread count (default: auto)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
