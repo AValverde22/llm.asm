@@ -42,9 +42,6 @@ default rel
 
 %include "isa.inc"
 
-%if AVX1 && !FAST_Q8
-%error "AVX1=1 is implemented for FAST_Q8=1 only"
-%endif
 
 %ifndef Q8_PREFETCH
 %define Q8_PREFETCH prefetcht0
@@ -563,7 +560,8 @@ align 16
 ; ----------------------------------------------------------------------------
 ; void matmul_q8_0_range(const void *W, const float *x, float *out,
 ;                        uint64 K, uint64 r0, uint64 r1)
-; FAST_Q8=0 (legacy): 4-row unrolled AVX2 + FMA Q8_0 x FP32 matmul.
+; FAST_Q8=0 (legacy): 4-row unrolled AVX2 + FMA Q8_0 x FP32 matmul
+; (AVX1=1: the same structure through the isa.inc macros).
 ; Full FP32 activations (zero activation quantization noise).
 ; Auto-detects v1 FP32 scales vs v2 FP16 scales via g_fp16_scales.
 ; ----------------------------------------------------------------------------
@@ -647,33 +645,33 @@ matmul_q8_0_range:
     vmovups ymm7, [r11 + r12 + 96]
 
     ; --- Interleaved Rows 0 & 1 ---
-    vpmovsxbd ymm8,  qword [rax + r13]
-    vpmovsxbd ymm12, qword [rcx + r13]
+    PMOVSXBD8 ymm8, xmm8, rax + r13, xmm9
+    PMOVSXBD8 ymm12, xmm12, rcx + r13, xmm13
     vcvtdq2ps ymm8,  ymm8
     vcvtdq2ps ymm12, ymm12
     vmulps    ymm8,  ymm8,  ymm4
     vmulps    ymm12, ymm12, ymm4
 
-    vpmovsxbd ymm9,  qword [rax + r13 + 8]
-    vpmovsxbd ymm13, qword [rcx + r13 + 8]
+    PMOVSXBD8 ymm9, xmm9, rax + r13 + 8, xmm10
+    PMOVSXBD8 ymm13, xmm13, rcx + r13 + 8, xmm14
     vcvtdq2ps ymm9,  ymm9
     vcvtdq2ps ymm13, ymm13
-    vfmadd231ps ymm8,  ymm9,  ymm5
-    vfmadd231ps ymm12, ymm13, ymm5
+    VFMADD231PS ymm8, ymm9, ymm5, ymm9
+    VFMADD231PS ymm12, ymm13, ymm5, ymm13
 
-    vpmovsxbd ymm10, qword [rax + r13 + 16]
-    vpmovsxbd ymm14, qword [rcx + r13 + 16]
+    PMOVSXBD8 ymm10, xmm10, rax + r13 + 16, xmm11
+    PMOVSXBD8 ymm14, xmm14, rcx + r13 + 16, xmm15
     vcvtdq2ps ymm10, ymm10
     vcvtdq2ps ymm14, ymm14
-    vfmadd231ps ymm8,  ymm10, ymm6
-    vfmadd231ps ymm12, ymm14, ymm6
+    VFMADD231PS ymm8, ymm10, ymm6, ymm10
+    VFMADD231PS ymm12, ymm14, ymm6, ymm14
 
-    vpmovsxbd ymm11, qword [rax + r13 + 24]
-    vpmovsxbd ymm15, qword [rcx + r13 + 24]
+    PMOVSXBD8 ymm11, xmm11, rax + r13 + 24, xmm9
+    PMOVSXBD8 ymm15, xmm15, rcx + r13 + 24, xmm13
     vcvtdq2ps ymm11, ymm11
     vcvtdq2ps ymm15, ymm15
-    vfmadd231ps ymm8,  ymm11, ymm7
-    vfmadd231ps ymm12, ymm15, ymm7
+    VFMADD231PS ymm8, ymm11, ymm7, ymm11
+    VFMADD231PS ymm12, ymm15, ymm7, ymm15
 
     test    ebp, ebp
     jnz     .s01_f16
@@ -683,44 +681,44 @@ matmul_q8_0_range:
 .s01_f16:
     movzx   ebx, word [rdi + r14*2]
     vmovd   xmm9, ebx
-    vcvtph2ps xmm9, xmm9
+    CVTPH2PS4 xmm9, xmm10
     VBROADCASTSS_R ymm9, xmm9
     movzx   ebx, word [r8 + r14*2]
     vmovd   xmm13, ebx
-    vcvtph2ps xmm13, xmm13
+    CVTPH2PS4 xmm13, xmm14
     VBROADCASTSS_R ymm13, xmm13
 .s01_ok:
-    vfmadd231ps ymm0, ymm8,  ymm9
-    vfmadd231ps ymm1, ymm12, ymm13
+    VFMADD231PS ymm0, ymm8, ymm9, ymm8
+    VFMADD231PS ymm1, ymm12, ymm13, ymm12
 
     ; --- Interleaved Rows 2 & 3 ---
-    vpmovsxbd ymm8,  qword [rdx + r13]
-    vpmovsxbd ymm12, qword [rsi + r13]
+    PMOVSXBD8 ymm8, xmm8, rdx + r13, xmm9
+    PMOVSXBD8 ymm12, xmm12, rsi + r13, xmm13
     vcvtdq2ps ymm8,  ymm8
     vcvtdq2ps ymm12, ymm12
     vmulps    ymm8,  ymm8,  ymm4
     vmulps    ymm12, ymm12, ymm4
 
-    vpmovsxbd ymm9,  qword [rdx + r13 + 8]
-    vpmovsxbd ymm13, qword [rsi + r13 + 8]
+    PMOVSXBD8 ymm9, xmm9, rdx + r13 + 8, xmm10
+    PMOVSXBD8 ymm13, xmm13, rsi + r13 + 8, xmm14
     vcvtdq2ps ymm9,  ymm9
     vcvtdq2ps ymm13, ymm13
-    vfmadd231ps ymm8,  ymm9,  ymm5
-    vfmadd231ps ymm12, ymm13, ymm5
+    VFMADD231PS ymm8, ymm9, ymm5, ymm9
+    VFMADD231PS ymm12, ymm13, ymm5, ymm13
 
-    vpmovsxbd ymm10, qword [rdx + r13 + 16]
-    vpmovsxbd ymm14, qword [rsi + r13 + 16]
+    PMOVSXBD8 ymm10, xmm10, rdx + r13 + 16, xmm11
+    PMOVSXBD8 ymm14, xmm14, rsi + r13 + 16, xmm15
     vcvtdq2ps ymm10, ymm10
     vcvtdq2ps ymm14, ymm14
-    vfmadd231ps ymm8,  ymm10, ymm6
-    vfmadd231ps ymm12, ymm14, ymm6
+    VFMADD231PS ymm8, ymm10, ymm6, ymm10
+    VFMADD231PS ymm12, ymm14, ymm6, ymm14
 
-    vpmovsxbd ymm11, qword [rdx + r13 + 24]
-    vpmovsxbd ymm15, qword [rsi + r13 + 24]
+    PMOVSXBD8 ymm11, xmm11, rdx + r13 + 24, xmm9
+    PMOVSXBD8 ymm15, xmm15, rsi + r13 + 24, xmm13
     vcvtdq2ps ymm11, ymm11
     vcvtdq2ps ymm15, ymm15
-    vfmadd231ps ymm8,  ymm11, ymm7
-    vfmadd231ps ymm12, ymm15, ymm7
+    VFMADD231PS ymm8, ymm11, ymm7, ymm11
+    VFMADD231PS ymm12, ymm15, ymm7, ymm15
 
     test    ebp, ebp
     jnz     .s23_f16
@@ -730,15 +728,15 @@ matmul_q8_0_range:
 .s23_f16:
     movzx   ebx, word [r9 + r14*2]
     vmovd   xmm9, ebx
-    vcvtph2ps xmm9, xmm9
+    CVTPH2PS4 xmm9, xmm10
     VBROADCASTSS_R ymm9, xmm9
     movzx   ebx, word [r10 + r14*2]
     vmovd   xmm13, ebx
-    vcvtph2ps xmm13, xmm13
+    CVTPH2PS4 xmm13, xmm14
     VBROADCASTSS_R ymm13, xmm13
 .s23_ok:
-    vfmadd231ps ymm2, ymm8,  ymm9
-    vfmadd231ps ymm3, ymm12, ymm13
+    VFMADD231PS ymm2, ymm8, ymm9, ymm8
+    VFMADD231PS ymm3, ymm12, ymm13, ymm12
 
     add     r12, 128
     add     r13, 32
@@ -774,18 +772,18 @@ matmul_q8_0_range:
     xor     r14d, r14d
     mov     ebp, [rsp + 40]
 .blk1_lp:
-    vpmovsxbd ymm8,  qword [rax + r13]
-    vpmovsxbd ymm9,  qword [rax + r13 + 8]
-    vpmovsxbd ymm10, qword [rax + r13 + 16]
-    vpmovsxbd ymm11, qword [rax + r13 + 24]
+    PMOVSXBD8 ymm8, xmm8, rax + r13, xmm12
+    PMOVSXBD8 ymm9, xmm9, rax + r13 + 8, xmm12
+    PMOVSXBD8 ymm10, xmm10, rax + r13 + 16, xmm12
+    PMOVSXBD8 ymm11, xmm11, rax + r13 + 24, xmm12
     vcvtdq2ps ymm8,  ymm8
     vcvtdq2ps ymm9,  ymm9
     vcvtdq2ps ymm10, ymm10
     vcvtdq2ps ymm11, ymm11
     vmulps    ymm8,  ymm8,  [r11 + r12]
-    vfmadd231ps ymm8, ymm9,  [r11 + r12 + 32]
-    vfmadd231ps ymm8, ymm10, [r11 + r12 + 64]
-    vfmadd231ps ymm8, ymm11, [r11 + r12 + 96]
+    VFMADD231PS ymm8, ymm9, [r11 + r12 + 32], ymm9
+    VFMADD231PS ymm8, ymm10, [r11 + r12 + 64], ymm10
+    VFMADD231PS ymm8, ymm11, [r11 + r12 + 96], ymm11
     test    ebp, ebp
     jnz     .s1_f16
     vbroadcastss ymm12, dword [rdi + r14*4]
@@ -793,10 +791,10 @@ matmul_q8_0_range:
 .s1_f16:
     movzx   ebx, word [rdi + r14*2]
     vmovd   xmm12, ebx
-    vcvtph2ps xmm12, xmm12
+    CVTPH2PS4 xmm12, xmm13
     VBROADCASTSS_R ymm12, xmm12
 .s1_ok:
-    vfmadd231ps ymm0, ymm8, ymm12
+    VFMADD231PS ymm0, ymm8, ymm12, ymm8
 
     add     r12, 128
     add     r13, 32

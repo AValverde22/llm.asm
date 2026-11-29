@@ -115,4 +115,17 @@
 %endif
 %endmacro
 
+; Sign-extend 8 int8 at [%3] to 8 int32 in ymm %1 (its low half is xmm %2).
+; AVX2: one vpmovsxbd ymm, qword. AVX1: two 128-bit vpmovsxbd and a lane
+; insert through the xmm scratch %4.   %3 = address expression, no brackets.
+%macro PMOVSXBD8 4
+%if AVX1
+    vpmovsxbd %2, dword [%3]
+    vpmovsxbd %4, dword [%3 + 4]
+    vinsertf128 %1, %1, %4, 1
+%else
+    vpmovsxbd %1, qword [%3]
+%endif
+%endmacro
+
 %endif

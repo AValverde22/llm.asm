@@ -133,21 +133,37 @@ _start:
 %endif
     xor     edi, edi
     call    matmul_set_fp16
+    ; rows 0..5 then 5..8: FAST_Q8=0 runs its 4-row body and its 1-row tail
     lea     rdi, [rel in_mm_w]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm]
     mov     rcx, 160            ; K
     xor     r8d, r8d            ; r0 = 0
+    mov     r9,  5              ; r1 = 5
+    call    matmul_q8_0_range
+    lea     rdi, [rel in_mm_w]
+    lea     rsi, [rel in_mm_x]
+    lea     rdx, [rel out_mm]
+    mov     rcx, 160            ; K
+    mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
 
     mov     edi, 1
     call    matmul_set_fp16
+    ; rows 0..5 then 5..8: FAST_Q8=0 runs its 4-row body and its 1-row tail
     lea     rdi, [rel in_mm_w16]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm16]
     mov     rcx, 160            ; K
     xor     r8d, r8d            ; r0 = 0
+    mov     r9,  5              ; r1 = 5
+    call    matmul_q8_0_range
+    lea     rdi, [rel in_mm_w16]
+    lea     rsi, [rel in_mm_x]
+    lea     rdx, [rel out_mm16]
+    mov     rcx, 160            ; K
+    mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
 
