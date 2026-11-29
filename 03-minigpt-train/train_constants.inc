@@ -156,3 +156,13 @@
 %define TRN_BYTE_TO_ID      928             ; u8[256]
 
 %define TRN_SIZE            1216            ; total struct size (64B multiple)
+
+; Resolve a byte using the v1 vocabulary tables in g_trn (rbx).
+; 0xFF denotes an unknown byte only when it falls outside the vocabulary.
+%macro BYTE_TO_TOKEN 2                  ; output r32, input index r64
+    movzx   %1, byte [rbx + TRN_BYTE_TO_ID + %2]
+    cmp     %1, [rbx + TRN_VOCAB]
+    jb      %%known
+    xor     %1, %1                      ; unknown bytes use token zero
+%%known:
+%endmacro
