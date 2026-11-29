@@ -199,7 +199,11 @@ vga_emit_ascii:
 
     mov     eax, [rel vga_col]
     inc     eax
-    cmp     eax, VGA_COLS
+    ; Keep the last 9-pixel VGA cell free: it ends exactly on the
+    ; active-display edge, so the final glyph sits on the screen border and
+    ; is the first thing lost to scaled/cropped captures (noVNC, QEMU zoom,
+    ; screen recordings). The boot banner already leaves the same margin.
+    cmp     eax, VGA_COLS - 1
     jb      .store_col
     xor     eax, eax
     mov     [rel vga_col], eax
