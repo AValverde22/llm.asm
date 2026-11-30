@@ -125,6 +125,7 @@ make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phas
 
 **Built on `llm.asm`:**
 - [`ringzero`](https://github.com/tcsenpai/ringzero) - Rust `no_std` Limine OS running the `llm.asm` engine in ring 0.
+- [`jpr5/llm.asm`](https://github.com/jpr5/llm.asm) - AArch64 Linux port of Phase 01 in pure A64 assembly (AWS Graviton, Apple silicon), byte-identical to the x86 engine in its exact mode, plus an HTTP front end and amd64/arm64 container images.
 
 Building an external port, language binding, or downstream OS on `llm.asm`? Host it in your own repository and open an issue or PR with a link so we can list it here.
 
