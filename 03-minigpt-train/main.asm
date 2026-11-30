@@ -355,6 +355,18 @@ _start:
     call    gpt_init_weights
 
 .ready_train:
+    ; sample_batch reads T + 1 tokens from the start of a split, so each split it samples must hold them
+    mov     rax, [rbp + TRN_SEQ]
+    cmp     [rbp + TRN_TRAIN_LEN], rax
+    jbe     .err_data_short
+    cmp     qword [rel opt_eval_every], 0
+    je      .data_len_ok
+    cmp     qword [rel opt_dump_debug], 0
+    jne     .data_len_ok
+    cmp     [rbp + TRN_VAL_LEN], rax
+    jbe     .err_data_short
+.data_len_ok:
+
     ; Decide whether live ANSI TUI is active:
     ;   --dump-debug -> always plain
     ;   --tui        -> force TUI on
@@ -718,6 +730,13 @@ _start:
 .err_data:
     mov     edi, 2
     lea     rsi, [rel msg_err_data]
+    call    write_cstr
+    mov     edi, 3
+    call    sys_exit_group
+
+.err_data_short:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_data_short]
     call    write_cstr
     mov     edi, 3
     call    sys_exit_group
@@ -1883,6 +1902,7 @@ msg_close_nl:      db ")", 10, 0
 
 msg_err_need_load: db "error: --sample-only requires --load <ckpt>", 10, 0
 msg_err_data:      db "error: failed to load dataset", 10, 0
+msg_err_data_short: db "error: dataset too short for --seq (the train and val splits need seq + 1 bytes each)", 10, 0
 msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
