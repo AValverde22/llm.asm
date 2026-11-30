@@ -59,6 +59,8 @@ python3 scripts/export_weights.py \
 
 Both formats are auto-detected at load time (`model_init`) by `HDR_VERSION` / `HDR_FLAGS` in both `FAST_Q8=1` and `FAST_Q8=0` builds.
 
+The exporter also reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without `model.safetensors.index.json`), such as `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`: point `--model-dir` at the download. It quantizes a block of rows at a time, so peak RAM stays far below the checkpoint size, and it refuses models with an untied `lm_head` (`Qwen3-8B` and larger). `make export-check` runs it on fabricated checkpoints (no real weights needed).
+
 ### 3. Build the 15 KB Pure x86-64 Binary
 
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
@@ -231,7 +233,7 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 - `test_math.py` covers the matmul with K = 160 (one 128-byte 4-block body and one 32-byte tail) over rows 0–5 and 5–8 (the `FAST_Q8=0` 4-row body and 1-row tail), for v1 and v2 scales, in all four build modes.
 - Results do not depend on the thread count. They are not bit-exact against the AVX2 build: without FMA a multiply and an add round twice. With `FAST_Q8=0` that stays at fp32 rounding; with `FAST_Q8=1` activations are re-quantized to int8, so a rounding difference can move a value to the next integer and greedy text can part from the AVX2 build's after some tokens.
 - `make train AVX1=1` stops with an error: Phase 3 keeps its AVX2 + FMA kernels.
-- Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with SIGILL / `[FATAL] CPU lacks AVX2+FMA+XSAVE`.
+- Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
 
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)
 
