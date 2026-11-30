@@ -872,11 +872,7 @@ load_dataset:
     cmp     rcx, r14
     jae     .split
     movzx   edx, byte [r15 + rcx]
-    movzx   edx, byte [rbx + TRN_BYTE_TO_ID + rdx]
-    cmp     dl, 0xFF
-    jne     .enc_st
-    xor     edx, edx
-.enc_st:
+    BYTE_TO_TOKEN edx, rdx
     mov     [rax + rcx], dl
     inc     rcx
     jmp     .enc_lp
