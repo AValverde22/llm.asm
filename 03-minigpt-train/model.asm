@@ -550,12 +550,6 @@ gpt_free:
 .f_toks:
     mov     rdi, [rbx + TRN_TOK_IDS]
     test    rdi, rdi
-    jz      .f_data
-    mov     rsi, [rbx + TRN_DATA_SIZE]
-    call    sys_munmap
-.f_data:
-    mov     rdi, [rbx + TRN_DATA_MMAP]
-    test    rdi, rdi
     jz      .done
     mov     rsi, [rbx + TRN_DATA_SIZE]
     call    sys_munmap
