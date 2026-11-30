@@ -101,7 +101,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all clean
+.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check clean
 
 all: inference $(TEST) os train
 
@@ -217,6 +217,11 @@ train-check: $(TRAIN_TARGET)
 	wc -l $(P3_DIR)/*.asm $(P3_DIR)/*.inc
 
 check-all: check os-check train-check
+
+# Exporter on fabricated checkpoints (no real weights): single file vs shards,
+# tied lm_head.weight, untied lm_head refused, engine loads the result.
+export-check: $(TARGET)
+	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
