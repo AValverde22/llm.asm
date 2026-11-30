@@ -35,6 +35,13 @@ extern model_init
 extern model_free
 extern transformer_forward
 
+; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
+%if AVX1
+CPU_NEED_ECX equ 0x18080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28)
+%else
+CPU_NEED_ECX equ 0x38001000             ; FMA(12) | OSXSAVE(27) | AVX(28) | F16C(29)
+%endif
+
 section .text
 
 global _start
@@ -44,6 +51,35 @@ _start:
     mov     r12, [rsp]                  ; argc
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; 16-byte align stack for all calls
+
+    ; Require the build's instruction sets with YMM state enabled by the OS
+    ;   default: AVX2 + FMA + F16C      AVX1=1: AVX + SSSE3 + SSE4.1
+    xor     eax, eax
+    cpuid
+%if AVX1
+    test    eax, eax                    ; leaf 1 needed
+    jz      .err_cpu
+%else
+    cmp     eax, 7                      ; leaf 7 needed for AVX2
+    jb      .err_cpu
+%endif
+    mov     eax, 1
+    cpuid
+    and     ecx, CPU_NEED_ECX
+    cmp     ecx, CPU_NEED_ECX
+    jne     .err_cpu
+    xor     ecx, ecx
+    xgetbv                              ; XCR0: SSE(1) | AVX(2) state
+    and     eax, 6
+    cmp     eax, 6
+    jne     .err_cpu
+%if AVX1 == 0
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, 0x20                   ; AVX2(5)
+    jz      .err_cpu
+%endif
 
     ; Initialize default CLI options
     mov     qword [rel opt_model], 0
@@ -526,6 +562,13 @@ _start:
     mov     edi, 3
     call    sys_exit_group
 
+.err_cpu:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_cpu]
+    call    write_cstr
+    mov     edi, 4
+    call    sys_exit_group
+
 ; ============================================================================
 ; void run_tokens(uint64 n_prompt in rdi)
 ; Runs prefill (from g_chat_pos) + streaming decode + optional KV-cache close
@@ -990,6 +1033,11 @@ msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
+%if AVX1
+msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
+%else
+msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
+%endif
 msg_usage:
 %if AVX1
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
