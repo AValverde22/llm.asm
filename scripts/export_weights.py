@@ -29,12 +29,14 @@ Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127
 
 Q4_0 (--quant q4_0, .asmbin v4, FP16 scales only): 32-weight blocks, 4-bit codes
 c in [0, 15], w = (c - 8) * d. Each row of K elements (K multiple of 64) is
-[K/2 packed bytes][K/32 * 2B fp16 scales] (stride 9*K/16). Offset 112 is
-reserved for HDR_OFF_LM_HEAD (uint64, 0 = tied). The per-projection Q4 mask
-is a u32 at offset 120 (bit i: q,k,v,o,gate,up,down); bytes 124..127 are
-reserved. FLAG_Q4_LAYERS (8) / FLAG_Q4_EMBED (16). v3 is reserved for Qwen3.5
-hybrid and is not written. Norms stay FP32. Tensors still stream a block of
-rows at a time, including when an importance matrix is used later for Q4_K.
+[K/2 packed bytes][K/32 * 2B fp16 scales] (stride 9*K/16). The packed bytes
+come in 64-weight groups of 32 bytes: byte j of group g holds weight 64g+j in
+its low nibble and weight 64g+32+j in its high nibble. Offset 112 is reserved
+for HDR_OFF_LM_HEAD (uint64, 0 = tied). The per-projection Q4 mask is a u32 at
+offset 120 (bit i: q,k,v,o,gate,up,down); bytes 124..127 are reserved.
+FLAG_Q4_LAYERS (8) / FLAG_Q4_EMBED (16) / FLAG_Q4K (32). v3 is reserved for
+Qwen3.5 hybrid and is not written. Norms stay FP32. Tensors still stream a
+block of rows at a time, including when an importance matrix is used.
 
 Header (128 bytes): u32 dimensions, u64 section offsets, layer stride and file
 size, so files larger than 4 GiB (Qwen3-4B: ~4.28 GB) need no format change.
@@ -1249,7 +1251,7 @@ def main():
     ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse",
                     help="Q4_0 block scale search (rmse = default, none = llama.cpp max/-8)")
     ap.add_argument("--imatrix", help="importance matrix .npz from scripts/make_imatrix.py "
-                    "(weights the Q4_0 scale search; streamed per tensor)")
+                    "(weights the Q4 scale search; applied per streamed row-block)")
     args = ap.parse_args()
     try:
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:

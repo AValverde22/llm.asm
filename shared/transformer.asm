@@ -226,8 +226,8 @@ model_init:
 %else
     ; Verify header magic and version:
     ;   v1 = Q8_0 + fp32 scales, v2 = Q8_0 + fp16 scales,
-    ;   v4 = v2 + Q4_0 / Q4_K tensors (HDR_FLAG_Q4_*;
-    ;        FAST_Q8=1, AVX1=0, SSE2=0 only). v3 is reserved for Qwen3.5.
+    ;   v4 = v2 + Q4_0 / Q4_K tensors (HDR_FLAG_Q4_*; FAST_Q8=1, AVX1=0, SSE2=0 only).
+    ;   v3 is reserved for Qwen3.5 hybrid and is rejected here.
 %endif
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr

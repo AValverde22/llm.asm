@@ -2,7 +2,7 @@
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **17,664 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 14,790 B, `.rodata` = 2,267 B, `.bss` = 29,480 B) or **14,680 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **18,720 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 15,750 B, `.rodata` = 2,363 B, `.bss` = 37,744 B) or **15,768 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -78,18 +78,18 @@ python3 scripts/export_weights.py   --model-dir models/qwen3-0.6b-bf16   --out m
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (17,664 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (18,720 B)
 make inference test-math FAST_Q8=1
 make check
 
-# Legacy reference path: exact Q8_0 x FP32 activations (14,680 B)
+# Legacy reference path: exact Q8_0 x FP32 activations (15,768 B)
 make inference test-math FAST_Q8=0
 ```
 
 Expected ELF inspection output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 17664 build/asm-llm
+-rwxr-xr-x 1 user user 18720 build/asm-llm
 build/asm-llm: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -258,6 +258,7 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 - `test_math.py` covers the matmul with K = 160 (one 128-byte 4-block body and one 32-byte tail) over rows 0–5 and 5–8 (the `FAST_Q8=0` 4-row body and 1-row tail), for v1 and v2 scales, in all four build modes.
 - Results do not depend on the thread count. They are not bit-exact against the AVX2 build: without FMA a multiply and an add round twice. With `FAST_Q8=0` that stays at fp32 rounding; with `FAST_Q8=1` activations are re-quantized to int8, so a rounding difference can move a value to the next integer and greedy text can part from the AVX2 build's after some tokens.
 - `make train AVX1=1` stops with an error: Phase 3 keeps its AVX2 + FMA kernels.
+- `make test-q4 AVX1=1` (and `SSE2=1`) also stops: the Q4_0 / Q4_K kernels stay AVX2-only and are compiled out of those builds. A v4 Q4 `.asmbin` is rejected at load time (`model_init`); v1/v2 Q8_0 still load.
 - Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
 
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)

@@ -23,7 +23,7 @@
 ;                        (Sandy/Ivy Bridge): two 16-byte halves per Q8_0
 ;                        block, separate mul+add, software fp16 scales.
 ;
-; Q4_0 weights (.asmbin v3, FAST_Q8=1 only), block size = 32, fp16 scales:
+; Q4_0 weights (.asmbin v4, FAST_Q8=1 only), block size = 32, fp16 scales:
 ;     row_stride = K/2 + (K / 32) * 2 = (K >> 1) + (K >> 4) bytes
 ;     [row + 0 .. row + K/2 - 1]       : packed 4-bit codes, 64-weight groups
 ;     [row + K/2 .. row + row_stride-1]: K/32 fp16 block scales
@@ -73,12 +73,14 @@ global matmul_set_fp16
 %if FAST_Q8
 global quantize_x_q8_0
 global matmul_set_wq4
+%if !AVX1
 global dequant_row_q4_0
 global matmul_q4_0_range
 global q8_xq_ptr
 global q8_xs_ptr
 global q8_xsum_ptr
 global matmul_q4k_range
+%endif
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -389,8 +391,10 @@ quantize_x_q8_0:
 ;   - 100% bit-for-bit identical per row for ANY partitioning (1T..64T)
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+%if !AVX1
     cmp     dword [rel g_wq4], 0
-    jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v3)
+    jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v4)
+%endif
     push    rbx
     push    rbp
     push    r12
@@ -606,6 +610,8 @@ align 16
     pop     rbp
     pop     rbx
     ret
+
+%if !AVX1
 
 ; ----------------------------------------------------------------------------
 ; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
@@ -957,6 +963,8 @@ matmul_q4_dispatch:
     je      matmul_q4k_range
     jmp     matmul_q4_0_range
 
+
+%endif
 
 %else
 ; ----------------------------------------------------------------------------

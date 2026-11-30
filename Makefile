@@ -175,11 +175,15 @@ $(TARGET): $(P1_OBJS)
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
 
-$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(TEST_Q4): $(TEST_Q4_OBJS)
+$(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
 	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+.PHONY: q4-avx-guard
+q4-avx-guard:
+	@test "$(AVX1)" != 1 || { echo "test-q4 has no AVX1 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
 
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)

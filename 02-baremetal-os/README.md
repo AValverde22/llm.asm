@@ -42,7 +42,7 @@ make os-check
 Expected output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 27972 build/asm-llm-os.elf
+-rwxr-xr-x 1 user user 29732 build/asm-llm-os.elf
 build/asm-llm-os.elf: ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
