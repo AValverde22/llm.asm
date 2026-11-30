@@ -14,6 +14,7 @@ default rel
 
 %include "constants.inc"
 %include "os_constants.inc"
+%include "isa.inc"
 
 extern g_ctx
 extern g_mb_magic
@@ -1414,7 +1415,11 @@ ban_line:       db "============================================================
 ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
 ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
+%if AVX1
+ban_avx_tsc:    db " (AVX1, ", 0
+%else
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
+%endif
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
@@ -1484,7 +1489,11 @@ key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
 
+%if AVX1
+msg_err_avx2:   db "[FATAL] CPU lacks AVX+SSSE3+SSE4.1+XSAVE (use QEMU -cpu host)", 10, 0
+%else
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
+%endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0

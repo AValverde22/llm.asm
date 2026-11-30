@@ -17,7 +17,7 @@ A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** dire
 
 ## Prerequisites
 
-- x86-64 CPU with **AVX2 + FMA + F16C**.
+- x86-64 CPU with **AVX2 + FMA + F16C**, or AVX + SSE4.1 only with `make os AVX1=1` (Sandy / Ivy Bridge; see [Phase 1: AVX1 build](../01-qwen3-inference/README.md#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
 - Core build & QEMU KVM:
   ```bash
   sudo apt install nasm binutils qemu-system-x86
