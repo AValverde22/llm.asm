@@ -1170,6 +1170,34 @@ load_checkpoint:
     mov     eax, [r14 + CHDR_ROPE_THETA]
     mov     [rbx + TRN_ROPE_THETA], eax
 
+    ; Refuse a header save_checkpoint cannot write: V outside the 256-entry
+    ; byte tables, T = 0, or a shape the command line rejects
+    mov     rax, [rbx + TRN_VOCAB]
+    dec     rax
+    cmp     rax, 255
+    ja      .err_unmap
+    cmp     qword [rbx + TRN_SEQ], 0
+    je      .err_unmap
+    mov     rax, [rbx + TRN_DIM]
+    test    rax, rax
+    jz      .err_unmap
+    test    al, 15
+    jnz     .err_unmap
+    mov     rcx, [rbx + TRN_HEADS]
+    test    rcx, rcx
+    jz      .err_unmap
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jnz     .err_unmap
+    test    al, 15
+    jnz     .err_unmap
+    mov     rax, [rbx + TRN_HIDDEN]
+    test    rax, rax
+    jz      .err_unmap
+    test    al, 15
+    jnz     .err_unmap
+
     ; Copy 512B vocab tables
     lea     rdi, [rbx + TRN_ID_TO_BYTE]
     lea     rsi, [r14 + CKPT_HDR_SIZE]
