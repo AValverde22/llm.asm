@@ -15,6 +15,10 @@
 %include "os_constants.inc"
 %include "isa.inc"
 
+%ifndef SSE2
+%define SSE2 0
+%endif
+
 extern _bss_start
 extern _bss_end
 extern kernel_main
@@ -207,6 +211,13 @@ check_cpu_features:
     mov     edx, (1 << 9) | (1 << 19) | (1 << 26) | (1 << 28)
     and     ecx, edx
     cmp     ecx, edx
+%elif SSE2
+    ; EDX: bit 24 (FXSR), bit 26 (SSE2) -- the x86-64 baseline; nothing newer needed
+    mov     eax, (1 << 24) | (1 << 26)
+    and     edx, eax
+    cmp     edx, eax
+%endif
+%if AVX1 || SSE2
     jne     .no
     mov     eax, 1
     pop     rbx
@@ -251,6 +262,12 @@ enable_avx_fpu:
     or      ax, 0x0002                  ; set CR0.MP (bit 1)
     mov     cr0, rax
 
+%if SSE2
+    ; SSE2 baseline: no XSAVE / XCR0 / AVX state, only FXSAVE-style SSE enable
+    mov     rax, cr4
+    or      eax, (1 << 9) | (1 << 10)   ; OSFXSR | OSXMMEXCPT
+    mov     cr4, rax
+%else
     mov     rax, cr4
     or      eax, (1 << 9) | (1 << 10) | (1 << 18) ; OSFXSR | OSXMMEXCPT | OSXSAVE
     mov     cr4, rax
@@ -259,6 +276,7 @@ enable_avx_fpu:
     xgetbv
     or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
     xsetbv
+%endif
 
     fninit
     ldmxcsr [rel default_mxcsr]

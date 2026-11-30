@@ -60,6 +60,13 @@ extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
 
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
+
 section .text
 
 global kernel_main
@@ -1417,6 +1424,8 @@ ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
 %if AVX1
 ban_avx_tsc:    db " (AVX1, ", 0
+%elif SSE2
+ban_avx_tsc:    db " (SSE2, ", 0
 %else
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 %endif
@@ -1491,6 +1500,8 @@ key_single_turn:  db "single_turn", 0
 
 %if AVX1
 msg_err_avx2:   db "[FATAL] CPU lacks AVX+SSSE3+SSE4.1+XSAVE (use QEMU -cpu host)", 10, 0
+%elif SSE2
+msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
 %else
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 %endif

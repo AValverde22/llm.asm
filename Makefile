@@ -31,14 +31,28 @@ BUILD   := build
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
+# SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
+# SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
+# FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
+#   make BUILD=build-sse2 SSE2=1 os
+SSE2    ?= 0
+ifeq ($(SSE2),1)
+FAST_Q8 := 1
+MATMUL_SRC := matmul_sse2
+ifeq ($(AVX1),1)
+$(error SSE2=1 and AVX1=1 are different baselines; pick one)
+endif
+else
+MATMUL_SRC := matmul
+endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
 
-# Stamp file tracks FAST_Q8 / AVX1 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)
+# Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
@@ -71,7 +85,7 @@ OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
@@ -141,21 +155,21 @@ check: $(TARGET)
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
 
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
 
-$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
@@ -177,14 +191,21 @@ os-check: $(OS_ELF)
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
 
-# Scan built Phase 1 / Phase 2 binaries for instructions outside AVX1 (use with AVX1=1)
-# need-avx1 comes first, so a run without AVX1=1 stops before it rebuilds anything
-isa-check: need-avx1 $(TARGET) $(OS_ELF)
-	python3 scripts/check_isa.py $(TARGET) $(OS_ELF)
+# Scan built binaries for instructions outside the selected baseline.
+#   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
+#   SSE2=1: the Phase 2 kernel against the x86-64 SSE2 profile
+# need-isa comes first, so a run without AVX1=1 / SSE2=1 stops before it rebuilds anything
+ifeq ($(SSE2),1)
+isa-check: need-isa $(OS_ELF)
+	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
+else
+isa-check: need-isa $(TARGET) $(OS_ELF)
+	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF)
+endif
 
-.PHONY: need-avx1
-need-avx1:
-	@test "$(AVX1)" = 1 || { echo "isa-check needs AVX1=1 (it scans the AVX1 binaries)" >&2; exit 2; }
+.PHONY: need-isa
+need-isa:
+	@test "$(AVX1)" = 1 -o "$(SSE2)" = 1 || { echo "isa-check needs AVX1=1 or SSE2=1 (it scans the AVX1 / SSE2 binaries)" >&2; exit 2; }
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \

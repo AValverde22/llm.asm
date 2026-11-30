@@ -13,6 +13,12 @@ bits 64
 default rel
 
 %include "constants.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 %ifndef FAST_Q8
 %define FAST_Q8 1
@@ -602,10 +608,21 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, r14
     jae     .kv_head_next
+%if SSE2
+    movups  xmm0, [rsi + r9]
+    movups  xmm2, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9]
+    movups  xmm3, [r8 + r9 + 16]
+    movups  [rdi + r9], xmm0
+    movups  [rdi + r9 + 16], xmm2
+    movups  [rdx + r9], xmm1
+    movups  [rdx + r9 + 16], xmm3
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
+%endif
     add     r9, 32
     jmp     .kv_copy_lp
 .kv_head_next:
@@ -644,10 +661,21 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, rcx
     jae     .kv_copy_done
+%if SSE2
+    movups  xmm0, [rsi + r9]
+    movups  xmm2, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9]
+    movups  xmm3, [r8 + r9 + 16]
+    movups  [rdi + r9], xmm0
+    movups  [rdi + r9 + 16], xmm2
+    movups  [rdx + r9], xmm1
+    movups  [rdx + r9 + 16], xmm3
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
+%endif
     add     r9, 32
     jmp     .kv_copy_lp
 .kv_copy_done:
@@ -715,12 +743,21 @@ transformer_forward:
 
     mov     rcx, [rbx + CTX_HEAD_DIM]
     shl     rcx, 2
+%if SSE2
+    xorps   xmm0, xmm0
+%else
     vxorps  ymm0, ymm0, ymm0
+%endif
     xor     eax, eax
 .zero_att:
     cmp     rax, rcx
     jae     .val_accum
+%if SSE2
+    movups  [r14 + rax], xmm0
+    movups  [r14 + rax + 16], xmm0
+%else
     vmovups [r14 + rax], ymm0
+%endif
     add     rax, 32
     jmp     .zero_att
 
@@ -932,12 +969,21 @@ gqa_attn_range:
     imul    rax, rbp
     mov     r14, [rbx + CTX_BUF_ATT_OUT]
     add     r14, rax
+%if SSE2
+    xorps   xmm0, xmm0
+%else
     vxorps  ymm0, ymm0, ymm0
+%endif
     xor     eax, eax
 .z_lp:
     cmp     rax, rbp
     jae     .v_acc
+%if SSE2
+    movups  [r14 + rax], xmm0
+    movups  [r14 + rax + 16], xmm0
+%else
     vmovups [r14 + rax], ymm0
+%endif
     add     rax, 32
     jmp     .z_lp
 
