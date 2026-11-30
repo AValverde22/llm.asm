@@ -70,6 +70,8 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
+%define HDR_OFF_LM_HEAD     112         ; uint64, reserved for an untied LM head; 0 = tied
+%define ASMBIN_HEADER_BYTES 128
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -95,6 +97,14 @@
 %define TOK_ASSISTANT       77091
 %define TOK_NL              198
 %define TOK_NL2             271
+
+; --- Model shape limits (model_check in transformer.asm) ---
+%define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
+%define MODEL_MAX_LAYERS    255         ; sanity bound; Qwen3-32B has 64
+%define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
+%define TOK_HEADER_BYTES    64          ; tokenizer section header
+%define TOK_B2T_BYTES       1024        ; uint32 byte_to_tok[256]
+%define TOK_HT_BYTES        (MODEL_HT_MASK + 1) * 16
 
 ; --- Limits ---
 %define MAX_THREADS         64
