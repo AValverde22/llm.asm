@@ -32,6 +32,7 @@ extern tp_shutdown
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern model_init
+extern g_model_err
 extern model_free
 extern transformer_forward
 
@@ -515,6 +516,10 @@ _start:
 .err_model:
     mov     edi, 2
     lea     rsi, [rel msg_err_model]
+    cmp     rax, -5                     ; unsupported shape: model_check's own line
+    jne     .err_model_msg
+    mov     rsi, [rel g_model_err]
+.err_model_msg:
     call    write_cstr
     mov     edi, 2
     call    sys_exit_group
