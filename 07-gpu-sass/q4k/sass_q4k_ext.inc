@@ -1,3 +1,5 @@
+%ifndef SASS_Q4K_EXT_INC
+%define SASS_Q4K_EXT_INC
 ; ============================================================================
 ; sass_q4k_ext.inc - Extended Ampere SM86 (GA102) SASS Macros for Q4_K / Q6_K
 ;
@@ -101,3 +103,4 @@
     dq (0x0388 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
     dq (0x0000000000000a00 | (%4))
 %endmacro
+%endif

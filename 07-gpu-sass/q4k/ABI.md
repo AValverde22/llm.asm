@@ -115,6 +115,8 @@ Batched Tensor Core prefill GEMM: `Y[B, M] = W_q4k[M, K] @ X_f32[B, K]^T + (add_
 | `0x184` | `u32` | `K` | Inner dimension (multiple of 256) |
 | `0x188` | `u32` | `W_row_stride` | `(K / 256) * 144` bytes |
 | `0x18c` | `u32` | `add_res` | `0` = overwrite `Y`, non-zero = accumulate `Y += W @ X^T` |
+| `0x190` | `u32` | `ldY` | Optional row stride of `Y` in floats (`0` = use `M`; set to `qkv_dim` for split `Q+K` / `V` writes into packed `PQKV`) |
+| `0x194` | `u32` | `swizzle_xy` | Optional CTA order (`0` = `grid=(M/64, ceil(B/64))`, non-zero = `grid=(ceil(B/64), M/64)` for L2 weight reuse) |
 
 ### `k_gemm_q6_k_hmma_sm86`
 Batched Tensor Core prefill GEMM for `GGML_TYPE_Q6_K`: `Y[B, M] = W_q6k[M, K] @ X_f32[B, K]^T + (add_res ? Y[B, M] : 0)`.

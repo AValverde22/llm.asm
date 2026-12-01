@@ -28,6 +28,7 @@
 ;    11. k_gemm_q6_k_hmma_sm86   (grid=(M/64,ceil(B/64)), block=128, regs=128, shmem=0x4000)
 ; ============================================================================
 
+%ifndef KERNELS_Q4K_EMBEDDED
 bits 64
 default rel
 
@@ -40,6 +41,7 @@ default rel
 %define F32_NEG_LOG2E           0xbfb8aa3b  ; -1.44269504f
 %define F32_NEG_80              0xc2a00000  ; -80.0f
 %define F32_POS_80              0x42a00000  ; +80.0f
+%endif
 
 ; IEEE-754 Magic-Float bit-exact integer -> FP32 conversion constants (zero I2FP!):
 ;   bits  5:0  | 0x4b000000 -> 2^23 + val   -> + 0xcb000000 = float(val)
@@ -1287,7 +1289,11 @@ k_matvec_q6_k_indexed:
     S_END_KERNEL
     S_Q4K_PAD_256
 
+%ifndef KERNELS_Q4K_EMBEDDED
 %include "kernels_q4k_prefill_sm86.asm"
+%else
+%include "q4k/kernels_q4k_prefill_sm86.asm"
+%endif
 
 align 256
 sass_q4k_kernels_end:

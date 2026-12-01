@@ -28,6 +28,7 @@ bits 64
 default rel
 
 %include "sass_sm86.inc"
+%include "q4k/sass_q4k_ext.inc"
 
 ; FP32 hex constants
 %define F32_ZERO        0x00000000
@@ -52,6 +53,7 @@ global k_rmsnorm_matvec_swiglu_q8_0
 global k_fused_qk_rope_gqa
 global k_argmax_p1
 global k_argmax_p2
+global k_swiglu_vec
 
 ; Pad current position up to next 256-byte boundary with valid SM86 NOP instructions
 %macro S_PAD_256 0
@@ -1491,8 +1493,49 @@ k_argmax_p2:
     S_END_KERNEL
     S_PAD_256
 
+; ============================================================================
+; KERNEL 9: k_swiglu_vec (Standalone FP32 SiLU(gate) * up -> gate, decode fallback)
+;   grid = ((H+255)/256, 1, 1), block = 256, regs = 24, shmem = 0x400
+;   c0[0x160] u64 gate_va (in/out)
+;   c0[0x168] u64 up_va
+;   c0[0x170] u32 H
+; ============================================================================
+align 256
+k_swiglu_vec:
+    S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
+    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
+    S_MOV_C0            R2, 0x160, CTRL_ALU(1)
+    S_MOV_C0            R3, 0x164, CTRL_ALU(1)
+    S_MOV_C0            R4, 0x168, CTRL_ALU(1)
+    S_MOV_C0            R5, 0x16c, CTRL_ALU(1)
+    S_MOV_C0            R6, 0x170, CTRL_ALU(4)
+    S_IMAD_I            R7, R1, 256, R0, CTRL_WAIT(3, 6)
+    S_ISETP_U32_R       CMP_GE, P0, R7, R6, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+    S_IMAD_WIDE_U32_I   R2, R7, 4, R2, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R4, R7, 4, R4, CTRL_ALU(6)
+    S_LDG_E             R8, R2, 0, CTRL_WR(0, 1)            ; gate
+    S_LDG_E             R9, R4, 0, CTRL_WR(1, 2)            ; up
+    S_FMUL_I            R10, R8, F32_NEG_LOG2E, CTRL_WAIT(1, 4)
+    S_MOV_I             R11, F32_NEG_80, CTRL_ALU(1)
+    S_MOV_I             R12, F32_POS_80, CTRL_ALU(4)
+    S_FMAX_R            R10, R10, R11, CTRL_ALU(6)
+    S_FMIN_R            R10, R10, R12, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R10, R10, CTRL_WR(2, 4)
+    S_FADD_I            R10, R10, F32_ONE, CTRL_WAIT(4, 6)
+    S_MUFU              MUFU_RCP, R10, R10, CTRL_WR(2, 4)
+    S_FMUL_R            R8, R8, R10, CTRL_WAIT(6, 6)        ; silu(gate) (wait bar 1+2)
+    S_FMUL_R            R8, R8, R9, CTRL_ALU(6)
+    S_STG_E             R2, 0, R8, CTRL_ALU(6)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+    S_END_KERNEL
+    S_PAD_256
+
 %include "matvec_128.inc"
 %include "kernels_prefill_sm86.asm"
+%define KERNELS_Q4K_EMBEDDED 1
+%include "q4k/kernels_q4k_sm86.asm"
+%include "q4k/kernels_q4k_dp4a_sm86.asm"
 
 align 256
 sass_kernels_end:

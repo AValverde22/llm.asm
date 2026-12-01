@@ -95,9 +95,9 @@ gg_matrix_formats:
     times 6*gf_size db 0
     codec 32, 34, 32, 34, pack_q8_row
     times 3*gf_size db 0
-    codec 256, 144, 256, 144, 0         ; Q4_K
+    codec 256, 144, 256, 144, pack_q4k_row ; Q4_K
     times gf_size db 0
-    codec 256, 210, 256, 210, 0         ; Q6_K
+    codec 256, 210, 256, 210, pack_q6k_row ; Q6_K
 abs_mask: dd 0x7fffffff
 q8_limit: dd 127.0
 widths: db 1,1,2,2,4,4,4,1,0,0,8,8,8
@@ -902,3 +902,23 @@ pack_f32_row:
     FLOAT_ROW 4
 pack_f16_row:
     FLOAT_ROW 2
+
+; Native Q4_K / Q6_K row codecs: verbatim super-block copy with zero expansion.
+pack_q4k_row:
+    mov rcx, r15
+    shr rcx, 8
+    imul rcx, 18                        ; 144 / 8 = 18 qwords per Q4_K block
+    rep movsq
+    ret
+
+pack_q6k_row:
+    mov rcx, r15
+    shr rcx, 8
+    imul rcx, 210
+    mov rax, rcx
+    shr rcx, 3
+    rep movsq
+    mov rcx, rax
+    and ecx, 7
+    rep movsb
+    ret

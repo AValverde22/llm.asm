@@ -1,3 +1,5 @@
+%ifndef SASS_SM86_INC
+%define SASS_SM86_INC
 ; ============================================================================
 ; sass_sm86.inc - Complete Pure NASM Macro-Assembler for NVIDIA Ampere SM86
 ;                 (GA102: RTX 3090 / RTX 3080 Ti) Native SASS Machine Code
@@ -702,3 +704,4 @@
     dq (0x0388 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
     dq (0x0000000000000c00 | (%4))
 %endmacro
+%endif

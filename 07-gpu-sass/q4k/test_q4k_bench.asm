@@ -2260,6 +2260,8 @@ run_synthetic_parity:
 .tg_st:
     mov     [rdx + 0x188], eax
     mov     [rdx + 0x18c], r13d
+    mov     dword [rdx + 0x190], 0
+    mov     dword [rdx + 0x194], 0
 
     lea     rax, [r12 + 63]
     shr     rax, 6                      ; grid_y = ceil(B / 64)
@@ -2680,6 +2682,8 @@ run_real_gguf_parity:
     mov     [rdx + 0x184], r13d
     mov     [rdx + 0x188], r15d
     mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 0
+    mov     dword [rdx + 0x194], 0
 
     push    1
     push    17
@@ -2886,6 +2890,8 @@ run_real_gguf_parity:
     mov     [rdx + 0x184], r13d
     mov     [rdx + 0x188], r15d
     mov     dword [rdx + 0x18c], 0
+    mov     dword [rdx + 0x190], 0
+    mov     dword [rdx + 0x194], 0
 
     push    1
     push    17
@@ -3398,6 +3404,8 @@ run_benchmarks:
     mov     [rdx + 0x180], r12d         ; M
     mov     [rdx + 0x184], r13d         ; K
     mov     dword [rdx + 0x18c], 0      ; add_res = 0
+    mov     dword [rdx + 0x190], 0      ; ldY = 0 -> M
+    mov     dword [rdx + 0x194], 0      ; swizzle_xy = 0
 
     ; grid_x = M / 64, grid_y = ceil(B / 64)
     mov     rax, r12
