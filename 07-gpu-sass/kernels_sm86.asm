@@ -148,7 +148,7 @@ k_rmsnorm:
     S_LOP3_I            R1, R0, 31, LOP3_AND, CTRL_WAIT(1, 2)
     S_SHF_R_U32_I       R2, R0, 5, CTRL_ALU(2)
     S_SHL_I             R3, R0, 2, CTRL_ALU(6)      ; i = tid * 4
-    S_ISETP_U32_I       CMP_LE, P3, R10, 1024, CTRL_YLD(13) ; fast 1-pass path when dim <= 1024!
+    S_ISETP_U32_I       CMP_EQ, P3, R10, 1024, CTRL_YLD(13) ; fast 1-pass path when dim <= 1024!
     S_BRA               .rms_gen_ss, PRED_NP3, CTRL_ALU(5)
 
     ; Fast path (dim <= 1024, e.g. Qwen3-0.6B dim=1024): load x0..3 AND w0..3 ONCE in registers!
@@ -718,8 +718,15 @@ k_matvec_q8_0_4w:
 ;   c0[0x19c] f32 inv_dim
 ; ============================================================================
 align 256
-k_rmsnorm_matvec_swiglu_q8_0:
+%macro SWIGLU_MATVEC 1
+%if %1
     EMIT_FUSED_RMSNORM_1024 .rmvs_after_rms
+%else
+    S_S2R R0, SR_TID_X, CTRL_WR(0,4)
+    S_S2R R1, SR_CTAID_X, CTRL_WR(1,4)
+    S_SHF_R_U32_I R5, R0, 5, CTRL_WAIT(3,6)
+    S_LOP3_I R0, R0, 31, LOP3_AND, CTRL_ALU(6)
+%endif
 
     ; R0 = lane (0..31), R1 = ctaid.x, R5 = warp (0..3), smem[0..4095] = xb[0..1023]!
     S_MOV_C0            R2,  0x178, CTRL_ALU(1)     ; M
@@ -745,18 +752,33 @@ k_rmsnorm_matvec_swiglu_q8_0:
     S_IMAD_WIDE_U32_I   R34, R5, 1, R32, CTRL_ALU(4) ; su_ptr
     S_IMAD_WIDE_U32_I   R6,  R0, 8, R6,  CTRL_ALU(2) ; qg_ptr
     S_IMAD_WIDE_U32_I   R32, R0, 8, R32, CTRL_ALU(2) ; qu_ptr
+%if %1
     S_SHL_I             R8,  R0, 5, CTRL_ALU(2)      ; smem x_off = lane * 32
+%else
+    S_MOV_C0 R8, 0x170, CTRL_ALU(1)
+    S_MOV_C0 R9, 0x174, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R8, R0, 32, R8, CTRL_ALU(6)
+%endif
     S_SHF_R_U32_I       R3, R3, 8, CTRL_ALU(6)       ; n_iters = K / 256 (4)
 
 .mvs_lp:
     S_LDG_E_64          R12, R6,  0,  CTRL_WR_RD_WAIT(1, 0, 0, 1) ; wg (bar 1)
     S_LDG_E_U16         R14, R10, 0,  CTRL_WR_RD_WAIT(2, 0, 0, 1) ; sg (bar 2)
+%if %1
     S_LDS_128           R16, R8,  0,  CTRL_WR_RD_WAIT(3, 0, 0, 1) ; xb[0..3] from smem! (bar 3)
     S_LDS_128           R20, R8,  16, CTRL_WR_RD_WAIT(4, 0, 0, 1) ; xb[4..7] from smem! (bar 4)
+%else
+    S_LDG_E_128           R16, R8,  0,  CTRL_WR_RD_WAIT(3, 0, 0, 1) ; xb[0..3] from smem! (bar 3)
+    S_LDG_E_128           R20, R8,  16, CTRL_WR_RD_WAIT(4, 0, 0, 1) ; xb[4..7] from smem! (bar 4)
+%endif
     S_LDG_E_64          R36, R32, 0,  CTRL_WR_RD_WAIT(5, 0, 0, 4) ; wu (bar 5)
 
     S_IMAD_WIDE_U32_I   R6,  R28, 256,  R6,  CTRL_WAIT(1, 1)
+%if %1
     S_IADD3_I           R8,  R8,  1024, RZ,  CTRL_ALU(1)
+%else
+    S_IMAD_WIDE_U32_I R8,R28,1024,R8,CTRL_ALU(1)
+%endif
     S_IMAD_WIDE_U32_I   R10, R28, 16,   R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R32, R28, 256,  R32, CTRL_ALU(1)
     S_LDG_E_U16         R38, R34, 0,    CTRL_WR(0, 4)             ; su (bar 0!)
@@ -858,6 +880,13 @@ k_rmsnorm_matvec_swiglu_q8_0:
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_PAD_256
+%endmacro
+k_rmsnorm_matvec_swiglu_q8_0:
+    SWIGLU_MATVEC 1
+global k_matvec_swiglu_q8_0
+k_matvec_swiglu_q8_0:
+    SWIGLU_MATVEC 0
+
 
 ; ============================================================================
 ; KERNEL 6: k_fused_qk_rope_gqa (MEGA-FUSED QK-Norm + Split-Half RoPE + KV Store
@@ -882,20 +911,45 @@ k_rmsnorm_matvec_swiglu_q8_0:
 ;   c0[0x1a8] u64 sin_table_va
 ;   c0[0x1b0] u64 state_va      ([+4] = pos)
 ;   c0[0x1b8] u32 kv_head_stride_bytes (max_seq * 512)
-;   c0[0x1bc] u32 gqa_shift     (1 for 16Q/8KV, 2 for 16Q/4KV)
+;   c0[0x1bc] u32 gqa_recip (ceil(65536 / group_size))
 ;   c0[0x1c0] f32 att_scale     (1/sqrt(128))
 ;   c0[0x1c4] f32 eps           (1e-6)
 ;   c0[0x1c8] f32 inv_head_dim  (1/128)
 ; ============================================================================
 align 256
+%macro EXPAND_HALF4 3
+    S_F16_TO_F32_H0 %1,%2,CTRL_WAIT(%3,1)
+    S_F16_TO_F32_H1 (%1+1),%2,CTRL_ALU(1)
+    S_F16_TO_F32_H0 (%1+2),(%2+1),CTRL_ALU(1)
+    S_F16_TO_F32_H1 (%1+3),(%2+1),CTRL_ALU(6)
+%endmacro
+%assign MODEL_BIAS 0
+%rep 2
+%assign CACHE_HALF 0
+%rep 2
+%if MODEL_BIAS
+%if CACHE_HALF
+global k_fused_qk_rope_gqa_bias_f16
+k_fused_qk_rope_gqa_bias_f16:
+%else
+global k_fused_qk_rope_gqa_bias
+k_fused_qk_rope_gqa_bias:
+%endif
+%else
+%if CACHE_HALF
+global k_fused_qk_rope_gqa_f16
+k_fused_qk_rope_gqa_f16:
+%else
 k_fused_qk_rope_gqa:
+%endif
+%endif
     ; R0 = tid.x (0..511, bar 0), R1 = h = ctaid.x (0..15, bar 1)
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
     S_MOV_C0            R10, 0x1b0, CTRL_ALU(1)     ; state_va lo
     S_MOV_C0            R11, 0x1b4, CTRL_ALU(1)     ; state_va hi
     S_MOV_C0            R35, 0x1b8, CTRL_ALU(1)     ; kv_head_stride_bytes
-    S_MOV_C0            R3,  0x1bc, CTRL_ALU(4)     ; gqa_shift
+    S_MOV_C0            R3,  0x1bc, CTRL_ALU(4)     ; gqa_recip
 
     ; Load pos = [state_va + 4] -> R38 (bar 2)
     S_LDG_E             R38, R10, 4, CTRL_WR(2, 4)
@@ -904,16 +958,12 @@ k_fused_qk_rope_gqa:
     S_LOP3_I            R36, R0, 31, LOP3_AND, CTRL_WAIT(3, 2)
     S_SHF_R_U32_I       R37, R0, 5, CTRL_ALU(4)
 
-    ; Compute kv_h = (gqa_shift == 1) ? (h >> 1) : (h >> 2) -> R3, and P4 = is_primary_q_head!
-    S_SHF_R_U32_I       R16, R1, 1, CTRL_ALU(1)     ; h >> 1
-    S_SHF_R_U32_I       R17, R1, 2, CTRL_ALU(1)     ; h >> 2
-    S_ISETP_U32_I       CMP_EQ, P0, R3, 1, CTRL_YLD(13)
-    S_SEL_R             R3, R16, R17, P0, CTRL_ALU(2) ; R3 = kv_h
-    S_MOV_I             R16, 1, CTRL_ALU(1)
-    S_MOV_I             R17, 3, CTRL_ALU(2)
-    S_SEL_R             R16, R16, R17, P0, CTRL_ALU(6) ; gqa_mask = 1 or 3
-    S_LOP3_R            R16, R1, R16, LOP3_AND, CTRL_ALU(6) ; h & gqa_mask
-    S_ISETP_U32_I       CMP_EQ, P4, R16, 0, CTRL_YLD(13) ; P4 = 1 if primary Q head writes KV!
+    ; floor(h / group) using ceil(65536 / group) for h < 256.
+    S_IMAD_R R3,R1,R3,RZ,CTRL_ALU(6)
+    S_SHF_R_U32_I R3,R3,16,CTRL_ALU(6)
+    S_MOV_C0 R16,0x1cc,CTRL_ALU(6)
+    S_IMAD_R R16,R3,R16,RZ,CTRL_ALU(6)
+    S_ISETP_U32_R CMP_EQ,P4,R1,R16,CTRL_YLD(13)
 
     ; Warps 2..15 skip QK-norm/RoPE straight to .fqk_bar (warp-uniform!)
     S_ISETP_U32_I       CMP_GE, P1, R37, 2, CTRL_YLD(13)
@@ -947,6 +997,19 @@ k_fused_qk_rope_gqa:
     S_LDG_E_64          R20, R6, 0,   CTRL_WR(3, 1) ; nw_a0, nw_a1 (bar 3)
     S_LDG_E_64          R22, R6, 256, CTRL_WR(4, 4) ; nw_b0, nw_b1 (bar 4)
 
+%if MODEL_BIAS
+    S_MOV_C0 R40,0x1d8,CTRL_ALU(1)
+    S_MOV_C0 R41,0x1dc,CTRL_ALU(1)
+    S_MOV_C0 R40,0x1e0,CTRL_ALU(1),PRED_NP0
+    S_MOV_C0 R41,0x1e4,CTRL_ALU(6),PRED_NP0
+    S_IMAD_WIDE_U32_I R40,R12,1,R40,CTRL_ALU(6)
+    S_LDG_E_64 R42,R40,0,CTRL_WR_WAIT(0,3,1)
+    S_LDG_E_64 R44,R40,256,CTRL_WR(1,4)
+    S_FADD_R R16,R16,R42,CTRL_WAIT(3,1)
+    S_FADD_R R17,R17,R43,CTRL_ALU(1)
+    S_FADD_R R18,R18,R44,CTRL_ALU(1)
+    S_FADD_R R19,R19,R45,CTRL_ALU(6)
+%endif
     ; Wait bar 2 (mask=4, pos in R38): compute cos/sin addresses and issue LDG.E.64 (bars 2, 5)
     S_MOV_C0            R8,  0x1a0, CTRL_ALU(1)     ; cos_table_va lo
     S_MOV_C0            R9,  0x1a4, CTRL_ALU(1)     ; cos_table_va hi
@@ -957,6 +1020,10 @@ k_fused_qk_rope_gqa:
     S_IMAD_WIDE_U32_I   R10, R15, 1, R10, CTRL_ALU(6)
     S_LDG_E_64          R24, R8,  0, CTRL_WR(2, 1)  ; cos0, cos1 (bar 2)
     S_LDG_E_64          R26, R10, 0, CTRL_WR(5, 4)  ; sin0, sin1 (bar 5)
+
+    S_MOV_C0 R33,0x1d0,CTRL_ALU(6)
+    S_ISETP_U32_I CMP_EQ,P1,R33,0,CTRL_WAIT_YLD(27,13)
+    S_BRA .skip_qk_norm,PRED_P1,CTRL_ALU(5)
 
     ; Wait bar 0+1 (mask=3): ss = a0^2 + a1^2 + b0^2 + b1^2 -> 5x SHFL.BFLY -> inv_rms
     S_FMUL_R            R33, R16, R16, CTRL_WAIT(3, 1)
@@ -991,6 +1058,7 @@ k_fused_qk_rope_gqa:
     S_FMUL_R            R18, R18, R22, CTRL_ALU(1)
     S_FMUL_R            R19, R19, R23, CTRL_ALU(4)
 
+.skip_qk_norm:
     ; Wait bar 2+5 (mask=36): Split-half NeoX RoPE -> R28,R29 (lo) & R30,R31 (hi)
     S_FMUL_R            R28, R16, R24, CTRL_WAIT(36, 1)
     S_FMUL_R            R33, R18, R26, CTRL_ALU(1)
@@ -1031,6 +1099,17 @@ k_fused_qk_rope_gqa:
     S_LDG_E_64          R20, R10, 0,   CTRL_WR(0, 1)
     S_LDG_E_64          R22, R10, 256, CTRL_WR(1, 4)
 
+%if MODEL_BIAS
+    S_MOV_C0 R40,0x1e8,CTRL_ALU(1)
+    S_MOV_C0 R41,0x1ec,CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R40,R12,1,R40,CTRL_ALU(6)
+    S_LDG_E_64 R42,R40,0,CTRL_WR(2,1)
+    S_LDG_E_64 R44,R40,256,CTRL_WR(3,4)
+    S_FADD_R R20,R20,R42,CTRL_WAIT(15,1)
+    S_FADD_R R21,R21,R43,CTRL_ALU(1)
+    S_FADD_R R22,R22,R44,CTRL_ALU(1)
+    S_FADD_R R23,R23,R45,CTRL_ALU(6)
+%endif
     ; Wait bar 0+1 (mask=3): store V_cur -> smem_v_cur (0x2480)
     S_STS               R14, 0x2480, R20, CTRL_WAIT(3, 1)
     S_STS               R14, 0x2484, R21, CTRL_ALU(1)
@@ -1044,14 +1123,28 @@ k_fused_qk_rope_gqa:
     S_MOV_C0            R8, 0x198, CTRL_ALU(1)      ; v_cache_l_va lo
     S_MOV_C0            R9, 0x19c, CTRL_ALU(4)      ; v_cache_l_va hi
     S_IMAD_I            R24, R38, 512, R14, CTRL_ALU(6)
+%if CACHE_HALF
+    S_SHF_R_U32_I R24,R24,1,CTRL_ALU(6)
+%endif
     S_IMAD_R            R24, R3,  R35, R24, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6,  R24, 1, R6, CTRL_ALU(2)
     S_IMAD_WIDE_U32_I   R8,  R24, 1, R8, CTRL_ALU(6)
+%if CACHE_HALF
+    S_F32_TO_F16_PACK R28,R29,R28,CTRL_ALU(1)
+    S_F32_TO_F16_PACK R30,R31,R30,CTRL_ALU(1)
+    S_F32_TO_F16_PACK R20,R21,R20,CTRL_ALU(1)
+    S_F32_TO_F16_PACK R22,R23,R22,CTRL_ALU(6)
+    S_STG_E R6,0,R28,CTRL_ALU(1)
+    S_STG_E R6,128,R30,CTRL_ALU(1)
+    S_STG_E R8,0,R20,CTRL_ALU(1)
+    S_STG_E R8,128,R22,CTRL_ALU(4)
+%else
     S_STG_E_64          R6, 0,   R28, CTRL_ALU(1)
     S_STG_E_64          R6, 256, R30, CTRL_ALU(1)
     S_STG_E_64          R8, 0,   R20, CTRL_ALU(1)
     S_STG_E_64          R8, 256, R22, CTRL_ALU(4)
 
+%endif
 .fqk_bar:
     ; Synchronize all 16 warps: smem_q, smem_k_cur, smem_v_cur ready & pos (bar 2) ready!
     S_BAR_SYNC          CTRL_WAIT(4, 6)
@@ -1068,6 +1161,9 @@ k_fused_qk_rope_gqa:
     S_MOV_C0            R8, 0x198, CTRL_ALU(1)      ; v_cache_l_va lo
     S_MOV_C0            R9, 0x19c, CTRL_ALU(4)      ; v_cache_l_va hi
     S_IMAD_I            R16, R37, 512, R33, CTRL_ALU(6)
+%if CACHE_HALF
+    S_SHF_R_U32_I R16,R16,1,CTRL_ALU(6)
+%endif
     S_IMAD_R            R16, R3,  R35, R16, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R16, 1, R6, CTRL_ALU(2)
     S_IMAD_WIDE_U32_I   R8, R16, 1, R8, CTRL_ALU(2)
@@ -1111,10 +1207,19 @@ k_fused_qk_rope_gqa:
     S_ISETP_U32_R       CMP_GE, P3, R29, R38, CTRL_YLD(13) ; warp-uniform: t >= pos?
     S_BRA               .att_loop_done, PRED_P3, CTRL_ALU(5)
 
+%if CACHE_HALF
+    S_LDG_E_64 R40,R6,0,CTRL_WR_RD_WAIT(1,0,0,2)
+    S_LDG_E_64 R42,R8,0,CTRL_WR_RD_WAIT(2,0,0,4)
+    S_IMAD_WIDE_U32_I R6,R28,4096,R6,CTRL_WAIT(1,2)
+    S_IMAD_WIDE_U32_I R8,R28,4096,R8,CTRL_ALU(2)
+    EXPAND_HALF4 R16,R40,2
+    EXPAND_HALF4 R20,R42,4
+%else
     S_LDG_E_128         R16, R6, 0, CTRL_WR_RD_WAIT(1, 0, 0, 2) ; k0..k3 (bar 1)
     S_LDG_E_128         R20, R8, 0, CTRL_WR_RD_WAIT(2, 0, 0, 4) ; v0..v3 (bar 2)
     S_IMAD_WIDE_U32_I   R6, R28, 8192, R6, CTRL_WAIT(1, 2)
     S_IMAD_WIDE_U32_I   R8, R28, 8192, R8, CTRL_ALU(2)
+%endif
     S_IADD3_I           R29, R29, 16, RZ, CTRL_ALU(2)
 
     S_FMUL_R            R33, R12, R16, CTRL_WAIT(2, 1)
@@ -1230,6 +1335,11 @@ k_fused_qk_rope_gqa:
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_PAD_256
+%assign CACHE_HALF 1
+%endrep
+%assign MODEL_BIAS 1
+%endrep
+
 
 ; (SwiGLU is now fused directly into k_matvec_swiglu_q8_0!)
 
@@ -1381,6 +1491,7 @@ k_argmax_p2:
     S_END_KERNEL
     S_PAD_256
 
+%include "matvec_128.inc"
 %include "kernels_prefill_sm86.asm"
 
 align 256

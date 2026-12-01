@@ -12,6 +12,10 @@ default rel
 
 %include "constants.inc"
 
+extern sys_mmap_anon, sys_munmap
+extern gg_im_end, gg_newline, str_len
+extern kv_fp16
+extern gg_arch, gg_encode_prompt
 extern g_ctx
 extern g_gpu
 extern gpu_model_init
@@ -29,6 +33,23 @@ extern write_u64
 extern write_f64_2dp
 
 section .rodata
+opt_chat: db "--chat",0
+opt_tg: db "--bench-tg",0
+cmd_clear: db "/clear",0
+cmd_stats: db "/stats",0
+cmd_quit: db "/quit",0
+cmd_exit: db "/exit",0
+msg_turn: db 10,"> ",0
+msg_full: db "Context limit reached. Use /clear or increase --max-seq.",10,0
+msg_large: db "Input line is too long.",10,0
+msg_state: db "KV ",0
+msg_slash: db "/",0
+msg_pp: db "  prefill ",0
+msg_tg: db " tok/s  decode ",0
+msg_tps: db " tok/s",10,0
+msg_input_ids: db "Prompt token IDs: ",0
+opt_half: db "--kv-fp16",0
+opt_full: db "--kv-fp32",0
 opt_m:          db "-m", 0
 opt_p:          db "-p", 0
 opt_n:          db "-n", 0
@@ -44,10 +65,11 @@ opt_help2:      db "--help", 0
 
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
-msg_usage:      db "Usage: asm-llm-gpu -m <model-v2.asmbin> [-p prompt] [-n max_tok] [--gpu 0] [--max-seq 2048] [--raw] [--think] [--tokens]", 10, 0
+msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+           db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10,0
 msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Ampere SM86 SASS ===", 10
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv03_00", 10, 0
-msg_load_ok:    db "[OK] Loaded .asmbin v2 into RTX 3090 GDDR6X VRAM + baked ", 0
+msg_load_ok:    db "[OK] Loaded model into VRAM + baked ", 0
 msg_load_qmds:  db "-QMD chained GPU graph (", 0
 msg_ms_end:     db " ms)", 10, 0
 msg_load_err:   db "[FAIL] gpu_model_init failed: err=", 0
@@ -69,6 +91,17 @@ d_1e9:          dq 1000000000.0
 
 section .bss
 alignb 8
+%define CHAT_LINE_BYTES (1<<20)
+chat_line: resb CHAT_LINE_BYTES
+input_buf: resb 4096
+input_pos: resq 1
+input_end: resq 1
+cfg_chat: resq 1
+cfg_bench_tg: resq 1
+kv_pos: resq 1
+turn_limit: resq 1
+last_pp: resq 1
+last_tg: resq 1
 cfg_model:      resq 1
 cfg_prompt:     resq 1
 cfg_max_gen:    resq 1
@@ -109,6 +142,45 @@ _start:
     jae     .args_done
     mov     r14, [r13 + rbx*8]
 
+    mov     rdi,r14
+    lea     rsi,[opt_chat]
+    call    str_eq
+    test    eax,eax
+    jz      .try_bench
+    mov     qword [cfg_chat],1
+    jmp     .advance
+.try_bench:
+    mov     rdi,r14
+    lea     rsi,[opt_tg]
+    call    str_eq
+    test    eax,eax
+    jz      .try_half
+    inc     rbx
+    cmp     rbx,r12
+    jae     .show_usage
+    mov     rdi,[r13+rbx*8]
+    call    parse_u64
+    mov     [cfg_bench_tg],rax
+    inc     rax
+    mov     [cfg_max_gen],rax
+    jmp     .advance
+.try_half:
+    mov     rdi,r14
+    lea     rsi,[opt_half]
+    call    str_eq
+    test    eax,eax
+    jz      .try_full
+    mov     dword [kv_fp16],1
+    jmp     .advance
+.try_full:
+    mov     rdi,r14
+    lea     rsi,[opt_full]
+    call    str_eq
+    test    eax,eax
+    jz      .try_model
+    mov     dword [kv_fp16],0
+    jmp     .advance
+.try_model:
     mov     rdi, r14
     lea     rsi, [rel opt_m]
     call    str_eq
@@ -181,6 +253,7 @@ _start:
     test    eax, eax
     jnz     .show_usage
 
+.advance:
     inc     rbx
     jmp     .arg_lp
 
@@ -336,6 +409,87 @@ _start:
 
     ; 2. Tokenize prompt (or synthesize N tokens when --bench-pp N is set)
     lea     rbx, [rel g_ctx]
+    mov     rax,[rbx+CTX_MAX_SEQ]
+    mov     [turn_limit],rax
+    cmp     qword [cfg_chat],0
+    je      .one_prompt
+    cmp     qword [gg_arch],0
+    je      .chat_read
+    cmp     dword [gg_im_end],-1
+    je      .show_usage
+.chat_read:
+    mov     edi,2
+    lea     rsi,[msg_turn]
+    call    write_cstr
+    call    read_chat_line
+    test    eax,eax
+    jz      .exit_ok
+    js      .line_too_large
+    cmp     byte [chat_line],0
+    je      .chat_read
+%macro command 2
+    lea     rdi,[chat_line]
+    lea     rsi,[%1]
+    call    str_eq
+    test    eax,eax
+    jnz     %2
+%endmacro
+    command cmd_clear,.clear
+    command cmd_stats,.stats
+    command cmd_quit,.exit_ok
+    command cmd_exit,.exit_ok
+    lea     rax,[chat_line]
+    mov     [cfg_prompt],rax
+    mov     qword [cfg_raw],0
+    mov     rax,[rbx+CTX_MAX_SEQ]
+    mov     edx,2
+    cmp     qword [gg_arch],1
+    jne     .reserve
+    dec     edx
+.reserve:
+    sub     rax,rdx
+    jc      .context_full
+    mov     [turn_limit],rax
+    jmp     .do_tokenize
+.clear:
+    mov     qword [kv_pos],0
+    mov     qword [last_pp],0
+    mov     qword [last_tg],0
+    jmp     .chat_read
+.stats:
+%macro status_text 1
+    mov     edi,2
+    lea     rsi,[%1]
+    call    write_cstr
+%endmacro
+    status_text msg_state
+    mov     edi,2
+    mov     rsi,[kv_pos]
+    call    write_u64
+    status_text msg_slash
+    mov     edi,2
+    mov     rsi,[rbx+CTX_MAX_SEQ]
+    call    write_u64
+    status_text msg_pp
+    mov     edi,2
+    vmovsd  xmm0,[last_pp]
+    call    write_f64_2dp
+    status_text msg_tg
+    mov     edi,2
+    vmovsd  xmm0,[last_tg]
+    call    write_f64_2dp
+    status_text msg_tps
+    jmp     .chat_read
+.line_too_large:
+    status_text msg_large
+    jmp     .chat_read
+.context_full:
+    status_text msg_full
+    cmp     qword [cfg_chat],0
+    jne     .chat_read
+    mov     edi,1
+    call    sys_exit_group
+.one_prompt:
     mov     r12, [rel cfg_bench_pp]
     test    r12, r12
     jz      .do_tokenize
@@ -350,22 +504,83 @@ _start:
     jae     .tokens_ready
     lea     eax, [ecx + 100]
     and     eax, 0x3fff
+    cmp     rax,[rbx+CTX_VOCAB_SIZE]
+    jb      .bench_id
+    xor     edx,edx
+    div     qword [rbx+CTX_VOCAB_SIZE]
+    mov     eax,edx
+.bench_id:
     mov     [rbp + rcx*4], eax
     inc     rcx
     jmp     .bp_fill_lp
 
 .do_tokenize:
-    mov     rdi, [rel cfg_prompt]
+    mov     rdi,[cfg_prompt]
     mov     rsi, [rbx + CTX_BUF_PROMPT]
-    mov     rdx, MAX_PROMPT_TOKENS
+    mov     rdx,[rbx+CTX_MAX_SEQ]
     mov     rcx, [rel cfg_raw]
     mov     r8,  [rel cfg_think]
+    cmp     qword [gg_arch],0
+    jne     .gg_prompt
+    push    rdi
+    call    str_len
+    mov     r12,rax
+    add     r12,16
+    lea     rdi,[r12*4]
+    call    sys_mmap_anon
+    pop     rdi
+    test    rax,rax
+    js      .context_full
+    mov     r15,rax
+    mov     rsi,rax
+    mov     rdx,r12
+    mov     rcx,[cfg_raw]
+    mov     r8,[cfg_think]
     call    tok_build_chat_prompt
+    mov     r14,rax
+    cmp     rax,[rbx+CTX_MAX_SEQ]
+    ja      .release_prompt
+    mov     rcx,rax
+    mov     rdi,[rbx+CTX_BUF_PROMPT]
+    mov     rsi,r15
+    rep     movsd
+.release_prompt:
+    mov     rdi,r15
+    lea     rsi,[r12*4]
+    call    sys_munmap
+    mov     rax,r14
+    jmp     .encoded
+.gg_prompt:
+    xor     r9d,r9d
+    cmp     qword [kv_pos],0
+    sete    r9b
+    call    gg_encode_prompt
+    test    rax,rax
+    js      .context_full
+.encoded:
     mov     r12, rax                    ; r12 = n_prompt_tokens
 .tokens_ready:
     test    r12, r12
     jz      .exit_ok
-
+    mov     rax,[kv_pos]
+    add     rax,r12
+    cmp     rax,[turn_limit]
+    ja      .context_full
+    cmp     qword [cfg_print_toks],0
+    je      .input_done
+    status_text msg_input_ids
+    xor     ebp,ebp
+.print_input:
+    mov     rax,[rbx+CTX_BUF_PROMPT]
+    mov     esi,[rax+rbp*4]
+    mov     edi,2
+    call    write_u64
+    status_text msg_sp
+    inc     rbp
+    cmp     rbp,r12
+    jb      .print_input
+    status_text msg_nl
+.input_done:
     mov     edi, 2
     lea     rsi, [rel msg_prompt_tok]
     call    write_cstr
@@ -380,7 +595,7 @@ _start:
     call    sys_clock_ns
     mov     r14, rax                    ; t_pref_0
 
-    xor     r13d, r13d                  ; pos = 0
+    mov     r13,[kv_pos]
     mov     rbp, [rbx + CTX_BUF_PROMPT]
     xor     r15d, r15d                  ; next_tok
 
@@ -391,7 +606,7 @@ _start:
 
     mov     rdi, rbp                    ; prompt_ids_ptr
     mov     rsi, r12                    ; n_tokens
-    xor     edx, edx                    ; start_pos = 0
+    mov     rdx,r13
     mov     ecx, 1                      ; compute_logits = 1
     cmp     qword [rel cfg_max_gen], 0
     jne     .do_batch_pp
@@ -399,16 +614,18 @@ _start:
 .do_batch_pp:
     call    gpu_prefill_batch
     mov     r15d, eax                   ; first generated token (when compute_logits=1)
-    mov     r13, r12                    ; pos = n_prompt_tokens
+    add     r13,r12
     jmp     .prefill_done
 
 .prefill_lp:
-    cmp     r13, r12
+    mov     rax,r13
+    sub     rax,[kv_pos]
+    cmp     rax,r12
     jae     .prefill_done
-    mov     edi, [rbp + r13*4]          ; tok_id
+    mov     edi,[rbp+rax*4]          ; tok_id
     mov     rsi, r13                    ; pos
     xor     edx, edx                    ; compute_logits = 0
-    lea     rax, [r13 + 1]
+    inc     rax
     cmp     rax, r12
     jne     .do_pref_fwd
     cmp     qword [rel cfg_max_gen], 0
@@ -434,29 +651,43 @@ _start:
 .decode_lp:
     cmp     rbp, [rel cfg_max_gen]
     jae     .decode_done
-    cmp     r13, [rbx + CTX_MAX_SEQ]
+    cmp     r13,[turn_limit]
     jae     .decode_done
 
+    cmp     qword [cfg_bench_tg],0
+    jne     .record
     ; Check EOS
+    cmp     qword [gg_arch],0
+    je      .model_eos
+    cmp     r15d,[gg_im_end]
+    je      .decode_done
+.model_eos:
     cmp     r15, [rbx + CTX_EOS_1]
     je      .decode_done
     cmp     r15, [rbx + CTX_EOS_2]
     je      .decode_done
 
+.record:
     ; Record token ID & stream decoded UTF-8 to stdout
     mov     rax, [rbx + CTX_BUF_GEN]
     mov     [rax + rbp*4], r15d
     inc     rbp
 
+    cmp     qword [cfg_bench_tg],0
+    jne     .after_write
     mov     edi, r15d
     call    tok_write_stdout
+.after_write:
+    cmp     qword [cfg_chat],0
+    jne     .advance_kv
 
     ; If we already hit max_gen or max_seq, skip trailing forward
     cmp     rbp, [rel cfg_max_gen]
     jae     .decode_done
-    cmp     r13, [rbx + CTX_MAX_SEQ]
+    cmp     r13,[turn_limit]
     jae     .decode_done
 
+.advance_kv:
     ; Run next decode step on RTX 3090 (1 doorbell write -> 256 SM86 SASS kernels!)
     mov     edi, r15d
     mov     rsi, r13
@@ -472,6 +703,29 @@ _start:
     pop     r14                         ; r14 = pref_ns
     push    rax                         ; [rsp] = dec_ns
 
+    cmp     qword [cfg_chat],0
+    je      .ids
+    ; Feed the terminator and newline once. Every emitted assistant token
+    ; already has a KV row, including the last token at the generation limit.
+    mov     edi,TOK_IM_END
+    cmp     qword [gg_arch],0
+    cmovne  edi,[gg_im_end]
+    mov     rsi,r13
+    xor     edx,edx
+    call    gpu_forward
+    inc     r13
+    cmp     qword [gg_arch],1
+    je      .closed_turn
+    mov     edi,TOK_NL
+    cmp     qword [gg_arch],0
+    cmovne  edi,[gg_newline]
+    mov     rsi,r13
+    xor     edx,edx
+    call    gpu_forward
+    inc     r13
+.closed_turn:
+    mov     [kv_pos],r13
+.ids:
     ; Optional: print raw generated token IDs for exact parity verification
     cmp     qword [rel cfg_print_toks], 0
     je      .print_stats
@@ -522,6 +776,7 @@ _start:
     vmulsd  xmm0, xmm0, [rel d_1e9]
     vcvtsi2sd xmm1, xmm1, r14
     vdivsd  xmm0, xmm0, xmm1
+    vmovsd  [last_pp],xmm0
     mov     edi, 2
     call    write_f64_2dp
 
@@ -531,6 +786,8 @@ _start:
     lea     rsi, [rel msg_stats4]
     call    write_cstr
     mov     r13, rbp
+    cmp     qword [cfg_chat],0
+    jne     .dec_print
     cmp     r13, 1
     jbe     .dec_zero
     dec     r13
@@ -561,12 +818,21 @@ _start:
 .dec_zero_tps:
     vxorpd  xmm0, xmm0, xmm0
 .dec_print_tps:
+    vmovsd  [last_tg],xmm0
     mov     edi, 2
     call    write_f64_2dp
     mov     edi, 2
     lea     rsi, [rel msg_stats5]
     call    write_cstr
 
+    cmp     qword [cfg_chat],0
+    je      .exit_ok
+    mov     rax,[kv_pos]
+    cmp     rax,[turn_limit]
+    jae     .context_full
+    jmp     .chat_read
 .exit_ok:
     xor     edi, edi
     call    sys_exit_group
+
+%include "chat_io.inc"
