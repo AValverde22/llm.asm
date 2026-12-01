@@ -1,0 +1,71 @@
+# Phase 09: Bootable Zero-Userspace GPU ISO (Pure x86-64 NASM PID 1 + SM86 SASS)
+# Zero libc. Zero libcuda.so. Zero bash/busybox/systemd. Built ONLY with nasm + ld.
+
+NASM      := nasm
+LD        := ld
+SHARED    := ../shared
+GPU_SASS  := ../07-gpu-sass
+BUILD     := build
+NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
+LDFLAGS   := -static -nostdlib --gc-sections -s
+
+OBJS := \
+	$(BUILD)/nvrm.o \
+	$(BUILD)/kernels_sm86.o \
+	$(BUILD)/gpu_model.o \
+	$(BUILD)/pid1_gpu_os.o \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/tokenizer.o \
+	$(BUILD)/math.o
+
+MODEL     ?= /mnt/ssd/models/qwen3-0.6b/asm-q8_0/qwen3-0.6b-q8_0-fp16s.asmbin
+ISO_OUT   ?= out/asm-llm-gpu-qwen3-0.6b.iso
+GPU_IDX   ?= 3
+
+.PHONY: all iso verify-static verify-sass clean
+
+all: $(BUILD)/asm-llm-gpu-os
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(GPU_SASS)/nvrm_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/asm-llm-gpu-os: $(OBJS)
+	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+	ls -lh $@
+
+verify-static: $(BUILD)/asm-llm-gpu-os
+	@file $(BUILD)/asm-llm-gpu-os
+	@ldd $(BUILD)/asm-llm-gpu-os 2>&1 || true
+	@! readelf -l $(BUILD)/asm-llm-gpu-os | grep -q INTERP
+
+verify-sass: $(BUILD)/kernels_sm86.o
+	objcopy -O binary -j .rodata $(BUILD)/kernels_sm86.o $(BUILD)/kernels_sm86.bin
+	nvdisasm -b SM86 $(BUILD)/kernels_sm86.bin > /dev/null
+	@echo "[OK] nvdisasm -b SM86 verified 0 errors ($$(stat -c %s $(BUILD)/kernels_sm86.bin) bytes)"
+
+iso: $(BUILD)/asm-llm-gpu-os
+	./build_iso.sh --binary $(BUILD)/asm-llm-gpu-os --model "$(MODEL)" --output "$(ISO_OUT)"
+
+clean:
+	rm -rf $(BUILD) staging out
