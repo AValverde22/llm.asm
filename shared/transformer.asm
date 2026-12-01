@@ -173,8 +173,13 @@ model_init:
 %endif
 
     ; The whole fixed header must be there before any field is read
+%ifdef QWEN35
+    lea     rax, [rel me_short3]
+    cmp     r14, ASMBIN_V3_HEADER_BYTES
+%else
     lea     rax, [rel me_short]
     cmp     r14, ASMBIN_HEADER_BYTES
+%endif
     jb      .err_shape
 
 %ifdef QWEN35
@@ -195,12 +200,14 @@ model_init:
     jne     .err_bad_hdr
 %ifndef QWEN35
 .ver_ok:
+%endif
     ; Shape / layout checks
     mov     rdi, r15
     mov     rsi, r14
     call    model_check
     test    rax, rax
     jnz     .err_shape
+%ifndef QWEN35
     mov     eax, [r15 + HDR_VERSION]
 %endif
     xor     ecx, ecx
@@ -351,7 +358,7 @@ model_init:
     mov     [rbx + CTX_FINAL_NORM_PTR], rax
 
 %ifdef QWEN35
-    ; Count full-attention / DeltaNet layers; refuse unknown types and unsupported DeltaNet shapes
+    ; Count full-attention / DeltaNet layers (model_check accepted every type and the DeltaNet shape)
     mov     rcx, [rbx + CTX_N_LAYERS]
     mov     rdx, [rbx + CTX_LAYER_TABLE]
     xor     r12d, r12d                  ; n_full
@@ -365,8 +372,6 @@ model_init:
     inc     r12
     jmp     .t_next
 .t_not_full:
-    cmp     eax, LAYER_TYPE_LINEAR_ATTN
-    jne     .err_layer_type
     inc     r13
 .t_next:
     add     rdx, DESC_STRIDE
@@ -375,23 +380,6 @@ model_init:
 .type_chk_done:
     mov     [rbx + CTX_N_FULL], r12
     mov     [rbx + CTX_N_LIN], r13
-    test    r13, r13
-    jz      .lin_cfg_ok
-    ; DeltaNet kernel assumptions: Hk == Hv <= 32, Dk == Dv == 128, conv kernel 4
-    mov     eax, [r15 + HDR_N_LIN_K_HEADS]
-    cmp     eax, [r15 + HDR_N_LIN_V_HEADS]
-    jne     .err_layer_type
-    cmp     eax, 32
-    ja      .err_layer_type
-    test    eax, eax
-    jz      .err_layer_type
-    cmp     dword [r15 + HDR_LIN_K_DIM], 128
-    jne     .err_layer_type
-    cmp     dword [r15 + HDR_LIN_V_DIM], 128
-    jne     .err_layer_type
-    cmp     dword [r15 + HDR_CONV_K], 4
-    jne     .err_layer_type
-.lin_cfg_ok:
 
 %endif
     ; Compute single anonymous mmap arena size for all activation buffers + KV cache
@@ -611,14 +599,6 @@ model_init:
     call    sys_munmap
     mov     rax, -3
     jmp     .ret
-%ifdef QWEN35
-.err_layer_type:
-    mov     rdi, r15
-    mov     rsi, r14
-    call    sys_munmap
-    mov     rax, -5                     ; unsupported layer type (callers print a message)
-    jmp     .ret
-%endif
 %ifndef BARE_METAL
 .err_mmap:
     mov     rax, -2
@@ -639,10 +619,14 @@ model_init:
     pop     rbx
     ret
 
-%ifndef QWEN35
 ; ----------------------------------------------------------------------------
 ; const char *model_check(const void *base, uint64 size)
 ; rdi = mapped .asmbin (magic and version already checked), rsi = file size.
+%ifdef QWEN35
+; v3: instead of the uniform layer stride, the per-layer descriptor table and
+; every tensor extent it references are checked, plus the v3 header fields the
+; kernel uses (flags, flags2, rotary dims, token ids, DeltaNet shape).
+%endif
 ; Returns 0 if the engine supports the header's shape and every tensor and
 ; tokenizer table lies inside the file, else a NUL-terminated "error: ...\n"
 ; line (model_init then returns -5 and main prints it). All arithmetic is
@@ -729,13 +713,68 @@ model_check:
 
     ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
     mov     ecx, 3
+%ifndef QWEN35
     cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V2
     je      .mc_sh4
+%endif
     test    dword [rdi + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     jz      .mc_sh
 .mc_sh4:
     mov     ecx, 4
 .mc_sh:
+%ifdef QWEN35
+    mov     r8, r9
+    shr     r8, cl
+    add     r8, r9                      ; r8 = row_stride(dim)
+    ; v3 header fields: no unknown flag bits
+    lea     rax, [rel me_flags]
+    test    dword [rdi + HDR_FLAGS], ~(HDR_FLAG_TIED_EMB | HDR_FLAG_QK_NORM | HDR_FLAG_FP16_SCALES)
+    jnz     .mc_ret
+    test    dword [rdi + HDR_FLAGS2], ~(HDR_FLAG2_ATTN_OUT_GATE | HDR_FLAG2_NORMS_1PW_BAKED)
+    jnz     .mc_ret
+    ; rotary dims: 0 (= head_dim) or a multiple of 16 up to head_dim
+    lea     rax, [rel me_rot]
+    mov     edx, [rdi + HDR_ROT_DIM]
+    test    edx, 15
+    jnz     .mc_ret
+    cmp     rdx, r11
+    ja      .mc_ret
+    ; chat token ids (0 = built-in Qwen3 id) and the argmax limit within the vocabulary
+    lea     rax, [rel me_tokid]
+    mov     edx, [rdi + HDR_VOCAB_SIZE]
+    cmp     [rdi + HDR_ARGMAX_LIMIT], edx
+    ja      .mc_ret
+    mov     esi, HDR_TOK_ENDOFTEXT
+.mc_tokid:
+    cmp     [rdi + rsi], edx
+    jae     .mc_ret
+    add     esi, 4
+    cmp     esi, HDR_TOK_NL2
+    jbe     .mc_tokid
+    ; DeltaNet dims: all zero (then no DeltaNet layer may appear), or the one
+    ; shape the kernel runs: Hk == Hv in 1..32, Dk == Dv == 128, conv kernel 4
+    lea     rax, [rel me_lin]
+    mov     edx, [rdi + HDR_N_LIN_K_HEADS]
+    or      edx, [rdi + HDR_N_LIN_V_HEADS]
+    or      edx, [rdi + HDR_LIN_K_DIM]
+    or      edx, [rdi + HDR_LIN_V_DIM]
+    or      edx, [rdi + HDR_CONV_K]
+    jz      .mc_lin_ok
+    mov     edx, [rdi + HDR_N_LIN_V_HEADS]
+    cmp     edx, [rdi + HDR_N_LIN_K_HEADS]
+    jne     .mc_ret
+    test    edx, edx
+    jz      .mc_ret
+    cmp     edx, 32
+    ja      .mc_ret
+    cmp     dword [rdi + HDR_LIN_K_DIM], 128
+    jne     .mc_ret
+    cmp     dword [rdi + HDR_LIN_V_DIM], 128
+    jne     .mc_ret
+    cmp     dword [rdi + HDR_CONV_K], 4
+    jne     .mc_ret
+.mc_lin_ok:
+%else
     ; one layer, same pointer walk as transformer_forward (every factor is at
     ; most MODEL_MAX_K + MODEL_MAX_K/8, so the sum stays below 2^33)
     mov     r8, r9
@@ -774,9 +813,105 @@ model_check:
     cmp     rax, [rdi + HDR_LAYER_STRIDE]
     lea     rax, [rel me_stride]
     ja      .mc_ret
+%endif
 
     ; every section inside the file: off <= size && len <= size - off
     mov     r15, r14                    ; .mc_in bound = file size
+%ifdef QWEN35
+    ; The layer descriptor table, then every tensor each descriptor references.
+    ; A Q8 matrix [M, K] takes M * row_stride(K) bytes, which equals
+    ; K * row_stride(dim) when M == dim (dim and K are multiples of 32), so every
+    ; size below is (rows or K) * r8. All products stay below 2^31.
+    lea     rax, [rel me_ltab]
+    imul    rsi, r12, DESC_STRIDE       ; n_layers <= 255
+    mov     rdx, [rdi + HDR_OFF_LAYER_TABLE]
+    call    .mc_in
+    xor     r12d, r12d                  ; layer index
+.mc_layer:
+    cmp     r12d, [rdi + HDR_N_LAYERS]
+    jae     .mc_layers_ok
+    imul    r14, r12, DESC_STRIDE
+    add     r14, [rdi + HDR_OFF_LAYER_TABLE]
+    add     r14, rdi                    ; descriptor (inside the file, checked above)
+    lea     rax, [rel me_lrange]
+    lea     rsi, [r9 * 4]               ; in_norm, post_norm f32[dim]
+    mov     rdx, [r14 + DSLOT_IN_NORM]
+    call    .mc_in
+    mov     rdx, [r14 + DSLOT_POST_NORM]
+    call    .mc_in
+    lea     rsi, [r10 + r10]
+    imul    rsi, r8                     ; gate | up: 2 * hidden_dim rows
+    mov     rdx, [r14 + DSLOT_W_GATEUP]
+    call    .mc_in
+    mov     rsi, r10
+    imul    rsi, r8                     ; down [dim, hidden_dim]
+    mov     rdx, [r14 + DSLOT_W_DOWN]
+    call    .mc_in
+    mov     edx, [r14 + DESC_TYPE]
+    cmp     edx, LAYER_TYPE_FULL_ATTN
+    je      .mc_full
+    lea     rax, [rel me_ltype]
+    cmp     edx, LAYER_TYPE_LINEAR_ATTN
+    jne     .mc_ret
+    ; DeltaNet: the header's shape was checked above; Hv == 0 means it has none
+    lea     rax, [rel me_lin]
+    mov     esi, [rdi + HDR_N_LIN_V_HEADS]
+    test    esi, esi
+    jz      .mc_ret
+    lea     rax, [rel me_lrange]
+    shl     rsi, 9                      ; [qkv | z]: 2*Hk*Dk + 2*Hv*Dv = 512*Hv rows
+    imul    rsi, r8
+    mov     rdx, [r14 + DSLOT_W_PROJ]
+    call    .mc_in
+    mov     esi, [rdi + HDR_N_LIN_V_HEADS]
+    shl     rsi, 7                      ; out_proj [dim, Hv*Dv]
+    imul    rsi, r8
+    mov     rdx, [r14 + DSLOT_W_OUT]
+    call    .mc_in
+    imul    esi, [rdi + HDR_N_LIN_V_HEADS], 4 * 384 * 4   ; conv_w f32 [4][2*Hk*Dk + Hv*Dv]
+    mov     rdx, [r14 + DESC_OFFS + 6*8]
+    call    .mc_in
+    mov     esi, [rdi + HDR_N_LIN_V_HEADS]
+    shl     esi, 2                      ; negExpA, dt_bias f32[Hv]
+    mov     rdx, [r14 + DESC_OFFS + 7*8]
+    call    .mc_in
+    mov     rdx, [r14 + DESC_OFFS + 8*8]
+    call    .mc_in
+    mov     esi, 128 * 4                ; gnorm_w f32[Dv]
+    mov     rdx, [r14 + DESC_OFFS + 9*8]
+    call    .mc_in
+    mov     esi, [rdi + HDR_N_LIN_V_HEADS]
+    imul    rsi, r9
+    shl     rsi, 2                      ; W_b, W_a f32 [Hv][dim]
+    mov     rdx, [r14 + DESC_OFFS + 10*8]
+    call    .mc_in
+    mov     rdx, [r14 + DESC_OFFS + 11*8]
+    call    .mc_in
+    jmp     .mc_next
+.mc_full:
+    lea     rsi, [rbx + r13*2]          ; q | k | v rows
+    test    dword [rdi + HDR_FLAGS2], HDR_FLAG2_ATTN_OUT_GATE
+    jz      .mc_nogate
+    add     rsi, rbx                    ; + output gate rows
+.mc_nogate:
+    imul    rsi, r8
+    mov     rdx, [r14 + DSLOT_W_PROJ]
+    call    .mc_in
+    mov     rsi, rbx
+    imul    rsi, r8                     ; o_proj [dim, q_dim]
+    mov     rdx, [r14 + DSLOT_W_OUT]
+    call    .mc_in
+    lea     rsi, [r11 * 4]              ; q_norm, k_norm f32[head_dim]
+    mov     rdx, [r14 + DSLOT_Q_NORM]
+    call    .mc_in
+    mov     rdx, [r14 + DSLOT_K_NORM]
+    call    .mc_in
+.mc_next:
+    inc     r12d
+    jmp     .mc_layer
+.mc_layers_ok:
+    lea     rax, [rel me_range]
+%else
     lea     rax, [rel me_range]
     xor     esi, esi
     mov     rdx, [rdi + HDR_OFF_LAYERS]
@@ -787,6 +922,7 @@ model_check:
     cmp     [rdi + HDR_LAYER_STRIDE], rax
     lea     rax, [rel me_range]
     ja      .mc_ret
+%endif
     mov     esi, [rdi + HDR_VOCAB_SIZE]
     imul    rsi, r8                     ; vocab * row_stride(dim) < 2^32 * 2^15
     mov     rdx, [rdi + HDR_OFF_EMBED]
@@ -858,7 +994,6 @@ model_check:
 .mc_out:
     add     rsp, 8
     jmp     .mc_ret
-%endif
 
 ; ----------------------------------------------------------------------------
 ; void model_free(void)
@@ -2022,6 +2157,16 @@ me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
 me_tokhdr: db "error: tokenizer section header lies outside the file", 10, 0
 me_tok:    db "error: a tokenizer table lies outside the file", 10, 0
 me_tokoffs: db "error: tokenizer token offsets descend or run past the token bytes", 10, 0
+%ifdef QWEN35
+me_short3: db "error: model file is shorter than the 256-byte .asmbin v3 header", 10, 0
+me_flags:  db "error: model header has unknown bits in flags or flags2", 10, 0
+me_rot:    db "error: rot_dim must be 0 or a multiple of 16 up to head_dim", 10, 0
+me_tokid:  db "error: a chat token id or the argmax limit in the v3 header is outside the vocabulary", 10, 0
+me_lin:    db "error: DeltaNet layers need Hk == Hv in 1..32, Dk == Dv == 128 and conv kernel 4", 10, 0
+me_ltab:   db "error: layer descriptor table lies outside the file", 10, 0
+me_ltype:  db "error: unknown layer type in the descriptor table", 10, 0
+me_lrange: db "error: a layer tensor in the descriptor table lies outside the file", 10, 0
+%endif
 
 section .bss
 alignb 64

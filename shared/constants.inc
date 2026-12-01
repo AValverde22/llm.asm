@@ -81,6 +81,7 @@
 %define HDR_OFF_LM_HEAD     112         ; uint64, reserved for an untied LM head; 0 = tied
 %define ASMBIN_HEADER_BYTES 128
 %ifdef QWEN35
+%define ASMBIN_V3_HEADER_BYTES 256
 ; 112..127 reserved. v3 extension:
 %define HDR_OFF_LAYER_TABLE 128         ; u64 file offset of the per-layer descriptor table
 %define HDR_LAYER_TYPE_MASK 136         ; u64 bit l = 1 -> layer l is not type 0 (info only)
