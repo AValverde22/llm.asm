@@ -14,7 +14,7 @@ stats_full: db ', KV layers = ',0
 stats_bytes: db ', cache bytes reserved = ',0
 capacity_msg: db 'Context capacity reached',10,0
 section .data
-prefill_limit: dq 16
+prefill_limit: dq 512
 section .bss
 ids_file: resq 1
 prompt_text: resq 1
@@ -128,13 +128,13 @@ run_turn:
     call prefill_ids
     mov rax,[gen_count]
     mov [remaining],rax
-.decode:
-    cmp qword [remaining],0
-    je .end
+    test rax,rax
+    jz .end
     mov rax,[position]
     cmp rax,[max_seq]
     jae .full
     call greedy_head
+.decode_got:
     mov [next_id],eax
     cmp eax,[tok_end]
     je .end
@@ -149,11 +149,24 @@ run_turn:
     lea rdi,[newline]
     call sys_write_str
 .commit:
+    dec qword [remaining]
+    jz .commit_last
+    mov rax,[position]
+    inc rax
+    cmp rax,[max_seq]
+    jae .commit_full
+    mov edi,[next_id]
+    call decode_step_and_head
+    jmp .decode_got
+.commit_last:
     lea rsi,[next_id]
     mov edx,1
     call forward
-    dec qword [remaining]
-    jmp .decode
+    jmp .end
+.commit_full:
+    lea rsi,[next_id]
+    mov edx,1
+    call forward
 .full:
     lea rdi,[capacity_msg]
     call sys_write_str
@@ -293,10 +306,8 @@ benchmark:
 %%step:
     mov eax,%1
     sub rax,[remaining]
-    lea rsi,[text_ids+rax*4]
-    mov edx,1
-    call forward
-    call greedy_head
+    mov edi,[text_ids+rax*4]
+    call decode_step_and_head
     dec qword [remaining]
     jnz %%step
     mov edi,%2

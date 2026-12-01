@@ -813,4 +813,6 @@ KERNEL %1
 %endmacro
 ARGMAX k_argmax_tiles,0
 ARGMAX k_argmax_token,1
+%include "kernels_decode.asm"
+%include "kernels_prefill.asm"
 sass_end:

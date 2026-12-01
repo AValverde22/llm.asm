@@ -4,13 +4,15 @@ BUILD := build
 ASM := nasm $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o syscalls.o tokenizer.o)
-.PHONY: all verify
+.PHONY: all verify clean
 all: $(BUILD)/qwen35
+clean:
+	rm -rf $(BUILD)
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/main.o: main.asm $(wildcard *.inc) gguf_qwen35.asm $(wildcard host_*.asm) | $(BUILD)
 	$(ASM) -o $@ $<
-$(BUILD)/kernels.o: kernels.asm sass_qwen35_ext.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm kernels_decode.asm kernels_prefill.asm sass_qwen35_ext.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BASE)/nvrm_consts.inc | $(BUILD)
 	$(ASM) -o $@ $<
