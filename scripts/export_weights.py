@@ -314,6 +314,10 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     return row_packed.tobytes()
 
 
+Q4_SEARCH_T = (-8.0, -8.5, -8.25, -7.75, -7.5, -7.25, -7.0, 7.0, 7.25, 7.5, 6.75)
+Q4_SEARCH_T_WIDE = tuple(-8.0 + 0.1 * k for k in range(-9, 10)) + (7.0, 7.25, 7.5, 6.75)
+
+
 def _quantize_q4_0_rows(w: np.ndarray, search: str, imp=None) -> bytes:
     M, K = w.shape
     nb = K // 32
@@ -895,14 +899,15 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         # 3. Transformer layers (fixed 64-byte aligned stride)
         off_layers = pad64(out)
         layer_stride = 0
+        # imatrix keys are grouped: qkv (shared by q/k/v), o, gate_up (gate/up), down
         proj_bits = [
-            (f"self_attn.q_proj.weight", lambda: (n_heads * head_dim, dim), 0, "q"),
-            (f"self_attn.k_proj.weight", lambda: (n_kv_heads * head_dim, dim), 1, "k"),
-            (f"self_attn.v_proj.weight", lambda: (n_kv_heads * head_dim, dim), 2, "v"),
-            (f"self_attn.o_proj.weight", lambda: (dim, n_heads * head_dim), 3, "o"),
-            (f"mlp.gate_proj.weight", lambda: (hidden_dim, dim), 4, "gate"),
-            (f"mlp.up_proj.weight", lambda: (hidden_dim, dim), 5, "up"),
-            (f"mlp.down_proj.weight", lambda: (dim, hidden_dim), 6, "down"),
+            ("self_attn.q_proj.weight", lambda: (n_heads * head_dim, dim), 0, "qkv"),
+            ("self_attn.k_proj.weight", lambda: (n_kv_heads * head_dim, dim), 1, "qkv"),
+            ("self_attn.v_proj.weight", lambda: (n_kv_heads * head_dim, dim), 2, "qkv"),
+            ("self_attn.o_proj.weight", lambda: (dim, n_heads * head_dim), 3, "o"),
+            ("mlp.gate_proj.weight", lambda: (hidden_dim, dim), 4, "gate_up"),
+            ("mlp.up_proj.weight", lambda: (hidden_dim, dim), 5, "gate_up"),
+            ("mlp.down_proj.weight", lambda: (dim, hidden_dim), 6, "down"),
         ]
         for l in range(n_layers):
             layer_start = pad64(out)
@@ -913,9 +918,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             write_f32_vector(out, ck, f"{prefix}.self_attn.k_norm.weight", head_dim)
             write_f32_vector(out, ck, f"{prefix}.post_attention_layernorm.weight", dim)
 
-            for suffix, shape_fn, bit, key in proj_bits:
+            for i, (suffix, shape_fn, bit, grp) in enumerate(proj_bits):
+                before = out.tell()
                 pad64(out)
-                write_proj(out, f"{prefix}.{suffix}", shape_fn(), bool(q4_mask >> bit & 1), f"{l}.{key}")
+                # q|k|v and gate|up are fused matmuls: no padding allowed between the pair
+                if i in (1, 2, 5) and out.tell() != before:
+                    raise ExportError(f"{prefix}.{suffix}: padding would break the fused matmul")
+                write_proj(out, f"{prefix}.{suffix}", shape_fn(), bool(q4_mask >> bit & 1), f"{l}.{grp}")
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start

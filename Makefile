@@ -183,7 +183,7 @@ $(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
 
 .PHONY: q4-avx-guard
 q4-avx-guard:
-	@test "$(AVX1)" != 1 || { echo "test-q4 has no AVX1 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
+	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "test-q4 has no AVX1/SSE2 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
 
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)

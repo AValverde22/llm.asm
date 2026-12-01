@@ -835,7 +835,83 @@ model_check:
     cmp     [rdi + HDR_EOS_2], edx
     jae     .mc_ret
 
-    ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+%ifndef QWEN35
+    ; v1/v2 cannot carry Q4 flags (those would lie about row sizes). v4 must
+    ; have at least one Q4 flag, fp16 scales, a valid per-projection mask at
+    ; offset 120, and Q4 K multiples (64 for Q4_0, 256 for Q4_K; embed Q4 is
+    ; always Q4_0). r15d holds the 7-bit mask for the layer-stride walk (0 = all Q8).
+    xor     r15d, r15d
+    mov     edx, [rdi + HDR_FLAGS]
+    cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V4
+    je      .mc_v4
+    lea     rax, [rel me_q4flag]
+    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K
+    jnz     .mc_ret
+    jmp     .mc_scale
+.mc_v4:
+    lea     rax, [rel me_q4]
+    test    edx, HDR_FLAG_FP16_SCALES
+    jz      .mc_ret
+    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED
+    jz      .mc_ret
+    test    edx, HDR_FLAG_Q4K
+    jz      .mc_v4mask
+    test    edx, HDR_FLAG_Q4_LAYERS
+    jz      .mc_ret                     ; Q4_K with no Q4 layers
+.mc_v4mask:
+    test    edx, HDR_FLAG_Q4_LAYERS
+    jz      .mc_v4k
+    mov     r15d, [rdi + HDR_Q4_MASK]
+    and     r15d, 0x7F
+    jnz     .mc_v4grp
+    mov     r15d, 0x7F
+.mc_v4grp:
+    mov     ecx, r15d
+    and     ecx, 0x07
+    jz      .mc_v4o
+    cmp     ecx, 0x07
+    jne     .mc_ret
+.mc_v4o:
+    mov     ecx, r15d
+    and     ecx, 0x30
+    jz      .mc_v4k
+    cmp     ecx, 0x30
+    jne     .mc_ret
+.mc_v4k:
+    ; Q4 inner dimensions must match the block size (power-of-two, so AND)
+    mov     esi, 63                     ; K % 64 == 0
+    test    edx, HDR_FLAG_Q4K
+    jz      .mc_v4kchk
+    mov     esi, 255                    ; K % 256 == 0
+.mc_v4kchk:
+    test    r15d, 0x37                  ; q,k,v,gate,up share K=dim
+    jz      .mc_v4ko
+    test    r9d, esi
+    jnz     .mc_ret
+.mc_v4ko:
+    test    r15d, 0x08                  ; o_proj K = q_dim
+    jz      .mc_v4kd
+    test    ebx, esi
+    jnz     .mc_ret
+.mc_v4kd:
+    test    r15d, 0x40                  ; down_proj K = hidden_dim
+    jz      .mc_v4ke
+    test    r10d, esi
+    jnz     .mc_ret
+.mc_v4ke:
+    test    edx, HDR_FLAG_Q4_EMBED      ; embedding Q4 is always Q4_0 (K % 64)
+    jz      .mc_scale
+    test    r9d, 63
+    jnz     .mc_ret
+    ; CTX_Q4_EMBED only applies when the head is tied; an untied head is Q8_0
+    test    edx, HDR_FLAG_TIED_EMB
+    jnz     .mc_scale
+    lea     rax, [rel me_q4embed]
+    jmp     .mc_ret
+%endif
+
+    ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init). v4 is fp16.
+.mc_scale:
     mov     ecx, 3
 %ifndef QWEN35
     cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V2
@@ -899,44 +975,71 @@ model_check:
     jne     .mc_ret
 .mc_lin_ok:
 %else
-    ; one layer, same pointer walk as transformer_forward (every factor is at
-    ; most MODEL_MAX_K + MODEL_MAX_K/8, so the sum stays below 2^33)
-    mov     r8, r9
-    shr     r8, cl
-    add     r8, r9                      ; r8 = row_stride(dim)
+    ; one layer, same pointer walk as transformer_forward. r15d bits select
+    ; Q4 vs Q8 row stride per projection. The sum stays below 2^33.
     lea     rax, [r9 + r11]
     shl     rax, 3                      ; 4 norms: (2*dim + 2*head_dim) * 4
     ALIGN64 rax
-    mov     rdx, rbx
-    imul    rdx, r8
-    add     rax, rdx                    ; q_proj
+    mov     rsi, r9                     ; q_proj [q_dim, dim]
+    mov     edx, 1
+    call    .mc_rs
+    imul    r8, rbx
+    add     rax, r8
     ALIGN64 rax
-    mov     rdx, r13
-    imul    rdx, r8
-    add     rax, rdx                    ; k_proj
+    mov     rsi, r9                     ; k_proj [kv_dim, dim]
+    mov     edx, 2
+    call    .mc_rs
+    imul    r8, r13
+    add     rax, r8
     ALIGN64 rax
-    add     rax, rdx                    ; v_proj
+    mov     rsi, r9                     ; v_proj [kv_dim, dim]
+    mov     edx, 4
+    call    .mc_rs
+    imul    r8, r13
+    add     rax, r8
     ALIGN64 rax
-    mov     rdx, rbx
-    shr     rdx, cl
-    add     rdx, rbx
-    imul    rdx, r9
-    add     rax, rdx                    ; o_proj [dim, q_dim]
+    mov     rsi, rbx                    ; o_proj [dim, q_dim]
+    mov     edx, 8
+    call    .mc_rs
+    imul    r8, r9
+    add     rax, r8
     ALIGN64 rax
-    mov     rdx, r10
-    imul    rdx, r8
-    add     rax, rdx                    ; gate_proj
+    mov     rsi, r9                     ; gate_proj [hidden, dim]
+    mov     edx, 16
+    call    .mc_rs
+    imul    r8, r10
+    add     rax, r8
     ALIGN64 rax
-    add     rax, rdx                    ; up_proj
+    mov     rsi, r9                     ; up_proj [hidden, dim]
+    mov     edx, 32
+    call    .mc_rs
+    imul    r8, r10
+    add     rax, r8
     ALIGN64 rax
-    mov     rdx, r10
-    shr     rdx, cl
-    add     rdx, r10
-    imul    rdx, r9
-    add     rax, rdx                    ; down_proj [dim, hidden_dim]
+    mov     rsi, r10                    ; down_proj [dim, hidden]
+    mov     edx, 64
+    call    .mc_rs
+    imul    r8, r9
+    add     rax, r8
     cmp     rax, [rdi + HDR_LAYER_STRIDE]
     lea     rax, [rel me_stride]
     ja      .mc_ret
+
+    ; embed row stride: Q8 unless HDR_FLAG_Q4_EMBED (tied head only; rejected if untied)
+    mov     rsi, r9
+    xor     edx, edx                    ; bit 0 in a zero mask -> Q8 path
+    test    dword [rdi + HDR_FLAGS], HDR_FLAG_Q4_EMBED
+    jz      .mc_emb_rs
+    mov     edx, 1
+    push    r15
+    mov     r15d, 1                     ; force Q4 stride for the embed row
+    call    .mc_rs
+    pop     r15
+    jmp     .mc_emb_done
+.mc_emb_rs:
+    call    .mc_rs
+.mc_emb_done:
+    ; r8 = row_stride(dim) for the embedding / LM head
 %endif
 
     ; every section inside the file: off <= size && len <= size - off
@@ -1106,6 +1209,22 @@ model_check:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; rsi = K, edx = one-hot mask bit, r15d = Q4 projection mask, cl = Q8 scale
+; shift. Returns r8 = row_stride(K) for Q8 or Q4_0/Q4_K (same Q4 stride).
+.mc_rs:
+    test    r15d, edx
+    jnz     .mc_rs_q4
+    mov     r8, rsi
+    shr     r8, cl
+    add     r8, rsi
+    ret
+.mc_rs_q4:
+    mov     r8, rsi
+    shr     r8, 1
+    shr     rsi, 4
+    add     r8, rsi
     ret
 
 ; rdx = offset, rsi = length, r15 = bound, rax = error message. Returns with
@@ -2318,6 +2437,10 @@ me_lin:    db "error: DeltaNet layers need Hk == Hv in 1..32, Dk == Dv == 128 an
 me_ltab:   db "error: layer descriptor table lies outside the file", 10, 0
 me_ltype:  db "error: unknown layer type in the descriptor table", 10, 0
 me_lrange: db "error: a layer tensor in the descriptor table lies outside the file", 10, 0
+%else
+me_q4flag: db "error: Q4 flags are not valid on a v1/v2 .asmbin", 10, 0
+me_q4:     db "error: Q4 version, mask or block size is invalid", 10, 0
+me_q4embed: db "error: Q4 embedding / LM head flag is only valid when embeddings are tied", 10, 0
 %endif
 
 section .bss

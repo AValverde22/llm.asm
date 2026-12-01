@@ -1,8 +1,8 @@
-# Phase 1: Qwen3-0.6B Inference in an 18 KB Pure x86-64 ELF
+# Phase 1: Qwen3-0.6B Inference in an 21 KB Pure x86-64 ELF
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **18,720 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 15,750 B, `.rodata` = 2,363 B, `.bss` = 37,744 B) or **15,768 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **21,248 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 17,098 B, `.rodata` = 3,551 B, `.bss` = 37,752 B) or **18,296 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -78,18 +78,18 @@ python3 scripts/export_weights.py   --model-dir models/qwen3-0.6b-bf16   --out m
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (18,720 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (21,248 B)
 make inference test-math FAST_Q8=1
 make check
 
-# Legacy reference path: exact Q8_0 x FP32 activations (15,768 B)
+# Legacy reference path: exact Q8_0 x FP32 activations (18,296 B)
 make inference test-math FAST_Q8=0
 ```
 
 Expected ELF inspection output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 18720 build/asm-llm
+-rwxr-xr-x 1 user user 21248 build/asm-llm
 build/asm-llm: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
