@@ -10,6 +10,7 @@ NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
+	$(BUILD)/sampling.o \
 	$(BUILD)/nvrm.o \
 	$(BUILD)/kernels_sm86.o \
 	$(BUILD)/gguf_loader.o \
@@ -30,6 +31,9 @@ all: $(BUILD)/asm-llm-gpu-os
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+$(BUILD)/sampling.o: $(GPU_SASS)/sampling.asm $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(GPU_SASS)/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
