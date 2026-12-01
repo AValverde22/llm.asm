@@ -11,6 +11,7 @@ struc tensor
     .row: resq 1
     .offset: resq 1
     .bytes: resq 1
+    .imma: resq 1                   ; optional row-planar Q8 copy
 endstruc
 section .bss
 tensor_index: resb MAX_TENSORS * tensor_size

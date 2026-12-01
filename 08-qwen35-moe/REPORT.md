@@ -1,4 +1,149 @@
-# Qwen3.5 SM86 Engineering Report (Wave 1 Baseline and Wave 2 Turbo)
+# Qwen3.5 on one RTX 3090
+
+## Wave 3 results, 1 December 2026
+
+Qwen3.5-35B-A3B processed a 512-token prompt at **5,609.52 tok/s** and a 128-token prompt at **3,089.37 tok/s**. These are 9.8% and 5.3% faster than the pinned CUDA build on the same card. Decode averaged **224.55 tok/s** over 64 tokens and **222.84 tok/s** over 128. Both exceed 220 tok/s. The 225 to 240 tok/s stretch target remains open. The 0.8B model also exceeded the CUDA mean in all four workloads.
+
+### Throughput
+
+All runs used physical GPU 1, an RTX 3090 at `0000:41:00.0`. The native column gives the mean and sample standard deviation of three independent release processes with default FP16 KV. The CUDA column gives the mean and standard deviation reported by three repeats of the pinned `llama-bench`. Both exclude loading and warm up before timing. Native prefill uses deterministic tokens drawn across the vocabulary and includes the output head and greedy choice. The programs use their own benchmark input generators.
+
+| Model | Workload | Wave 2 tok/s | Wave 3 tok/s | CUDA tok/s | Wave 3 vs CUDA |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 35B-A3B | pp128 | 2,436.09 | 3,089.37 ± 2.94 | 2,933.36 ± 136.63 | +5.3% |
+| 35B-A3B | pp512 | 4,150.91 | 5,609.52 ± 29.00 | 5,110.55 ± 43.38 | +9.8% |
+| 35B-A3B | tg64 | 210.86 | 224.55 ± 0.22 | 153.51 ± 0.56 | +46.3% |
+| 35B-A3B | tg128 | 205.99 | 222.84 ± 0.47 | 154.91 ± 0.09 | +43.9% |
+| 0.8B | pp128 | 13,877.35 | 16,679.62 ± 204.79 | 12,580.94 ± 2,048.77 | +32.6% |
+| 0.8B | pp512 | 21,756.86 | 28,935.61 ± 76.76 | 26,585.97 ± 820.94 | +8.8% |
+| 0.8B | tg64 | 688.90 | 696.83 ± 0.59 | 417.86 ± 0.56 | +66.8% |
+| 0.8B | tg128 | 683.54 | 684.89 ± 0.76 | 423.02 ± 0.44 | +61.9% |
+
+### Prefill GPU time
+
+Each cell is milliseconds summed over all layers during one instrumented prompt. The hardware writes a timestamp at each QMD completion. A leading marker establishes the start time. In the profiling build the host tags operations belonging to the shared expert. The table measures embedding through the final layer residual. The throughput table includes the output head, argmax and host work as well. The two tables come from separate runs.
+
+| Stage | 35B pp128 Wave 2 | 35B pp128 Wave 3 | 35B pp512 Wave 2 | 35B pp512 Wave 3 | 0.8B pp128 Wave 3 | 0.8B pp512 Wave 3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dense Q8 projections and activation packing | 12.196 | 9.124 | 35.143 | 20.993 | 5.108 | 8.699 |
+| Grouped Q4_K Gate and Up, including SwiGLU | 15.889 | 12.844 | 28.568 | 21.512 | n/a | n/a |
+| Grouped Q5_K Down | 8.095 | 6.482 | 16.078 | 12.257 | n/a | n/a |
+| Router projection, selection and normalization | 2.684 | 2.633 | 3.125 | 3.077 | n/a | n/a |
+| Expert bucketing | 0.829 | 0.838 | 2.693 | 2.641 | n/a | n/a |
+| DeltaNet gates and recurrence | 4.321 | 3.833 | 18.126 | 15.407 | 1.316 | 4.953 |
+| Conv4 and Q/K normalization | 0.428 | 0.439 | 1.385 | 1.380 | 0.211 | 0.633 |
+| Full attention and KV | 0.878 | 0.404 | 5.612 | 3.147 | 0.189 | 0.993 |
+| Shared expert | 4.879 | 2.977 | 5.746 | 5.612 | n/a | n/a |
+| Expert scatter and residual | 0.492 | 0.508 | 1.968 | 1.953 | n/a | n/a |
+| Embedding, other norms and elementwise work | 0.544 | 0.529 | 1.560 | 1.620 | 0.453 | 1.502 |
+| **All forward stages** | **51.235** | **40.611** | **120.003** | **89.599** | **7.277** | **16.780** |
+
+The 35B pp512 forward pass saved 30.404 ms, or 0.760 ms per layer. Signed-byte tensor cores and packed Q8 weights saved 14.150 ms in dense projections. Grouped Gate/Up and Down saved another 10.877 ms. The eight-column FP32 DeltaNet recurrence reduced the gate and recurrence stage by 2.719 ms. Full attention and KV saved 2.465 ms.
+
+### Implementation
+
+- At upload, the loader builds aligned planar weight and scale views of supported Q8 tensors. Prefill quantizes each activation block once and dispatches `IMMA.16832.S8.S8` 64x128, 64x64 or split-K tiles by shape. Small batches and incompatible formats retain their floating-point paths.
+- The MoE router compacts occupied expert tiles. Short expert lists use a narrow HMMA schedule. Four warps project Gate and another four project Up in the same CTA. They share the gathered input, transpose the two outputs into shared memory and apply SwiGLU before the global store. Q5_K Down consumes the activation and applies its routing weight. The final scatter adds in top-k rank order.
+- The 256-channel attention kernel processes 16 queries against 16 keys at a time, using HMMA for scores and weighted values, a causal mask and online softmax. Each CTA accumulates a 64-channel output panel. Partial RoPE is applied before caching. The FP16 vector path handles other offsets, tail geometry and short decode. Starting at position 1,024, eight CTAs per head partition a single query across 32 independent key stripes. A second kernel rescales the FP32 numerators by their maxima, combines their normalizers and applies the gate. A single-token invocation reuses the V projection arena for its partial sums. Crossing the threshold rebuilds the persistent graph once. An independent FP32 NumPy replay of the first full-attention layer gave relative L2 error of 0.0000783 at pp128 and 0.0000810 at pp512 across its output elements. No hardware stall-counter measurement was taken.
+- The single-submit decode graph packs the RMS-normalized activation for DP4A projections. A fixed-width router streams each FP32 row and ranks all 256 experts with lower-ID tie breaking. One warp normalizes the winning scores during the Q4_K expert projection. Q8 shared Gate/Up and the Q6_K vocabulary head also use DP4A. Routed Q5_K Down retains the existing pipelined accumulation.
+- Greedy generation selects its loop once per turn. Positive temperatures select a host sampler that applies a 64-token repetition penalty, temperature, top-k, top-p and a seeded draw. Greedy decode uses the device argmax and performs no per-token sampling work.
+
+### Numerical and capacity checks
+
+The 35B and 0.8B models each matched the first 16 greedy token IDs in thinking and no-think mode. In each case the FP16 run matched the pinned live CUDA adapter on the same input IDs. FP32 KV matched the same four reference sequences. Six additional independent launches of the 35B thinking prompt also matched all 16 IDs. The small no-think Moon prompt produces a full 16-token answer segment. Its shorter France answer reaches the end-of-turn token after eight visible tokens. The synthetic model suite covered four expert tensor format combinations with a maximum absolute logit error of 0.00000145.
+
+Each value below compares all 248,320 final logits against CUDA. The formatted test repeats the prime-number question and ends with the assistant's reasoning prefix.
+
+| Prompt length | 35B cosine | 0.8B cosine |
+| ---: | ---: | ---: |
+| 21 | 0.99908981 | 0.99855156 |
+| 197 | 0.99843196 | 0.99831309 |
+| 835 | 0.99848500 | 0.99807132 |
+
+**Accuracy limit.** All six formatted cases passed 0.998. Two exploratory 35B inputs cut the same repetitive user message off mid-sentence. At exactly 128 and 512 IDs their cosines were **0.88517239** and **0.81512204**, with matching argmax IDs on both engines. The Wave 2 executable also fell below 0.998 on these prefixes (0.87908 and 0.87637). Running Wave 3 one token at a time gave 0.89423 and 0.89137. Replacing the last seven IDs with the complete chat terminator and assistant prefix, at the same total lengths, yielded 0.99809054 and 0.99851315. The cause of the raw-prefix discrepancy remains unresolved. To reproduce the failing assertions, append `--prefix 128 --prefix 512` to the 35B `test_logits.py` command below.
+
+The three-turn chat replay gave `cobalt orchid` and positions 27, 53 and 86. `/clear` restored position zero and the initial response. Three independent prompts placed the phrase at the beginning, middle and end of 8,231 tokens. All three recovered it. Temperature 0.7, top-k 40, top-p 0.9 and seed 42 reproduced all 20 tokens. Seed 43 changed the output. The suite also checked top-k 1, unrestricted top-k, top-p 0, greedy decoding, repetition penalty and invalid arguments.
+
+At 65,536 positions the ten full-attention layers reserve 1,280 MiB of FP16 keys and values (640 MiB at 32K). The FP32 DeltaNet and convolution state add 62.8125 MiB. The 64K allocation occupied **23,970 of 24,576 MiB** on GPU 1. A separate full-window pass consumed all 65,536 supplied token IDs and returned 248,320 finite logits with argmax 10033. It took 49.43 s including model load and output.
+
+At position 8,192, splitting the FP16 decode query across the cache reduced the combined attention time by **7.13x**. All forward layers together improved by **2.65x**. The table gives three independent instrumented runs in milliseconds. The FP16 attention row includes the stripe merge, and the full forward row excludes the output head.
+
+| Stage for one new token | FP16 KV, split query | FP32 KV, four warps per head |
+| --- | ---: | ---: |
+| Ten full-attention layers, including the FP16 merge | 1.465 ± 0.001 | 10.443 ± 0.094 |
+| All 40 forward layers | 5.418 ± 0.003 | 14.364 ± 0.109 |
+
+At 1,025 visible positions the first full-attention layer's relative L2 error against a NumPy float64 replay of the captured Q, FP16 K/V and gate was 1.35e-7. At 8,193 positions the split and original FP16 decoders chose the same next ID, 3559, with full-vocabulary cosine 0.999300. The dynamic and persistent split graphs produced identical logit vectors on this input.
+
+### Build and SASS validation
+
+The clean release is a 417,872-byte static x86-64 ELF. `ldd` reported `not a dynamic executable`. `readelf -lW` showed a read/write GNU stack and no interpreter. NASM and GNU ld built the engine. The verification step disassembled all 302,624 bytes of the SM86 image with `nvdisasm -b SM86`.
+
+The independent toolchain at commit `607b2e5` audited 93 kernels and 18,914 instruction slots. It found **0 errors**, **0 illegal stall/yield combinations**, and **0 unwaited XU/SFU write-barrier reuses**. This clears all 61 sites reported in the original Q4_K, scatter and attention kernels. The broader verifier also emitted 476 advisory warnings, including 272 untracked results, 202 register scoreboard warnings and two tensor latency warnings. The 360 register-bank notes are informational.
+
+| Release file | SHA-256 |
+| --- | --- |
+| `build/qwen35` | `d44b7d44ea5983f6f3a242eecd873aa5a257fcbcf5d1885a32457a64ec7364ea` |
+| `build/sm86.bin` | `86b2de022915149dad9305e31b6844caed643d8824a70e51e120da5f27062431` |
+
+### Reproduction
+
+Run from this directory on Linux with the two model paths in `M35` and `M08`, and the pinned llama.cpp source directory in `LLAMA`. The rig's corresponding binary directory is `$LLAMA/build/bin`. Only the reference adapter uses the C++ toolchain and llama.cpp libraries.
+
+```sh
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
+make clean && make verify
+ldd build/qwen35
+readelf -lW build/qwen35
+# SASS_TOOLCHAIN points to 13-sass-toolchain at commit 607b2e5.
+python3 "$SASS_TOOLCHAIN/sass.py" verify --arch SM86 --nvdisasm /usr/bin/nvdisasm build/kernels.o
+for model in "$M35" "$M08"; do
+  for run in 1 2 3; do build/qwen35 --gpu 1 -m "$model" --bench; done
+  "$LLAMA/build/bin/llama-bench" -m "$model" -ngl 99 -p 128,512 -n 64,128 -r 3
+done
+make BUILD=build/profile ASMFLAGS=-DPROFILE_QMD
+build/profile/qwen35 --gpu 1 -m "$M35" --bench 2>build/profile/35b.trace
+python3 tests/profile_prefill.py build/profile/qwen35 build/profile/35b.trace --stages
+c++ -std=c++17 -O2 -I"$LLAMA/include" -I"$LLAMA/ggml/include" \
+  tests/reference_logits.cpp -L"$LLAMA/build/bin" -Wl,-rpath,"$LLAMA/build/bin" \
+  -lllama -lggml -lggml-base -o build/reference
+python3 tests/test_model.py build/qwen35 --gpu 1
+python3 tests/test_parity.py build/qwen35 "$M35" --gpu 1 --kv-fp16 --dense "$M08" --reference build/reference
+python3 tests/test_parity.py build/qwen35 "$M35" --gpu 1 --dense "$M08"
+for model in "$M35" "$M08"; do
+  python3 tests/test_logits.py build/qwen35 build/reference "$model" --gpu 1
+done
+python3 tests/test_chat.py build/qwen35 "$M35" --gpu 1 --kv-fp16 --long-tokens 8192
+python3 tests/test_sampling.py build/qwen35 "$M35" --gpu 1
+```
+
+For the 8K decode timing, the input contained 8,193 IDs. The first 8,192 filled 16 complete chunks, and the last token ran as a single-query forward pass. To reproduce the geometry with the same text, run the following from the same environment. The final chunk in each trace gives the single-token stage times.
+
+```sh
+make BUILD=build/profile-single ASMFLAGS="-DPROFILE_QMD -DPROFILE_SINGLE"
+python3 - "$M35" <<'PY'
+import array
+import pathlib
+import subprocess
+import sys
+question = " List the prime numbers below twenty and explain your method."
+encoded = subprocess.check_output(["build/qwen35", "-m", sys.argv[1], "--tokenize", "-p", question * 75])
+ids = array.array("I", map(int, encoded.split()))
+pathlib.Path("build/long.u32").write_bytes((ids * 10)[:8193].tobytes())
+PY
+for precision in fp16 fp32; do
+  build/profile-single/qwen35 --gpu 1 -m "$M35" --kv-"$precision" --max-seq 8200 \
+    --input-ids build/long.u32 --dump-logits >/dev/null 2>"build/$precision.trace"
+  python3 tests/profile_prefill.py build/profile-single/qwen35 "build/$precision.trace"
+done
+```
+
+The rig's dedicated directory retains the raw CUDA benchmark in `runs/reference.log`, the Wave 2 profile in `runs/baseline-stages.log` and the release logs and GPU timestamps in `runs/release/`.
+
+---
+
+<details>
+<summary>Archived Wave 1 and Wave 2 report</summary>
 
 ## Models and Reference
 
@@ -168,3 +313,5 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
 "$LLAMA_BIN/llama-bench" -m "$M35" -ngl 99 -p 128,512 -n 64,128 -r 3
 "$LLAMA_BIN/llama-bench" -m "$M08" -ngl 99 -p 128,512 -n 64,128 -r 3
 ```
+
+</details>

@@ -116,6 +116,9 @@ prefill_ids:
 .done:
     ret
 run_turn:
+    cmp dword [temperature],0
+    jne run_sampled_turn
+%macro RUN_TURN 1
     call build_turn
     mov rax,[max_seq]
     sub rax,[position]
@@ -123,6 +126,13 @@ run_turn:
     jb .full
     cmp qword [processed],0
     je .end
+%if %1
+    mov rdi,[position]
+    lea rdi,[sample_history+rdi*4]
+    mov rsi,text_ids
+    mov rcx,[processed]
+    rep movsd
+%endif
     lea rsi,[text_ids]
     mov rdx,[processed]
     call prefill_ids
@@ -133,7 +143,13 @@ run_turn:
     mov rax,[position]
     cmp rax,[max_seq]
     jae .full
+%if %1
+    call project_head
+    call flush_graph
+    call sample_logits
+%else
     call greedy_head
+%endif
 .decode_got:
     mov [next_id],eax
     cmp eax,[tok_end]
@@ -149,6 +165,11 @@ run_turn:
     lea rdi,[newline]
     call sys_write_str
 .commit:
+%if %1
+    mov rcx,[position]
+    mov eax,[next_id]
+    mov [sample_history+rcx*4],eax
+%endif
     dec qword [remaining]
     jz .commit_last
     mov rax,[position]
@@ -157,6 +178,9 @@ run_turn:
     jae .commit_full
     mov edi,[next_id]
     call decode_step_and_head
+%if %1
+    call sample_logits
+%endif
     jmp .decode_got
 .commit_last:
     lea rsi,[next_id]
@@ -173,6 +197,10 @@ run_turn:
 .end:
     lea rdi,[newline]
     jmp sys_write_str
+%endmacro
+    RUN_TURN 0
+run_sampled_turn:
+    RUN_TURN 1
 chat_loop:
     mov qword [prompt_text],input_line
 .read:
@@ -378,7 +406,7 @@ read_ids:
     mov r12,rax
     xor ebx,ebx
 .read:
-    mov edx,32768*4+1
+    mov edx,65536*4+1
     sub rdx,rbx
     lea rsi,[text_ids+rbx]
     mov rdi,r12
@@ -390,7 +418,7 @@ read_ids:
     js bad_vocab
     jz .close
     add rbx,rax
-    cmp rbx,32768*4
+    cmp rbx,65536*4
     ja bad_vocab
     jmp .read
 .close:

@@ -13,10 +13,13 @@ def main():
     p.add_argument("model")
     p.add_argument("--gpu", type=int, required=True)
     p.add_argument("--long-tokens", type=int, default=2048)
+    p.add_argument("--kv-fp16", action="store_true")
     cfg = p.parse_args()
     base = [cfg.executable, "-m", cfg.model, "--gpu", str(cfg.gpu), "--no-think"]
+    if cfg.kv_fp16:
+        base.append("--kv-fp16")
     def call(*args, stdin=None):
-        return subprocess.check_output(base + list(args), input=stdin)
+        return subprocess.check_output(base + list(args), input=stdin, timeout=180)
     def ids(*args):
         return list(map(int, call(*args).split()))
     prompts = [
@@ -55,13 +58,21 @@ def main():
         assert "cobalt orchid" in answer.lower(), answer
         filler = " The inventory record is complete."
         count = len(ids("--raw","--tokenize","-p",filler))
-        text = "Memorize the access phrase cobalt orchid."+filler*((cfg.long_tokens+count-1)//count)
-        text += " What access phrase was given at the beginning? Reply with the exact two words."
-        length = len(ids("--tokenize","-p",text))
-        assert length >= cfg.long_tokens
-        answer = call("--max-seq","32768","-p",text,"-n",max_gen).decode()
-        print(f"Long-context prefill processed {length} tokens. Answer {answer.strip()!r}.",flush=True)
-        assert "cobalt orchid" in answer.lower(), answer
+        pieces = (cfg.long_tokens + count - 1) // count
+        for name, before in [("beginning", 0), ("middle", pieces // 2), ("end", pieces)]:
+            text = (filler * before + " Memorize the access phrase cobalt orchid." +
+                    filler * (pieces - before) +
+                    " What access phrase was given? Reply with the exact two words.")
+            length = len(ids("--tokenize", "-p", text))
+            assert length >= cfg.long_tokens
+            answer = call("--max-seq", str(max(32768, length + 32)),
+                          "-p", text, "-n", max_gen).decode()
+            print(f"{name}, {length} tokens, answer {answer.strip()!r}", flush=True)
+            assert "cobalt orchid" in answer.lower(), answer
+        if cfg.kv_fp16:
+            status = call("--chat", "--max-seq", "65536", stdin=b"/stats\n/quit\n").decode()
+            assert "position = 0 / 65536" in status, status
+            print(status.strip(), flush=True)
 
 
 if __name__ == "__main__":

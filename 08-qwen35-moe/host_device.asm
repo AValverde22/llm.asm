@@ -6,6 +6,7 @@ qmd_pool: resq 1
 dec_pool: resq 1
 sequence: resq 1
 pending: resq 1
+dec_long: resb 1
 dec_ready: resb 1
 dec_linked: resb 1
 alignb 8
@@ -136,6 +137,14 @@ launch:
 ; Caller fills args, grid_y, grid_z, k_block_x, k_regs, k_shmem, k_smem_cfg, k_prefetch.
 ; Targets [qmd_pool] unless building persistent decode graph ([build_target_pool]).
 launch_ex:
+%ifdef PROFILE_QMD
+    mov rax,[pending]
+    cmp eax,4096
+    jae bad_shape
+    mov edx,edi
+    or edx,[profile_group]
+    mov [profile_ids+rax*4],edx
+%endif
     push rbx
     push rsi
     sub edi,sass_begin
@@ -240,6 +249,9 @@ flush_graph:
     mov rbx,[pending]
     test rbx,rbx
     jz .done
+%ifdef PROFILE_QMD
+    call profile_prepare
+%endif
     dec rbx
     shl rbx,10
     add rbx,qmd_host
@@ -261,6 +273,9 @@ flush_graph:
     mov qword [pending],0
     mov rdi,[qmd_pool]
     call submit_and_wait
+%ifdef PROFILE_QMD
+    call profile_dump
+%endif
 .done:
     pop rbx
     ret
@@ -302,6 +317,12 @@ run_decode_pool:
     push rbx
     push r12
     mov r12d,edi
+    cmp qword [position],1024
+    setae al
+    cmp al,[dec_long]
+    je .geometry_ready
+    call build_decode_graph
+.geometry_ready:
     inc qword [sequence]
     mov rbx,[dec_fwd_cnt]
     dec rbx
@@ -382,3 +403,57 @@ submit_decode_and_wait:
     call gpu_wait_u64
     pop rbx
     ret
+
+%ifdef PROFILE_QMD
+section .bss
+profile_group: resd 1
+profile_ids: resd 4096
+profile_count: resq 1
+section .text
+; REL0 format 4 writes a 32-bit payload and the 64-bit GPU end timestamp.
+; Append a marker to carry the normal completion semaphore.
+profile_prepare:
+%ifdef PROFILE_SINGLE
+    cmp dword [profile_ids],k_profile_marker
+    jne .skip
+%else
+    cmp qword [batch],1
+    jbe .skip
+%endif
+    mov [profile_count],rbx
+    mov edi,k_profile_marker
+    mov esi,1
+    call launch
+    mov rdx,[ctrl]
+    add rdx,0x10000
+    mov rdi,qmd_host
+    xor ecx,ecx
+.stamp:
+    mov rax,rdx
+    mov [rdi+96],eax
+    shr rax,32
+    or eax,0x00880000
+    mov [rdi+100],eax
+    mov eax,[profile_ids+rcx*4]
+    mov [rdi+104],eax
+    add rdx,16
+    add rdi,1024
+    inc ecx
+    cmp rcx,rbx
+    jb .stamp
+    inc rbx
+.skip:
+    ret
+profile_dump:
+    mov rdx,[profile_count]
+    test rdx,rdx
+    jz .done
+    shl rdx,4
+    mov edi,2
+    mov rsi,[ctrl]
+    add rsi,0x10000
+    call sys_write_all
+    mov qword [profile_count],0
+.done:
+    ret
+%endif
