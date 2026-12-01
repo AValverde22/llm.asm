@@ -1,26 +1,16 @@
-; ============================================================================
-; gpu_model.asm - Pure x86-64 NASM .asmbin v2 Loader, VRAM DMA Uploader &
-;                 Baked Hardware QMDv03_00 Execution Graph for Qwen3 on RTX 3090
-;
-; Zero libcuda.so. Zero libc. Zero nvcc/ptxas.
-; Reuses shared/tokenizer.asm & shared/math.asm (g_ctx compatible!).
-;
-; Architecture:
-;   - Loads .asmbin v2 (Q8_0 FP16 scales) via raw Linux mmap
-;   - Streams all weights (~600 MiB) into RTX 3090 GDDR6X VRAM via 16 MiB
-;     staging buffer + Ampere DMA Copy Engine (0xC7B5) - works with or without ReBAR!
-;   - Precomputes exact FP64->FP32 RoPE cos/sin tables into VRAM
-;   - Uploads our 7 hand-assembled SM86 SASS kernels (9.5 KB) into VRAM
-;   - Bakes ALL 256 QMDv03_00 descriptors + cbuf0 arg blocks + pb_prefill /
-;     pb_decode pushbuffers ONCE at init!
-;   - Each gpu_forward(tok, pos, compute_logits) updates 8 bytes of gpu_state,
-;     rings BAR0 doorbell ONCE, waits on 64-bit semaphore, returns argmax token!
-; ============================================================================
+; GPU model initialization, native weight staging and QMD construction.
+; Model parameters and tensor spans come from GGUF or the ASMBIN v2 header.
+; Decode and batched prefill share a head-major persistent KV cache.
 
 bits 64
 default rel
 
 %include "constants.inc"
+%include "gguf_consts.inc"
+extern gg_parse, gg_upload, gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
+extern gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
+extern k_matvec_128, k_swiglu_128
+extern k_matvec_swiglu_q8_0
 %include "nvrm_consts.inc"
 
 %define GPU_ALLOC_SYSMEM    1
@@ -58,7 +48,8 @@ extern k_matvec_q8_0
 extern k_rmsnorm_matvec_q8_0
 extern k_matvec_q8_0_4w
 extern k_rmsnorm_matvec_swiglu_q8_0
-extern k_fused_qk_rope_gqa
+extern k_fused_qk_rope_gqa_bias, k_fused_qk_rope_gqa_bias_f16
+extern k_fused_qk_rope_gqa, k_fused_qk_rope_gqa_f16
 extern k_argmax_p1
 extern k_argmax_p2
 extern k_embed_batch
@@ -67,9 +58,10 @@ extern k_quant_q8_batch
 extern k_swiglu_quant_q8_batch
 extern k_gemm_imma_q8_0
 extern k_gemm_imma_16x16_sk4_q8_0
-extern k_qk_norm_rope_kv_batch
-extern k_causal_gqa_batch
-extern k_causal_gqa_hmma_batch
+extern k_qk_norm_rope_kv_batch_bias, k_qk_norm_rope_kv_batch_bias_f16
+extern k_qk_norm_rope_kv_batch, k_qk_norm_rope_kv_batch_f16
+extern k_causal_gqa_batch, k_causal_gqa_batch_f16
+extern k_causal_gqa_hmma_batch, k_causal_gqa_hmma_batch_f16
 extern k_copy_last_x
 
 ; --- GPU Model State (g_gmod) ---
@@ -83,12 +75,12 @@ extern k_copy_last_x
 %define GMOD_VRAM_ROPE_SIN  56
 %define GMOD_VRAM_KCACHE    64
 %define GMOD_VRAM_VCACHE    72
-%define GMOD_SYS_CTRL       80      ; 2 MiB low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
+%define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
 %define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}
 %define GMOD_SEM_VA         96      ; +0x00100: u64 sem_done
 %define GMOD_PB_PREFILL_VA  104     ; +0x00200
 %define GMOD_PB_DECODE_VA   112     ; +0x00300
-%define GMOD_QMDS_VA        120     ; +0x10000 (slot i at +i*1024, up to 1024 slots!)
+%define GMOD_QMDS_VA        120     ; slot i starts at base + i * 1024
 %define GMOD_PB_PREF_DW     128     ; u32 dwords in pb_prefill
 %define GMOD_PB_DEC_DW      132     ; u32 dwords in pb_decode
 %define GMOD_PB_BP_DW       136     ; u32 dwords in pb_bp (batched prefill, no logits)
@@ -108,14 +100,14 @@ extern k_copy_last_x
 %define GMOD_NUM_QMDS_PREF  232     ; u32
 %define GMOD_NUM_QMDS_DEC   236     ; u32
 %define GMOD_ATT_SCALE      240     ; f32 (1/sqrt(head_dim))
-%define GMOD_GQA_SHIFT      244     ; u32 (1 for ratio 2, 2 for ratio 4)
+%define GMOD_GQA_RECIP      244     ; u32 ceil(65536 / query heads per KV head)
 %define GMOD_INV_DIM        248     ; f32 (1/dim)
 %define GMOD_INV_HDIM       252     ; f32 (1/head_dim)
 %define GMOD_KV_HEAD_STRIDE 256     ; u32 (max_seq * head_dim * 4)
 %define GMOD_LAYER_KV_BYTES 264     ; u64 (n_kv_heads * max_seq * head_dim * 4)
 %define GMOD_TAIL_FLAG_VA   272     ; +0x00180: u64 tail completion flag for DEPENDENT_QMD0 chain
-%define GMOD_CHAIN_PREF_VA  280     ; +0x110000: packed 256B chained QMDs for single-tok prefill
-%define GMOD_CHAIN_DEC_VA   288     ; +0x120000: packed 256B chained QMDs for single-tok decode
+%define GMOD_CHAIN_PREF_VA  280     ; packed 256B chained QMDs for single-tok prefill
+%define GMOD_CHAIN_DEC_VA   288     ; packed 256B chained QMDs for single-tok decode
 ; Batched Tensor Core (IMMA.16832) Prefill buffers & graphs:
 %define GMOD_VRAM_PREFILL   296
 %define GMOD_VA_PX          304
@@ -127,14 +119,22 @@ extern k_copy_last_x
 %define GMOD_PROMPT_IDS_VA  352     ; +0x01000: u32[512] prompt token IDs
 %define GMOD_PB_BP_VA       360     ; +0x00400: batched prefill pb (no logits)
 %define GMOD_PB_BPL_VA      368     ; +0x00500: batched prefill pb (+ logits/argmax)
-%define GMOD_CHAIN_BP_VA    376     ; +0x130000: packed batched prefill chain (no logits)
-%define GMOD_CHAIN_BPL_VA   384     ; +0x150000: packed batched prefill chain (+ logits)
+%define GMOD_CHAIN_BP_VA    376     ; packed batched prefill chain (no logits)
+%define GMOD_CHAIN_BPL_VA   384     ; packed batched prefill chain (+ logits)
 %define GMOD_NUM_QMDS_BP    392     ; u32 (e.g. 281)
 %define GMOD_NUM_QMDS_BPL   396     ; u32 (e.g. 286)
 %define GMOD_SIZE           416
 
 %define MAX_PREFILL_CHUNK   512
-%define BP_QMD_SLOT_BASE    200
+section .bss
+alignb 8
+bp_slot_base: resq 1
+output_va: resq 1
+argmax_scratch: resq 1
+gqa_group: resd 1
+gqa_pair: resd 1
+global kv_fp16
+kv_fp16: resd 1
 %define QMD_SLOT_BYTES      1024    ; 256B QMD + 768B cbuf0 (aligned 256B)
 %define STAGE_CHUNK_BYTES   (16 << 20)
 
@@ -287,9 +287,10 @@ alloc_qmd_slot:
     mov     rsi, rax                    ; prog_va
 
     ; Call gpu_fill_qmd_base(qmd_ptr, prog_va, prog_sz, cbuf0_va=qmd+256, regs, shmem)
-    ; Keep prog_sz=4096 for decode slots (< BP_QMD_SLOT_BASE) to avoid I-cache thrash; 8192 for prefill!
+    ; Decode prefetches 4096 bytes. Batched kernels prefetch 8192 bytes.
     mov     rdx, 4096
-    cmp     qword [rsp], BP_QMD_SLOT_BASE
+    mov     rax, [rsp]
+    cmp     rax, [bp_slot_base]
     jb      .slot_psz_ok
     mov     rdx, 8192
 .slot_psz_ok:
@@ -306,10 +307,10 @@ alloc_qmd_slot:
     or      eax, 0x30
     mov     [rbx + 18*4], eax
 
-    ; Batched prefill QMDs (slot >= BP_QMD_SLOT_BASE) use uniform 64KB SMEM carveout (smem_cfg=17)
+    ; Batched prefill QMDs use uniform 64KB SMEM carveout (smem_cfg=17)
     ; for 3 CTAs/SM on 64x64 GEMM & 8 CTAs/SM on 16x64 GEMM, while decode stays 96KB L1 (smem_cfg=9)!
     pop     rdi
-    cmp     rdi, BP_QMD_SLOT_BASE
+    cmp     rdi, [bp_slot_base]
     jb      .slot_cfg_done
     mov     eax, [rbx + 17*4]
     and     eax, ~(0x3f << 18)
@@ -481,6 +482,31 @@ gpu_model_init:
     js      .err_mmap
 
     ; 2. Validate .asmbin v2 (FP16 scales required for our SM86 Q8_0 FP16-scale kernels!)
+    cmp     r14, 24
+    jb      .err_hdr
+    mov     [rbx+CTX_MMAP_BASE], r15
+    mov     [rbx+CTX_MMAP_SIZE], r14
+    cmp     dword [r15], GGUF_MAGIC
+    jne     .asmbin
+    mov     rdi,r15
+    mov     rsi,r14
+    call    gg_parse
+    cmp     eax,-2
+    je      .err_type
+    test    eax,eax
+    jnz     .err_hdr
+    mov     rax,[rbx+CTX_MAX_SEQ]
+    mov     rcx,[rsp+144]
+    test    rcx,rcx
+    jz      .arena
+    cmp     rax,rcx
+    cmova   rax,rcx
+    mov     [rbx+CTX_MAX_SEQ],rax
+    jmp     .arena
+.asmbin:
+    cmp     r14,112
+    jb      .err_hdr
+    mov     dword [gg_has_norm],1
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_hdr
     cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V2
@@ -557,22 +583,28 @@ gpu_model_init:
     add     rcx, rax
     mov     [rbx + CTX_HT_PTR], rcx
 
-    ; Tiny CPU arena for prompt/gen tokens + RoPE inv_freq/cos/sin scratch (256 KiB)
-    mov     rdi, 0x40000
+.arena:
+    mov     dword [rbx+CTX_FP16_SCALES],1
+    mov     dword [rbx+CTX_SCALE_SHIFT],4
+    ; Allocate prompt and generation arrays from the selected context.
+    mov     rdi,[rbx+CTX_MAX_SEQ]
+    lea     rdi,[rdi*8+4096]
+    mov     [rbx+CTX_ARENA_SIZE],rdi
     call    sys_mmap_anon
-    test    rax, rax
+    test    rax,rax
     js      .err_arena
-    mov     [rbx + CTX_ARENA_BASE], rax
-    mov     qword [rbx + CTX_ARENA_SIZE], 0x40000
-    mov     [rbx + CTX_BUF_PROMPT], rax                 ; +0 (32KB)
-    lea     rcx, [rax + 0x8000]
-    mov     [rbx + CTX_BUF_GEN], rcx                    ; +32KB (32KB)
-    lea     rcx, [rax + 0x10000]
-    mov     [rbx + CTX_BUF_INV_FREQ], rcx               ; +64KB (1KB)
-    lea     rcx, [rax + 0x10400]
-    mov     [rbx + CTX_BUF_COS], rcx
-    lea     rcx, [rax + 0x10800]
-    mov     [rbx + CTX_BUF_SIN], rcx
+    mov     [rbx+CTX_ARENA_BASE],rax
+    mov     [rbx+CTX_BUF_PROMPT],rax
+    mov     rcx,[rbx+CTX_MAX_SEQ]
+    lea     rax,[rax+rcx*4]
+    mov     [rbx+CTX_BUF_GEN],rax
+    lea     rax,[rax+rcx*4+63]
+    and     rax,-64
+    mov     [rbx+CTX_BUF_INV_FREQ],rax
+    lea     rcx,[rax+1024]
+    mov     [rbx+CTX_BUF_COS],rcx
+    lea     rcx,[rax+2048]
+    mov     [rbx+CTX_BUF_SIN],rcx
 
     ; Precompute scalar constants in g_gmod
     ; inv_dim = 1.0f / dim, inv_hdim = 1.0f / head_dim, att_scale = 1.0f / sqrt(head_dim)
@@ -590,20 +622,38 @@ gpu_model_init:
     vdivss  xmm2, xmm1, xmm0
     vmovss  [rbp + GMOD_ATT_SCALE], xmm2
 
-    ; gqa_shift = ctz(n_heads / n_kv_heads) (1 for ratio 2, 2 for ratio 4)
+    ; A pair shares its KV tile for even group sizes. For odd sizes the CTA handles one head.
     mov     rax, [rbx + CTX_N_HEADS]
     xor     edx, edx
     div     qword [rbx + CTX_N_KV_HEADS]
-    tzcnt   eax, eax
-    mov     [rbp + GMOD_GQA_SHIFT], eax
+    mov     [gqa_group],eax
+    mov     ecx,2
+    test    eax,1
+    jz      .paired
+    dec     ecx
+.paired:
+    mov     [gqa_pair],ecx
+    mov     ecx,eax
+    lea     eax,[rcx+65535]
+    xor     edx,edx
+    div     ecx
+    mov     [rbp + GMOD_GQA_RECIP], eax
 
     ; kv_head_stride = max_seq * head_dim * 4
     mov     rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_HEAD_DIM]
     shl     rax, 2
+    cmp     dword [kv_fp16],0
+    je      .kv_stride
+    shr     rax,1
+.kv_stride:
     mov     [rbp + GMOD_KV_HEAD_STRIDE], eax
     ; layer_kv_bytes = kv_head_stride * n_kv_heads
     imul    rax, [rbx + CTX_N_KV_HEADS]
+    mov     rcx,rax
+    dec     rcx
+    shr     rcx,32
+    jnz     .err_hdr
     mov     [rbp + GMOD_LAYER_KV_BYTES], rax
 
     ; 3. Initialize RTX 3090 via raw NVRM/UVM driver!
@@ -623,6 +673,37 @@ gpu_model_init:
     ; 5. Allocate VRAM for weights (off_embed .. file_size)
     ;    Fast path: try CPU WC mapping (ReBAR 32GB BAR1 -> ~80 ms direct memcpy!)
     ;    Fallback (256MB BAR1): pure VRAM + 16 MiB DMA Copy Engine streaming
+    cmp     qword [gg_arch],0
+    je      .asmbin_weights
+    mov     rdi,[gg_weights_size]
+    mov     esi,GPU_ALLOC_CPU | GPU_ALLOC_WC
+    call    gpu_alloc
+    mov     edx,1
+    test    rax,rax
+    jnz     .gg_vram
+    xor     esi,esi
+    mov     rdi,[gg_weights_size]
+    call    gpu_alloc
+    test    rax,rax
+    jz      .err_alloc
+    xor     edx,edx
+.gg_vram:
+    mov     [rbp+GMOD_VRAM_WEIGHTS],rax
+    mov     [rbp+GMOD_VRAM_EMB],rax
+    mov     rcx,[gg_layers_offset]
+    add     rcx,rax
+    mov     [rbp+GMOD_VRAM_LAYERS],rcx
+    mov     rcx,[gg_norm_offset]
+    add     rcx,rax
+    mov     [rbp+GMOD_VRAM_FNORM],rcx
+    mov     rcx,[gg_output_offset]
+    add     rcx,rax
+    mov     [output_va],rcx
+    mov     rdi,rax
+    mov     rsi,[rbp+GMOD_STAGE_VA]
+    call    gg_upload
+    jmp     .code
+.asmbin_weights:
     mov     r12, [r15 + HDR_OFF_EMBED]
     mov     r13, r14
     sub     r13, r12                    ; weights_bytes = file_size - off_embed
@@ -662,6 +743,7 @@ gpu_model_init:
     mov     rax, [rbp + GMOD_VRAM_WEIGHTS]
 
 .weights_ptrs_done:
+    mov     [output_va],rax
     mov     rcx, [r15 + HDR_OFF_LAYERS]
     sub     rcx, r12
     add     rcx, rax
@@ -672,8 +754,11 @@ gpu_model_init:
     add     rcx, rax
     mov     [rbp + GMOD_VRAM_FNORM], rcx
 
+.code:
     ; 6. Allocate VRAM for hand-assembled SM86 SASS kernels (128 KiB) & upload!
-    mov     rdi, 0x20000
+    lea     rdi,[rel sass_kernels_end]
+    lea     rax,[rel sass_kernels_start]
+    sub     rdi,rax
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
@@ -710,6 +795,14 @@ gpu_model_init:
 
     ; Fill staging buffer with cos[0..max_seq-1] then sin[0..max_seq-1] using shared/math.asm!
     mov     r14, [rbp + GMOD_STAGE_VA]  ; staging cos base
+    cmp     r13,STAGE_CHUNK_BYTES/2
+    jbe     .rope_buffer
+    lea     rdi,[r13*2]
+    call    sys_mmap_anon
+    test    rax,rax
+    js      .err_arena
+    mov     r14,rax
+.rope_buffer:
     lea     r15, [r14 + r13]            ; staging sin base
     xor     r12d, r12d                  ; pos = 0
 .rope_lp:
@@ -734,10 +827,25 @@ gpu_model_init:
     mov     rsi, r14
     mov     rdx, r13
     shl     rdx, 1
+    cmp     r13,STAGE_CHUNK_BYTES/2
+    ja      .large_rope
     call    gpu_dma_copy
+    jmp     .rope_ready
+.large_rope:
+    call    dma_upload_cpu_to_vram
+    mov     rdi,r14
+    lea     rsi,[r13*2]
+    call    sys_munmap
+.rope_ready:
 
-    ; 8. Allocate VRAM for Activations (4 MiB) & KV-Cache (2 * n_layers * layer_kv_bytes)
-    mov     rdi, (4 << 20)
+    ; Allocate activation buffers, argmax scratch and the persistent KV cache.
+    mov     rdi,[rbx+CTX_DIM]
+    add     rdi,[rbx+CTX_Q_DIM]
+    add     rdi,[rbx+CTX_KV_DIM]
+    add     rdi,[rbx+CTX_HIDDEN_DIM]
+    shl     rdi,1
+    add     rdi,[rbx+CTX_VOCAB_SIZE]
+    lea     rdi,[rdi*4+4096]
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
@@ -784,6 +892,10 @@ gpu_model_init:
     ALIGN256 r12
 
     mov     [rbp + GMOD_VA_LOGITS], r12
+    mov     rax,[rbx+CTX_VOCAB_SIZE]
+    lea     rax,[r12+rax*4+255]
+    and     rax,-256
+    mov     [argmax_scratch],rax
 
     ; KV-cache in GDDR6X VRAM
     mov     r12, [rbp + GMOD_LAYER_KV_BYTES]
@@ -823,6 +935,8 @@ gpu_model_init:
     ALIGN256 rax
     add     r12, rax
     mov     rax, [rbx + CTX_HIDDEN_DIM] ; >= q_dim >= dim
+    cmp     rax,[rbx+CTX_DIM]
+    cmovb   rax,[rbx+CTX_DIM]
     cmp     rax, [rbx + CTX_Q_DIM]
     jae     .pxq8_max_ok
     mov     rax, [rbx + CTX_Q_DIM]
@@ -885,8 +999,15 @@ gpu_model_init:
 
     mov     [rbp + GMOD_VA_PX_SC], r12
 
-    ; 9. Allocate 2 MiB low-VA Sysmem for gpu_state, sem_done, pushbufs, prompt_ids, QMDs & chains
-    mov     rdi, (2 << 20)
+    ; Slot budgets include the optional two standalone RMSNorm launches.
+    imul    r12,[rbx+CTX_N_LAYERS],7
+    add     r12,5
+    mov     [bp_slot_base],r12
+    imul    r13,[rbx+CTX_N_LAYERS],9
+    add     r13,6
+    lea     rdi,[r12+r13]
+    imul    rdi,1536                    ; slot plus two packed chain copies
+    add     rdi,8192
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
     call    gpu_alloc
     test    rax, rax
@@ -910,19 +1031,23 @@ gpu_model_init:
     mov     [rbp + GMOD_PB_BPL_VA], rcx
     lea     rcx, [rax + 0x01000]
     mov     [rbp + GMOD_PROMPT_IDS_VA], rcx
-    lea     rcx, [rax + 0x10000]
-    mov     [rbp + GMOD_QMDS_VA], rcx
-    lea     rcx, [rax + 0x110000]
-    mov     [rbp + GMOD_CHAIN_PREF_VA], rcx
-    lea     rcx, [rax + 0x120000]
-    mov     [rbp + GMOD_CHAIN_DEC_VA], rcx
-    lea     rcx, [rax + 0x130000]
-    mov     [rbp + GMOD_CHAIN_BP_VA], rcx
-    lea     rcx, [rax + 0x150000]
-    mov     [rbp + GMOD_CHAIN_BPL_VA], rcx
+    lea     rcx,[rax+8192]
+    mov     [rbp+GMOD_QMDS_VA],rcx
+    lea     rax,[r12+r13]
+    shl     rax,10
+    add     rcx,rax
+    shl     r12,8
+    shl     r13,8
+    mov     [rbp+GMOD_CHAIN_PREF_VA],rcx
+    add     rcx,r12
+    mov     [rbp+GMOD_CHAIN_DEC_VA],rcx
+    add     rcx,r12
+    mov     [rbp+GMOD_CHAIN_BP_VA],rcx
+    add     rcx,r13
+    mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
 
     ; ========================================================================
-    ; 10. BAKE ALL 256 QMDv03_00 DESCRIPTORS ONCE!
+    ; Bake the per-layer decode graph and its optional logits suffix.
     ; ========================================================================
     mov     qword [rsp + 168], 0        ; slot = 0
 
@@ -957,6 +1082,30 @@ gpu_model_init:
     cmp     r12, [rbx + CTX_N_LAYERS]
     jae     .bake_layers_done
 
+%macro WEIGHT_VA 2
+    mov     rax,[rdi+%1*gt_size+gt.dst]
+    add     rax,[rbp+GMOD_VRAM_WEIGHTS]
+    mov     [rsp+%2],rax
+%endmacro
+%macro LAYER_WEIGHTS 0
+    cmp     qword [gg_arch],0
+    je      %%legacy
+    imul    rdi,r12,GG_LAYER_SLOTS*gt_size
+    lea     rax,[gg_layer_tensors]
+    add     rdi,rax
+    WEIGHT_VA GG_IN,176
+    WEIGHT_VA GG_QN,184
+    WEIGHT_VA GG_KN,192
+    WEIGHT_VA GG_POST,200
+    WEIGHT_VA GG_Q,208
+    WEIGHT_VA GG_O,216
+    WEIGHT_VA GG_GATE,224
+    WEIGHT_VA GG_DOWN,232
+    WEIGHT_VA GG_UP,256
+    mov     rax,[rdi+GG_Q*gt_size+gt.dst_stride]
+    mov     r13,rax
+    jmp     %%done
+%%legacy:
     ; Compute all VRAM tensor VAs for layer l
     mov     rax, r12
     imul    rax, [rbx + CTX_LAYER_STRIDE]
@@ -1016,6 +1165,9 @@ gpu_model_init:
     ALIGN64 rax
     mov     [rsp + 232], rax            ; p_down_proj [dim, hidden_dim]
 
+%%done:
+%endmacro
+    LAYER_WEIGHTS
     ; Layer K/V cache base VAs
     mov     rax, r12
     imul    rax, [rbp + GMOD_LAYER_KV_BYTES]
@@ -1026,12 +1178,45 @@ gpu_model_init:
     add     rcx, rax
     mov     [rsp + 248], rcx            ; v_cache_l_va
 
+%macro BAKE_LAYER_NORM 1
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_rmsnorm]
+    mov     rdx, 1
+    mov     rcx, 256
+    mov     r8d, 40
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_XB]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_X]
+    mov     [rdx + 0x168], rax
+    mov     rax, %1
+    mov     [rdx + 0x170], rax
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rdx + 0x178], eax
+    mov     eax, [rbx + CTX_RMS_EPS]
+    mov     [rdx + 0x17c], eax
+    mov     eax, [rbp + GMOD_INV_DIM]
+    mov     [rdx + 0x180], eax
+    inc     qword [rsp + 168]
+
+%endmacro
+    cmp     qword [rbx+CTX_DIM],1024
+    je      .qkv_slot
+    BAKE_LAYER_NORM [rsp+176]
+.qkv_slot:
     ; [L+0] FUSED k_rmsnorm_matvec_q8_0 (in_norm + QKV in ONE kernel! 6 QMDs/layer!)
     mov     r14, [rbx + CTX_Q_DIM]
     add     r14, [rbx + CTX_KV_DIM]
     add     r14, [rbx + CTX_KV_DIM]     ; M_qkv (4096)
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm_matvec_q8_0]
+    lea     rsi,[rel k_rmsnorm_matvec_q8_0]
+    lea     rax,[rel k_matvec_q8_0]
+    cmp     qword [rbx+CTX_DIM],1024
+    cmovne  rsi,rax
+    lea     rax,[rel k_matvec_128]
+    test    qword [rbx+CTX_DIM],128
+    cmovnz  rsi,rax
     lea     rdx, [r14 + 3]
     shr     rdx, 2                      ; grid_x = (M+3)/4
     mov     rcx, 128
@@ -1043,6 +1228,8 @@ gpu_model_init:
     mov     rax, [rsp + 208]            ; p_qkv_proj
     mov     [rdx + 0x168], rax
     mov     rax, [rbp + GMOD_VA_X]      ; raw buf_x (fused in_norm!)
+    cmp     qword [rbx+CTX_DIM],1024
+    cmovne  rax,[rbp+GMOD_VA_XB]
     mov     [rdx + 0x170], rax
     mov     [rdx + 0x178], r14d         ; M
     mov     eax, [rbx + CTX_DIM]
@@ -1059,6 +1246,16 @@ gpu_model_init:
     ; [L+1] MEGA-FUSED k_fused_qk_rope_gqa (QK-Norm + RoPE + KV Store + 16-Warp GQA! 5 QMDs/layer!)
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_fused_qk_rope_gqa]
+    lea     rax,[rel k_fused_qk_rope_gqa_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rsi,rax
+    cmp     dword [gg_has_bias],0
+    je      .k_fused_qk_rope_gqa_selected
+    lea     rsi,[rel k_fused_qk_rope_gqa_bias]
+    lea     rax,[rel k_fused_qk_rope_gqa_bias_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rsi,rax
+.k_fused_qk_rope_gqa_selected:
     mov     rdx, [rbx + CTX_N_HEADS]
     mov     rcx, 512
     mov     r8d, 48
@@ -1088,7 +1285,7 @@ gpu_model_init:
     mov     [rdx + 0x1b0], rax
     mov     eax, [rbp + GMOD_KV_HEAD_STRIDE]
     mov     [rdx + 0x1b8], eax
-    mov     eax, [rbp + GMOD_GQA_SHIFT]
+    mov     eax, [rbp + GMOD_GQA_RECIP]
     mov     [rdx + 0x1bc], eax
     mov     eax, [rbp + GMOD_ATT_SCALE]
     mov     [rdx + 0x1c0], eax
@@ -1096,12 +1293,40 @@ gpu_model_init:
     mov     [rdx + 0x1c4], eax
     mov     eax, [rbp + GMOD_INV_HDIM]
     mov     [rdx + 0x1c8], eax
+    mov     eax,[gqa_group]
+    mov     [rdx+0x1cc],eax
+    mov     eax,[gg_has_norm]
+    mov     [rdx+0x1d0],eax
+%macro BIAS_POINTERS 1
+    cmp     dword [gg_has_bias],0
+    je      %%done
+    imul    rax,[rsp+160],GG_LAYER_SLOTS*gt_size
+    lea     rcx,[gg_layer_tensors+GG_QBIAS*gt_size]
+    add     rcx,rax
+    %assign bias_i 0
+    %rep 3
+        mov rax,[rcx+bias_i*gt_size+gt.dst]
+        add rax,[rbp+GMOD_VRAM_WEIGHTS]
+        mov [rdx+%1+8*bias_i],rax
+        %assign bias_i bias_i+1
+    %endrep
+%%done:
+%endmacro
+    BIAS_POINTERS 0x1d8
     inc     qword [rsp + 168]
 
     ; [L+4] k_matvec_q8_0_4w(buf_x, W_o, buf_att_out, M=dim, K=q_dim, add_res=1)
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_matvec_q8_0_4w]
     mov     rdx, [rbx + CTX_DIM]        ; 1 block (4 warps) per output row -> 100% occupancy!
+    test    qword [rbx+CTX_Q_DIM],1023
+    jz      .o_profile
+    lea     rsi,[rel k_matvec_q8_0]
+    lea     rax,[rel k_matvec_128]
+    test    qword [rbx+CTX_Q_DIM],128
+    cmovnz  rsi,rax
+    shr     rdx,2
+.o_profile:
     mov     rcx, 128
     mov     r8d, 40
     mov     r9d, 0x400
@@ -1123,10 +1348,20 @@ gpu_model_init:
     mov     dword [rdx + 0x184], 1      ; add_res = 1 (fused residual!)
     inc     qword [rsp + 168]
 
+    cmp     qword [rbx+CTX_DIM],1024
+    je      .gate_slot
+    BAKE_LAYER_NORM [rsp+200]
+.gate_slot:
     ; [L+4] TRIPLE-FUSED k_rmsnorm_matvec_swiglu_q8_0 (post_norm + Gate+Up + SwiGLU!)
     mov     r14, [rbx + CTX_HIDDEN_DIM]
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm_matvec_swiglu_q8_0]
+    lea     rsi,[rel k_rmsnorm_matvec_swiglu_q8_0]
+    lea     rax,[rel k_matvec_swiglu_q8_0]
+    cmp     qword [rbx+CTX_DIM],1024
+    cmovne  rsi,rax
+    lea     rax,[rel k_swiglu_128]
+    test    qword [rbx+CTX_DIM],128
+    cmovnz  rsi,rax
     lea     rdx, [r14 + 3]
     shr     rdx, 2
     mov     rcx, 128
@@ -1138,6 +1373,8 @@ gpu_model_init:
     mov     rax, [rsp + 224]            ; p_gate_proj
     mov     [rdx + 0x168], rax
     mov     rax, [rbp + GMOD_VA_X]      ; raw buf_x (fused post_norm!)
+    cmp     qword [rbx+CTX_DIM],1024
+    cmovne  rax,[rbp+GMOD_VA_XB]
     mov     [rdx + 0x170], rax
     mov     [rdx + 0x178], r14d
     mov     eax, [rbx + CTX_DIM]
@@ -1157,6 +1394,14 @@ gpu_model_init:
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_matvec_q8_0_4w]
     mov     rdx, [rbx + CTX_DIM]        ; 1 block (4 warps) per output row -> 100% occupancy!
+    test    qword [rbx+CTX_HIDDEN_DIM],1023
+    jz      .down_profile
+    lea     rsi,[rel k_matvec_q8_0]
+    lea     rax,[rel k_matvec_128]
+    test    qword [rbx+CTX_HIDDEN_DIM],128
+    cmovnz  rsi,rax
+    shr     rdx,2
+.down_profile:
     mov     rcx, 128
     mov     r8d, 40
     mov     r9d, 0x400
@@ -1210,7 +1455,10 @@ gpu_model_init:
 
     ; --- Tied LM Head: k_matvec_q8_0(buf_logits, W_emb, buf_xb, M=vocab, K=dim, add_res=0) ---
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_matvec_q8_0]
+    lea     rsi,[rel k_matvec_q8_0]
+    lea     rax,[rel k_matvec_128]
+    test    qword [rbx+CTX_DIM],128
+    cmovnz  rsi,rax
     mov     rdx, [rbx + CTX_VOCAB_SIZE]
     add     rdx, 3
     shr     rdx, 2
@@ -1220,7 +1468,7 @@ gpu_model_init:
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_LOGITS]
     mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VRAM_EMB]
+    mov     rax, [output_va]
     mov     [rdx + 0x168], rax
     mov     rax, [rbp + GMOD_VA_XB]
     mov     [rdx + 0x170], rax
@@ -1245,8 +1493,7 @@ gpu_model_init:
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_LOGITS]
     mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VRAM_ACTS]
-    add     rax, 0x200000               ; 512B scratch inside 4 MiB vram_acts
+    mov     rax,[argmax_scratch]
     mov     [rdx + 0x168], rax
     mov     eax, [rbx + CTX_VOCAB_SIZE]
     mov     [rdx + 0x170], eax
@@ -1262,8 +1509,7 @@ gpu_model_init:
     call    alloc_qmd_slot
     ; Ensure k_argmax_p2 uses L1_SYSMEMBAR so host sees state[+8] cleanly before tail_flag=1!
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
-    mov     rax, [rbp + GMOD_VRAM_ACTS]
-    add     rax, 0x200000
+    mov     rax,[argmax_scratch]
     mov     [rdx + 0x160], rax
     mov     rax, [rbp + GMOD_STATE_VA]
     mov     [rdx + 0x168], rax
@@ -1273,9 +1519,10 @@ gpu_model_init:
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
 
     ; ========================================================================
-    ; 10b. BAKE BATCHED TENSOR CORE (IMMA.16832) PREFILL QMD GRAPH (slots 200+)
+    ; 10b. BAKE BATCHED TENSOR CORE (IMMA.16832) PREFILL QMD GRAPH
     ; ========================================================================
-    mov     qword [rsp + 168], BP_QMD_SLOT_BASE
+    mov     rax,[bp_slot_base]
+    mov     [rsp+168],rax
 
     ; --- BP+0: k_embed_batch (grid_x = dim/256, grid_y = B [patched]) ---
     mov     rdi, [rsp + 168]
@@ -1308,61 +1555,7 @@ gpu_model_init:
     cmp     r12, [rbx + CTX_N_LAYERS]
     jae     .bake_bp_layers_done
 
-    ; Compute VRAM tensor VAs for layer l (identical offsets to decode!)
-    mov     rax, r12
-    imul    rax, [rbx + CTX_LAYER_STRIDE]
-    add     rax, [rbp + GMOD_VRAM_LAYERS]
-    mov     [rsp + 176], rax            ; p_in_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 184], rax            ; p_q_norm
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 192], rax            ; p_k_norm
-    add     rax, rcx
-    mov     [rsp + 200], rax            ; p_post_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-
-    mov     r13, [rbx + CTX_DIM]
-    mov     rcx, r13
-    shr     rcx, 4
-    add     r13, rcx                    ; r13 = dim_stride
-
-    ALIGN64 rax
-    mov     [rsp + 208], rax            ; p_qkv_proj (Q, K, V contiguous!)
-    mov     rcx, [rbx + CTX_Q_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax
-    mov     rcx, [rbx + CTX_KV_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 216], rax            ; p_o_proj
-    mov     r14, [rbx + CTX_Q_DIM]
-    mov     rcx, r14
-    shr     rcx, 4
-    add     r14, rcx                    ; q_dim_stride
-    imul    r14, [rbx + CTX_DIM]
-    add     rax, r14
-
-    ALIGN64 rax
-    mov     [rsp + 224], rax            ; p_gate_up_proj (gate + up contiguous!)
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 232], rax            ; p_down_proj
+    LAYER_WEIGHTS
 
     mov     rax, r12
     imul    rax, [rbp + GMOD_LAYER_KV_BYTES]
@@ -1431,6 +1624,16 @@ gpu_model_init:
     ; [BP+2] k_qk_norm_rope_kv_batch (grid_x = nH + nKVH, grid_y = B [patched])
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_qk_norm_rope_kv_batch]
+    lea     rax,[rel k_qk_norm_rope_kv_batch_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rsi,rax
+    cmp     dword [gg_has_bias],0
+    je      .k_qk_norm_rope_kv_batch_selected
+    lea     rsi,[rel k_qk_norm_rope_kv_batch_bias]
+    lea     rax,[rel k_qk_norm_rope_kv_batch_bias_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rsi,rax
+.k_qk_norm_rope_kv_batch_selected:
     mov     rdx, [rbx + CTX_N_HEADS]
     add     rdx, [rbx + CTX_N_KV_HEADS]
     mov     rcx, 32
@@ -1464,6 +1667,9 @@ gpu_model_init:
     mov     [rdx + 0x1b0], eax
     mov     eax, [rbp + GMOD_INV_HDIM]
     mov     [rdx + 0x1b4], eax
+    mov     eax,[gg_has_norm]
+    mov     [rdx+0x1b8],eax
+    BIAS_POINTERS 0x1c0
     inc     qword [rsp + 168]
 
     ; [BP+3] k_causal_gqa_batch V2 (8-warp 4x-unrolled FlashAttention-2 + fused Q8_0 quant!)
@@ -1494,8 +1700,10 @@ gpu_model_init:
     mov     [rdx + 0x194], eax          ; q_dim
     mov     eax, [rbp + GMOD_KV_HEAD_STRIDE]
     mov     [rdx + 0x198], eax
-    mov     eax, [rbp + GMOD_GQA_SHIFT]
+    mov     eax, [rbp + GMOD_GQA_RECIP]
     mov     [rdx + 0x19c], eax
+    mov     eax,[gqa_pair]
+    mov     [rdx+0x1a4],eax
     mov     eax, [rbp + GMOD_ATT_SCALE]
     mov     [rdx + 0x1a0], eax
     inc     qword [rsp + 168]
@@ -1639,7 +1847,7 @@ gpu_model_init:
 
 .bake_bp_layers_done:
     mov     eax, [rsp + 168]
-    sub     eax, BP_QMD_SLOT_BASE
+    sub     eax,[bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BP], eax
 
     ; --- Tail for compute_logits=1: k_copy_last_x + final_rmsnorm + lm_head + argmax1/2 ---
@@ -1684,7 +1892,10 @@ gpu_model_init:
     inc     qword [rsp + 168]
 
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_matvec_q8_0]
+    lea     rsi,[rel k_matvec_q8_0]
+    lea     rax,[rel k_matvec_128]
+    test    qword [rbx+CTX_DIM],128
+    cmovnz  rsi,rax
     mov     rdx, [rbx + CTX_VOCAB_SIZE]
     add     rdx, 3
     shr     rdx, 2
@@ -1694,7 +1905,7 @@ gpu_model_init:
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_LOGITS]
     mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VRAM_EMB]
+    mov     rax, [output_va]
     mov     [rdx + 0x168], rax
     mov     rax, [rbp + GMOD_VA_XB]
     mov     [rdx + 0x170], rax
@@ -1718,8 +1929,7 @@ gpu_model_init:
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_LOGITS]
     mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VRAM_ACTS]
-    add     rax, 0x200000
+    mov     rax,[argmax_scratch]
     mov     [rdx + 0x168], rax
     mov     eax, [rbx + CTX_VOCAB_SIZE]
     mov     [rdx + 0x170], eax
@@ -1733,15 +1943,14 @@ gpu_model_init:
     mov     r9d, 0x400
     call    alloc_qmd_slot
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
-    mov     rax, [rbp + GMOD_VRAM_ACTS]
-    add     rax, 0x200000
+    mov     rax,[argmax_scratch]
     mov     [rdx + 0x160], rax
     mov     rax, [rbp + GMOD_STATE_VA]
     mov     [rdx + 0x168], rax
     inc     qword [rsp + 168]
 
     mov     eax, [rsp + 168]
-    sub     eax, BP_QMD_SLOT_BASE
+    sub     eax,[bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BPL], eax
 
     ; 11. Bake packed DEPENDENT_QMD0 hardware chains + single-root-PCAS pushbuffers!
@@ -1758,14 +1967,18 @@ gpu_model_init:
     call    bake_packed_chain
 
     mov     rsi, [rbp + GMOD_QMDS_VA]
-    add     rsi, (BP_QMD_SLOT_BASE * QMD_SLOT_BYTES)
+    mov     rax,[bp_slot_base]
+    shl     rax,10
+    add     rsi,rax
     mov     rdi, [rbp + GMOD_CHAIN_BP_VA]
     mov     edx, [rbp + GMOD_NUM_QMDS_BP]
     mov     r8,  [rbp + GMOD_TAIL_FLAG_VA]
     call    bake_packed_chain
 
     mov     rsi, [rbp + GMOD_QMDS_VA]
-    add     rsi, (BP_QMD_SLOT_BASE * QMD_SLOT_BYTES)
+    mov     rax,[bp_slot_base]
+    shl     rax,10
+    add     rsi,rax
     mov     rdi, [rbp + GMOD_CHAIN_BPL_VA]
     mov     edx, [rbp + GMOD_NUM_QMDS_BPL]
     mov     r8,  [rbp + GMOD_TAIL_FLAG_VA]
@@ -1832,6 +2045,8 @@ gpu_model_init:
     xor     eax, eax                    ; SUCCESS!
     jmp     .ret
 
+.err_type:  mov rax,-8
+            jmp .ret
 .err_open:  mov rax, -1
             jmp .ret
 .err_close: mov rdi, r13
@@ -1861,11 +2076,15 @@ gpu_model_init:
 ; ============================================================================
 ; uint32 gpu_forward(uint32 token_id, uint32 pos, uint32 compute_logits)
 ; rdi = token_id, rsi = pos, rdx = compute_logits
-; Single BAR0 doorbell write executes the ENTIRE 28-layer Qwen3 forward pass
+; A single BAR0 doorbell write submits the complete decode graph
 ; + GPU argmax with ZERO intermediate CPU syncs!
-; Returns next_token_id in eax (valid when compute_logits != 0).
+; Returns the predicted ID when compute_logits != 0, or UINT32_MAX on invalid input.
 ; ============================================================================
 gpu_forward:
+    cmp     rsi,[g_ctx+CTX_MAX_SEQ]
+    jae     .invalid
+    cmp     edi,[g_ctx+CTX_VOCAB_SIZE]
+    jae     .invalid
     push    rbx
     lea     rbx, [rel g_gmod]
 
@@ -1901,6 +2120,10 @@ gpu_forward:
     mov     eax, [r8 + 8]
     pop     rbx
     ret
+.invalid:
+    mov     eax,-1
+    ret
+
 
 ; ============================================================================
 ; uint32 gpu_prefill_batch(const uint32 *prompt_ids, uint64 n_tokens,
@@ -1912,6 +2135,21 @@ gpu_forward:
 ; decode handoff. Returns argmax next_token_id in eax when compute_logits != 0.
 ; ============================================================================
 gpu_prefill_batch:
+    mov     rax,[g_ctx+CTX_MAX_SEQ]
+    sub     rax,rdx
+    jc      .invalid
+    cmp     rsi,rax
+    ja      .invalid
+    test    rsi,rsi
+    jz      .invalid
+    mov     r8,[g_ctx+CTX_VOCAB_SIZE]
+    xor     eax,eax
+.check_token:
+    cmp     [rdi+rax*4],r8d
+    jae     .invalid
+    inc     rax
+    cmp     rax,rsi
+    jb      .check_token
     push    rbx
     push    rbp
     push    r12
@@ -1926,6 +2164,26 @@ gpu_prefill_batch:
     mov     r14, rdx                    ; cur_start_pos
     mov     r15d, ecx                   ; final_compute_logits
 
+    ; The 256-thread quantizers require full warps across a 256-column
+    ; tile. Use decode kernels for a final half tile in nonstandard models.
+    mov     rax,[rbp+CTX_DIM]
+    or      rax,[rbp+CTX_HIDDEN_DIM]
+    test    eax,128
+    jz      .batch_shapes
+.serial_shape:
+    test    r13,r13
+    jz      .done
+    mov     edi,[r12]
+    mov     rsi,r14
+    xor     edx,edx
+    cmp     r13,1
+    cmove   edx,r15d
+    call    gpu_forward
+    inc     r14
+    add     r12,4
+    dec     r13
+    jmp     .serial_shape
+.batch_shapes:
     ; Precompute kernel VRAM VAs once per call
     lea     rdi, [rel k_gemm_imma_q8_0]
     call    get_kernel_va
@@ -1934,9 +2192,15 @@ gpu_prefill_batch:
     call    get_kernel_va
     mov     [rsp + 8], rax              ; va_16sk4
     lea     rdi, [rel k_causal_gqa_batch]
+    lea     rax,[rel k_causal_gqa_batch_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rdi,rax
     call    get_kernel_va
     mov     [rsp + 120], rax            ; va_gqa_fp32
     lea     rdi, [rel k_causal_gqa_hmma_batch]
+    lea     rax,[rel k_causal_gqa_hmma_batch_f16]
+    cmp     dword [kv_fp16],0
+    cmovne  rdi,rax
     call    get_kernel_va
     mov     [rsp + 128], rax            ; va_gqa_hmma
 
@@ -2071,7 +2335,8 @@ gpu_prefill_batch:
 .sel_gqa:
     ; Profile for GQA (+3): FP32 V2 for B <= 32, HMMA.16816.F32.F16 Tensor Core FlashAttention-2 for B > 32!
     mov     eax, [rbp + CTX_N_HEADS]
-    shr     eax, 1
+    xor     edx,edx
+    div     dword [gqa_pair]
     mov     [rsp + 144], eax            ; gx_gqa = nH / 2 (8)
     cmp     r8, 32
     ja      .gqa_hmma
@@ -2178,6 +2443,10 @@ gpu_prefill_batch:
     pop     rbp
     pop     rbx
     ret
+.invalid:
+    mov     eax,-1
+    ret
+
 
 ; ============================================================================
 ; void gpu_read_logits(float *dst_cpu)

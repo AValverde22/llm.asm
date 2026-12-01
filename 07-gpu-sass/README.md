@@ -1,6 +1,13 @@
 # Phase 07: Pure x86-64 NASM + Hand-Assembled NVIDIA Ampere SM86 SASS
 
-An **83 KB** static Linux x86-64 ELF that runs full 28-layer `Qwen3-0.6B` (`Q8_0`, FP16 scales) natively on an **NVIDIA RTX 3090 (Ampere `GA102`, `sm_86`)** using hand-assembled **`IMMA.16832.S8.S8`** INT8 Tensor Core GEMMs, **`HMMA.16816.F32.F16`** FP16 Tensor Core FlashAttention-2, and zero-`WFI` hardware-chained `DEPENDENT_QMD0` graphs, beating **`llama.cpp` CUDA on every decode AND prefill benchmark** on the exact same GPU.
+A static Linux x86-64 executable for dense Qwen3 text generation on Ampere SM86. The engine reads GGUF v2/v3 and ASMBIN v2, issues commands through NVRM/UVM, and runs hand-assembled SM86 kernels for decode and batched prefill.
+
+```sh
+make
+build/asm-llm-gpu -m Qwen3-8B-Q8_0.gguf --gpu 0 --chat --kv-fp16 --max-seq 16384
+```
+
+Chat retains the KV cache across turns. Use `/stats` to inspect occupancy and the last turn's throughput, `/clear` to start an empty conversation, and `/quit`, `/exit`, or EOF to leave. FP32 KV remains the default for compatibility. FP16 KV halves cache storage. The verification commands, native tensor ABI, measured performance and model coverage are in [the engineering report](ENGINEERING.md).
 
 - **Zero `libcuda.so`** / zero `libcudart.so` / zero CUDA driver API
 - **Zero `libc`** (direct Linux x86-64 `openat` / `ioctl` / `mmap` / `write` syscalls)
@@ -9,7 +16,7 @@ An **83 KB** static Linux x86-64 ELF that runs full 28-layer `Qwen3-0.6B` (`Q8_0
 
 ---
 
-## RTX 3090 Benchmark (`Qwen3-0.6B Q8_0`, Same Physical GPU)
+## Original ASMBIN baseline (`Qwen3-0.6B Q8_0`, Same Physical GPU)
 
 Measured back-to-back on the exact same NVIDIA GeForce RTX 3090 (`GA102`, PCI `0000:C5:00.0`, driver `610.43.02`, `P0 2130 / 9751 MHz` max clocks):
 - `llama.cpp` CUDA: `llama-bench -ngl 99 -p 32,128,512 -n 64,128,512 -r 5` (5 in-process iterations on `Qwen3-0.6B-Q8_0.gguf`, build `9cde3321`).
@@ -76,7 +83,7 @@ Verified 3-run bitwise determinism (`det=True`) and greedy token parity against 
   - `GQA`: FP32 FlashAttention-2 V2 for `B <= 32`, `HMMA.16816.F32.F16` FlashAttention-2 for `B > 32`
 
 ### 3. Hand-Assembled Ampere SM86 SASS Kernels (`sass_sm86.inc`, `kernels_sm86.asm`, `kernels_prefill_sm86.asm`)
-All 18 active kernels (19 exported kernel symbols, `58,112` bytes of raw SM86 machine code, `nvdisasm -b SM86` clean with 0 errors) are encoded directly in NASM:
+The original baseline kernels (19 exported kernel symbols, `58,112` bytes of raw SM86 machine code, `nvdisasm -b SM86` clean with 0 errors) are encoded directly in NASM:
 
 **Decode Kernels (`kernels_sm86.asm`, 8 kernels):**
 1. **`k_embed_dequant`**: Q8_0 FP16-scale token embedding lookup + dequantization.
@@ -111,7 +118,7 @@ All 18 active kernels (19 exported kernel symbols, `58,112` bytes of raw SM86 ma
 
 ## Build & Run
 
-Requirements: Linux x86-64, `nasm`, GNU `ld`, NVIDIA Ampere `sm_86` GPU (RTX 3090 / 3080 Ti / A40 / RTX A6000) with NVIDIA open kernel driver (`610.x` / `595.x`), and a `.asmbin` v2 model (`Q8_0` FP16 scales).
+Requirements: Linux x86-64, `nasm`, GNU `ld`, NVIDIA Ampere `sm_86` GPU (RTX 3090 / 3080 Ti / A40 / RTX A6000) with NVIDIA open kernel driver (`610.x` / `595.x`), and a supported GGUF or ASMBIN v2 model.
 
 ```bash
 cd 07-gpu-sass
@@ -121,9 +128,9 @@ make
 file build/asm-llm-gpu
 ldd build/asm-llm-gpu        # -> not a dynamic executable
 
-# Verify all 18 active (19 exported) hand-assembled SM86 SASS kernels with nvdisasm (optional, not needed to build/run)
-objcopy -O binary -j .rodata build/kernels_sm86.o /tmp/kernels.bin
-nvdisasm -b SM86 /tmp/kernels.bin > /dev/null && rm /tmp/kernels.bin
+# Verify the assembled instruction stream
+objcopy -O binary -j .rodata build/kernels_sm86.o build/kernels.bin
+nvdisasm -b SM86 build/kernels.bin > /dev/null
 
 # Run Qwen3-0.6B on GPU (batched IMMA+HMMA prefill + 740+ tok/s decode)
 ./build/asm-llm-gpu -m /path/to/qwen3-0.6b-q8_0-fp16s.asmbin \
@@ -134,20 +141,21 @@ nvdisasm -b SM86 /tmp/kernels.bin > /dev/null && rm /tmp/kernels.bin
   --pp-serial -p "Explain x86-64 assembly language in one sentence." -n 128
 ```
 
-CLI flags: `-m <model-v2.asmbin>`, `-p <prompt>`, `-n <max_tokens>`, `-g / --gpu <idx>`, `--max-seq <len>`, `--pp-serial`, `--raw`, `--think`, `--tokens`.
+Use `--raw` for a preformatted prompt, `--think` to leave reasoning enabled, and `--tokens` for prompt and generated IDs. `--bench-pp N -n 0` times N synthetic input tokens. `--bench-pp 1 --bench-tg N` times N decode forwards independently of EOS. `--gpu N` selects the physical device.
 
 ---
 
 ## Files
 
-| File | Lines | Purpose |
-|---|---:|---|
-| `nvrm_consts.inc` | 360 | Linux syscalls, NVRM/UVM ioctls, GPFIFO/Compute/Copy methods, `QMDv03_00` & `DEPENDENT_QMD0` constants |
-| `nvrm.asm` | 1653 | Raw NVRM + UVM GPU init, VRAM/sysmem allocator, BAR0 doorbell submit, Copy Engine DMA, QMD builder |
-| `sass_sm86.inc` | 699 | Pure-NASM 128-bit Ampere `SM86` SASS macro-assembler (`IMMA`, `HMMA`, `LDSM.M88/MT88`, `F2FP`, `I2IP`, ALU, `MUFU`, `SHFL`, `LDG`/`STG`/`LDS`/`STS`) |
-| `kernels_sm86.asm` | 1387 | 8 hand-assembled SM86 decode kernels (fused RMSNorm+QKV, mega-fused QK+RoPE+16w-GQA, triple-fused SwiGLU, 4w-MatVec, 2-stage Argmax) |
-| `kernels_prefill_sm86.asm` | 2559 | Hand-assembled SM86 batched Tensor Core prefill kernels (`IMMA` 64x64 + Split-K4 16x16 GEMMs, `HMMA` + FP32 FlashAttention-2 with fused Q8_0 epilogue) |
-| `gpu_model.asm` | 2209 | `.asmbin` v2 loader, ReBAR/DMA uploader, RoPE table init, 145-QMD decode + 258-QMD dynamic Tensor Core prefill graph baker |
-| `main.asm` | 572 | Static ELF `_start` CLI, tokenizer integration, batched/serial prefill switch, streaming UTF-8 output, timing stats |
-| `Makefile` | 58 | `nasm` + `ld -static -nostdlib --gc-sections -s` build |
-| `test_hello.asm` | 258 | Standalone minimal NVRM + SM86 SASS smoke test (`make test-hello`) |
+| File | Purpose |
+|---|---|
+| `nvrm.asm`, `nvrm_consts.inc` | Linux driver interface, allocation, command submission, DMA, and QMD construction |
+| `sass_sm86.inc` | Ampere instruction and scheduling encodings |
+| `kernels_sm86.asm`, `matvec_128.inc` | Decode and single-token prefill |
+| `kernels_prefill_sm86.asm` | Batched embedding, quantization, IMMA projections and causal attention |
+| `gguf_loader.asm`, `gguf_consts.inc` | Bounded GGUF reader, tensor descriptors, codecs and upload |
+| `tokenizer_gguf.asm`, `pretokenizer.inc`, `unicode_categories.inc` | Byte-level BPE vocabulary, Unicode-aware splitting, ranked merges and ChatML |
+| `gpu_model.asm` | GPU memory layout, RoPE initialization and QMD graphs |
+| `main.asm`, `chat_io.inc` | CLI, persistent chat, performance counters and input handling |
+| `test_gguf_loader.asm`, `test_gguf_loader.py`, `verify_gguf.py` | Host layout fixtures and GPU differential checks |
+| `test_hello.asm` | Standalone NVRM compute smoke test |

@@ -11,13 +11,14 @@ LDFLAGS   := -static -nostdlib --gc-sections -s
 OBJS := \
 	$(BUILD)/nvrm.o \
 	$(BUILD)/kernels_sm86.o \
+	$(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o \
 	$(BUILD)/gpu_model.o \
 	$(BUILD)/main.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello
+.PHONY: all clean test-hello test-gguf-cpu
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -27,13 +28,19 @@ $(BUILD):
 $(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_prefill_sm86.asm sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gpu_model.o: gpu_model.asm gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/main.o: main.asm chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
@@ -48,6 +55,15 @@ $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
 $(BUILD)/asm-llm-gpu: $(OBJS)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 	ls -lh $@
+
+$(BUILD)/test_gguf_loader.o: test_gguf_loader.asm $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o $(BUILD)/tokenizer.o $(BUILD)/syscalls.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+test-gguf-cpu: $(BUILD)/test_gguf_loader
+	python3 test_gguf_loader.py $<
 
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm

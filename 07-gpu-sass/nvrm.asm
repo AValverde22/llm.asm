@@ -460,7 +460,7 @@ gpu_alloc:
     and     r8d, GPU_ALLOC_SYSMEM
     call    gpu_map_to_cpu
     cmp     rax, r15
-    jne     .fail
+    jne     .release_unmapped
 
 .uvm_map:
     ; 1. UVM_CREATE_EXTERNAL_RANGE
@@ -541,6 +541,19 @@ gpu_alloc:
     mov     edx, ebp                    ; return hMemory in rdx
     jmp     .ret
 
+.release_unmapped:
+    ; A failed BAR mapping still owns its RM allocation. Return it before
+    ; the caller retries with an unmapped VRAM object and staged DMA.
+    mov     eax,[rbx+GPU_HROOT]
+    mov     [rsp],eax
+    mov     eax,[rbx+GPU_HDEVICE]
+    mov     [rsp+4],eax
+    mov     [rsp+8],ebp
+    mov     dword [rsp+12],0
+    mov     edi,[rbx+GPU_FD_CTL]
+    mov     esi,IOCTL_NV_RM_FREE
+    mov     rdx,rsp
+    call    do_ioctl
 .fail:
     xor     eax, eax
     xor     edx, edx
