@@ -12,6 +12,8 @@ LDFLAGS   := -static -nostdlib --gc-sections -s
 OBJS := \
 	$(BUILD)/nvrm.o \
 	$(BUILD)/kernels_sm86.o \
+	$(BUILD)/gguf_loader.o \
+	$(BUILD)/tokenizer_gguf.o \
 	$(BUILD)/gpu_model.o \
 	$(BUILD)/pid1_gpu_os.o \
 	$(BUILD)/syscalls.o \
@@ -32,10 +34,16 @@ $(BUILD):
 $(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(GPU_SASS)/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc $(GPU_SASS)/matvec_128.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gguf_loader.o: $(GPU_SASS)/gguf_loader.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/tokenizer_gguf.o: $(GPU_SASS)/tokenizer_gguf.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/pretokenizer.inc $(GPU_SASS)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
