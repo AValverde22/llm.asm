@@ -1,5 +1,5 @@
 ; ============================================================================
-; os/kernel.asm — asm-llm OS v2.0 Bare-Metal Kernel, Boot Banner & REPL
+; os/kernel.asm â€” asm-llm OS v2.0 Bare-Metal Kernel, Boot Banner & REPL
 ;
 ; Boots directly on x86-64 hardware / QEMU KVM via Multiboot 1 (no OS, no libc):
 ;   - Initializes COM1 Serial + 80x25 Color VGA + PIT/RDTSC Timer + SMP APIC
@@ -296,14 +296,14 @@ kernel_main:
     test    eax, eax
     jnz     .do_halt
 
-    ; /reboot — hard reset (KBC -> 0xCF9 -> triple fault)
+    ; /reboot â€” hard reset (KBC -> 0xCF9 -> triple fault)
     mov     rdi, r12
     lea     rsi, [rel cmd_reboot]
     call    str_eq
     test    eax, eax
     jnz     .do_reboot
 
-    ; /clear, /new, /reset — reset multi-turn KV-cache history
+    ; /clear, /new, /reset â€” reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
     call    str_eq
@@ -390,11 +390,42 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .chk_more
+    jz      .chk_status
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; Read-only readiness query for COM1 clients. This dispatch is reachable
+    ; only after model_init has succeeded and the guest is accepting commands.
+.chk_status:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_status]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_more
+    mov     edi, 1
+    lea     rsi, [rel msg_status]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_active_cores]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_used]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_chat_pos]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_capacity]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_status_end]
     call    write_cstr
     jmp     .repl_loop
 
@@ -1083,7 +1114,7 @@ print_boot_banner:
     ret
 
 ; ----------------------------------------------------------------------------
-; print_model_name — emit "Qwen3-<size>B" from the loaded .asmbin header.
+; print_model_name â€” emit "Qwen3-<size>B" from the loaded .asmbin header.
 ; .asmbin has no GGUF general.name / general.size_label, so the size label is
 ; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
@@ -1531,7 +1562,7 @@ ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -1573,6 +1604,11 @@ cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
+cmd_status:     db "/status", 0
+msg_status:     db 'LLM_STATUS {"version":1,"ready":true,"cores":', 0
+msg_used:       db ',"context_used":', 0
+msg_capacity:   db ',"context_capacity":', 0
+msg_status_end: db '}', 10, 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
 
