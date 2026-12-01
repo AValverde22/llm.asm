@@ -1,54 +1,57 @@
 # Qwen3.5 on SM86
 
-This directory builds a static x86-64 Linux executable (`304 KB`, zero external runtime libraries) for single-file GGUF v3 text models using the Qwen3.5 dense (`0.8B`) and sparse MoE (`35B-A3B`) hybrid Gated DeltaNet + Full Gated Attention architectures. The host uses pure NASM and raw Linux syscalls. NVIDIA Ampere SM86 kernels are hand-assembled directly in NASM data sections. Phase 07 supplies the read-only NVRM/UVM transport and base SM86 instruction encodings.
+This directory builds a static x86-64 Linux inference executable for single-file Qwen3.5 dense and sparse MoE GGUF v3 text models. The host uses NASM and Linux syscalls. The GPU kernels use hand-assembled SM86 instructions. Phase 07 supplies the NVIDIA driver transport, instruction definitions and shared math kernels. The build and runtime require no CUDA compiler, CUDA runtime or C library.
 
 ```sh
 make
-make verify DISASM=/usr/local/cuda/bin/nvdisasm
+make verify DISASM=/usr/bin/nvdisasm
 build/qwen35 -m "$MODEL" --inspect
-build/qwen35 -m "$MODEL" --gpu 1 --max-seq 4096 -p "Name the capital of France." --no-think -n 24
-build/qwen35 -m "$MODEL" --gpu 1 --max-seq 32768 --chat --no-think
+build/qwen35 -m "$MODEL" --gpu 1 -p "Name the capital of France." --no-think -n 24
+build/qwen35 -m "$MODEL" --gpu 1 --kv-fp16 --max-seq 65536 --chat
+build/qwen35 -m "$MODEL" --gpu 1 -p "Invent a flower name." -n 20 \
+  --temp 0.7 --top-k 40 --top-p 0.9 --seed 42 --repeat-penalty 1.1
 ```
 
-The GPU ordinal uses PCI bus order. The binary resolves it to the live RM ordinal before opening a device node. The Linux NVIDIA driver and matching SM86 hardware are required for inference. NASM and GNU ld build the executable. The verification target additionally uses binutils and `nvdisasm`.
+On one RTX 3090 the 35B model averaged 5,609.52 tok/s at pp512 and 224.55 tok/s at tg64, compared with 5,111 and 154 tok/s for the pinned CUDA build. The 0.8B model averaged 28,936 tok/s at pp512.
 
-## Architecture and Kernels
+The GPU ordinal follows PCI bus order. On the test rig, GPU 1 is the RTX 3090 at `0000:41:00.0`. NASM, GNU ld and awk build the executable. The verification target also uses binutils, Python 3 and `nvdisasm`. The same-device throughput, per-stage timings and numerical results are in [REPORT.md](REPORT.md).
 
-The loader reads tensor names, shapes, data types, and offsets directly from GGUF v3 and uploads packed weights to VRAM once via a 16 MiB write-combined BAR staging buffer and the GPU copy engine. The activation arena uses compact per-buffer sizing for `CHUNK = 512` tokens, keeping peak 35B VRAM at `22.00 GiB` with a full `32,768`-token persistent hybrid state.
+## Inference
 
-### Single-Token Decode Engine (`211 tok/s` on 35B-A3B, `689 tok/s` on 0.8B)
+The loader uploads the native GGUF blocks and builds an aligned signed-byte view of supported Q8 layer weights once. Prefill processes up to 512 tokens per chunk. Dense Q8 projections use `IMMA.16832.S8.S8` with per-block activation scales. The dispatcher chooses 64x128, 64x64 or 16x16 split-K tiles according to the available work. The scaled shared-expert residual and small batches can use FP16 HMMA or GEMV.
 
-- **Persistent Single-Doorbell QMD Graph:** All 40 layers plus final RMSNorm, LM head, and 2-stage GPU argmax (`515` chained QMDs on 35B; `215` on 0.8B) are pre-baked into BAR-mapped VRAM once at startup and launched with a single BAR0 doorbell ring per token (zero host-to-GPU syncs per layer).
-- **Zero-`I2FP` Magic-Float Dequantization:** IEEE-754 bit-manipulation dequantization (`LOP3.LUT` + `FADD` / `HADD2`) across `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` avoids SM86 quarter-rate `I2FP` stalls.
-- **High-Occupancy Pipelined GEMV & Fused Projections:** 128-thread CTAs with 2-stage software-pipelined 128-bit/64-bit loads (`k_gemv_q8_1w/4w`, `k_gemv_q4k_1w`, `k_gemv_q6k_1w` at `890 GB/s` on the `248,320`-vocab LM head), 4-projection fused DeltaNet `QKV+Z+Alpha+Beta`, 3-projection fused Full Attention `Q+K+V`, and fused shared-expert `Gate+Up+SwiGLU`.
-- **Parallel Multi-Expert MoE Dispatch:** Single-QMD `grid_y = top_k` fused `Gate+Up+SwiGLU` (`k_moe_gate_up_swiglu_q4k`) and `Down` + weighted reduction (`k_moe_down_q5k_accum`), paired with a single-QMD 256-expert top-k softmax router (`k_moe_router_topk_256`).
-- **Fused Hybrid State Kernels:** Register-resident 4-warp DeltaNet recurrence (`k_delta128_fast` with Kahan softplus), fused causal 4-tap convolution + SiLU + Q/K L2-norm (`k_conv4_l2_fused`), fused Q/K RMSNorm + partial RoPE + KV cache store (`k_qk_norm_rope_kv`), and 4-warp FlashDecoding with interleaved sigmoid gating (`k_attn_gate_128/256`).
+A three-pass GPU router groups selected tokens into compact expert descriptors. For Q4_K Gate and Up, two groups of four warps share an activation tile, accumulate both projections in FP32 and combine their results with SwiGLU in shared memory. The grouped Q5_K Down kernel applies router weights. A separate scatter adds the outputs in rank order. Expert tiles with up to 16 assigned tokens use a narrower HMMA path.
 
-### Batched Tensor Core Prefill Engine (`4,151 tok/s` on 35B-A3B, `21,757 tok/s` on 0.8B)
+Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolution and recurrent state remain FP32. Full attention stores FP16 K and V by default. The 256-channel FP16 attention kernel evaluates complete aligned 16-query tiles with causal HMMA and online softmax. The vector path handles offsets and tails outside that geometry. Both apply the model's partial RoPE and sigmoid gate. For a single query at position 1,024 or later, eight CTAs split the FP16 cache across 32 warps per head, then merge their online softmax results.
 
-- **Ampere `HMMA.16816.F32.F16` Dense GEMMs (`CHUNK = 512`):** `64x64x32` tiles with 2-stage 16 KiB XOR-swizzled bank-conflict-free shared memory (`4` CTAs/SM at `64 KiB` SMEM) and 4-step 8-byte aligned `LDG.E.64` Q8_0 loading (`k_gemm_q8_0_hmma_sm86`) plus F32 router GEMM (`k_gemm_f32_hmma_sm86`).
-- **Parallel GPU Expert Bucketing + Grouped MoE HMMA:** Atomic-free 3-stage deterministic bucketing (`k_moe_bucket_p1_cnt` 64-CTA `VOTE.ANY` + `POPC` histogram, `k_moe_bucket_p2_scan` Kogge-Stone prefix sum, `k_moe_bucket_p3_scatter` 64-CTA deterministic scatter) feeding grouped Tensor Core `Q4_K` Gate/Up+SwiGLU (`k_moe_grouped_q4k_hmma`), zero-shift `Q5_K` Down (`k_moe_grouped_q5k_hmma`), and vectorized rank-ordered reduction (`k_moe_scatter_add`).
-- **Prefill Recurrence, Convolution, and Attention:** Precomputed DeltaNet gates (`k_delta_gates_precompute`) with 4-column/warp batched-shuffle recurrence (`k_delta128_prefill`), 2D chunk-parallel race-free `k_conv4_l2_fused`, 4-query shared-KV `k_attn_gate_256_prefill`, and cached host RoPE generation streamed to write-combined VRAM.
+Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.
 
-## Interactive Chat and Diagnostics
+## Options
 
-Chat accepts one user message per line. `/stats` prints the current token position, capacity, layer counts, and allocated cache bytes. `/clear` resets the token position and convolution and recurrent states. Subsequent attention reads are bounded by the new position. `/quit` exits. History consists of the exact emitted token sequence, including any reasoning the model generated.
+| Option | Behavior |
+| --- | --- |
+| `--kv-fp16`, `--kv-fp32` | Select the precision of the attention cache. FP16 is the default. |
+| `--max-seq N` | Allocate up to 65,536 positions. The default is 4,096. |
+| `--prefill-chunk N` | Set the maximum prompt chunk from 1 to 512 tokens. |
+| `--prefill-imma`, `--prefill-hmma` | Select the default packed Q8 path or the original floating-point projection path. |
+| `--temp T` | Zero selects device greedy argmax. Positive values enable sampling. |
+| `--top-k K`, `--top-p P` | Keep the highest K logits, then the shortest prefix whose mass reaches P. Defaults are 40 and 1. K=0 includes the entire vocabulary. |
+| `--seed N` | Repeat a sampling stream with a seed from 0 to 4,294,967,295. The unseeded sampler uses Linux `getrandom`. |
+| `--repeat-penalty R` | Apply a positive sign-aware penalty once per distinct ID in the last 64 committed tokens, including the prompt. The default is 1. |
+
+Chat accepts one user message per line. `/stats` prints the position, capacity, layer counts and allocated state bytes. `/clear` resets the conversation and recurrent state. `/quit` exits. The default template opens a reasoning block. `--no-think` closes it before generation. `--raw` accepts preformatted text and Qwen control tokens.
+
+## Diagnostics
 
 ```sh
 build/qwen35 -m "$MODEL" --tokenize --raw -p "Hello"
-build/qwen35 -m "$MODEL" --gpu 1 --raw -p "Hello" --tokens -n 16
-build/qwen35 -m "$MODEL" --gpu 1 --token 9707 --dump-logits > logits.f32
+build/qwen35 -m "$MODEL" --gpu 1 --input-ids prompt.u32 --dump-logits > logits.f32
+build/qwen35 -m "$MODEL" --input-ids response.u32 --detokenize
 build/qwen35 -m "$MODEL" --gpu 1 --bench
-python3 tests/test_model.py build/qwen35
 python3 tests/test_model.py build/qwen35 --gpu 1
-python3 tests/test_parity.py build/qwen35 "$MODEL" --gpu 1 --dense "$DENSE_MODEL"
-python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 1 --long-tokens 4096
+python3 tests/test_parity.py build/qwen35 "$MODEL" --gpu 1 --kv-fp16 --dense "$DENSE_MODEL"
+python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 1 --kv-fp16 --long-tokens 8192
+python3 tests/test_sampling.py build/qwen35 "$MODEL" --gpu 1
 ```
 
-`--tokenize` emits decimal IDs without initializing a GPU. `--raw` accepts formatted text including Qwen control tokens. The default prompt format adds the user and assistant ChatML roles and opens a reasoning block. `--no-think` emits the closed reasoning prefix. `--dump-logits` writes the final prompt's FP32 logits in little-endian vocabulary order. `--prefill-chunk N` (`1..512`) overrides the prefill batch size for comparison. `--bench` reports elapsed nanoseconds and tokens per second for `pp128`, `pp512`, `tg64`, and `tg128` after a warmup and a cache reset before each run.
-
-An exact replay can supply little-endian 32-bit IDs with `--input-ids FILE`. The `--detokenize` option decodes that file without initializing a GPU.
-
-The synthetic tests validate GGUF spans and tokenization. With a GPU argument they also compare full logits with a CPU calculation for four mixtures of expert formats, including tied router scores and nonadjacent selected experts. The parity test checks exact greedy IDs against the pinned `llama.cpp` CUDA build and GGUF revisions documented in [REPORT.md](REPORT.md).
-
-The supported geometry uses 128-element DeltaNet states, four convolution taps, and 128- or 256-element full-attention heads. This executable targets text inference; vision, MTP, and multi-file GGUF loading are outside its scope.
+`--tokenize` emits decimal IDs. Token-ID files use little-endian unsigned 32-bit integers. `--tokens` prints generated IDs and `--dump-logits` writes the final full-vocabulary FP32 vector. Tokenization and detokenization run on the host. `--bench` times prompt processing at 128 and 512 tokens and generation at 64 and 128 tokens after warmup. The report includes the commands for hardware timestamps and pinned CUDA reference checks.

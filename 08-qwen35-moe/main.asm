@@ -4,9 +4,12 @@ default rel
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
-extern write_f64_2dp
+extern write_f64_2dp,parse_f32,exp_f64
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
 extern sass_begin,sass_end
+%ifdef PROFILE_QMD
+extern k_profile_marker
+%endif
 %macro DECLARE_TYPES 1
 extern %1 %+ _f32,%1 %+ _f16,%1 %+ _q8,%1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
 %endmacro
@@ -19,14 +22,38 @@ extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
 extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
 extern k_gemv_q4k_1w,k_moe_gate_up_swiglu_q4k,k_moe_down_q5k_accum,k_gemv_q6k_1w,k_gemv_f32_4w
 extern k_rmsnorm_256,k_conv4_l2_fused,k_delta128_fast,k_rmsnorm_swiglu_heads
+extern k_quant_q8_1_vec,k_matvec_q6_k_q8_1,k_moe_gate_up_dp4a,k_moe_gate_up_dp4a_softmax
+extern k_flash256_half
+extern k_gemv_q8_planar
+extern k_shared_gu_q8_dp4a
+extern k_router_rank256,k_router_gemv2048
+extern k_gemv_q8_dp4a,k_norm_quant256
+extern k_qk_norm_rope_kv_half,k_attn_gate_128_half,k_attn_gate_256_half,k_attn_gate_256_prefill_half
 extern k_qk_norm_rope_kv,k_attn_gate_128,k_attn_gate_256
 extern k_argmax_fast_p1,k_argmax_fast_p2,k_vec_add_128,k_moe_router_topk_256
+extern k_gemm_imma_16x16_sk4_q8_0
+extern k_q8_planar
+extern k_quant_q8_batch,k_gemm_imma_q8_0,k_gemm_imma_64x128_q8_0
 extern k_gemm_q8_0_hmma_sm86,k_gemm_f32_hmma_sm86
+extern k_attn_gate_256_stripes,k_attn_merge_stripes
 extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_scatter_add
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 section .rodata
-usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID] [-n COUNT] [--raw] [--no-think] [--tokens] [--max-seq N] [--inspect | --upload | --tokenize]',10,0
+usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
+    db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
+    db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma]',10
+    db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
+    db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
+hmma_opt: db '--prefill-hmma',0
+imma_opt: db '--prefill-imma',0
+temp_opt: db '--temp',0
+topk_opt: db '--top-k',0
+topp_opt: db '--top-p',0
+seed_opt: db '--seed',0
+repeat_opt: db '--repeat-penalty',0
+half_opt: db '--kv-fp16',0
+single_opt: db '--kv-fp32',0
 m_opt: db '-m',0
 gpu_opt: db '--gpu',0
 inspect_opt: db '--inspect',0
@@ -52,12 +79,16 @@ section .bss
 model_path: resq 1
 inspect: resb 1
 device: resd 1
+kv_half: resb 1
+use_imma: resb 1
 first_id: resd 1
 token_mode: resb 1
 gen_count: resq 1
 section .text
 global _start
 _start:
+    mov byte [use_imma],1
+    mov byte [kv_half],1
     mov dword [device],-1
     mov qword [max_seq],4096
     mov qword [gen_count],32
@@ -78,6 +109,15 @@ _start:
     test eax,eax
     jnz %2
 %endmacro
+    OPTION hmma_opt,.hmma
+    OPTION imma_opt,.imma
+    OPTION temp_opt,.temp
+    OPTION topk_opt,.topk
+    OPTION topp_opt,.topp
+    OPTION seed_opt,.seed
+    OPTION repeat_opt,.penalty
+    OPTION half_opt,.half
+    OPTION single_opt,.single
     OPTION m_opt,.model
     OPTION gpu_opt,.gpu
     OPTION inspect_opt,.inspect
@@ -97,6 +137,47 @@ _start:
     OPTION dump_opt,.dump
     OPTION input_ids_opt,.input_ids
     jmp usage_error
+.hmma:
+    mov byte [use_imma],0
+    jmp .options
+.imma:
+    mov byte [use_imma],1
+    jmp .options
+.temp:
+    call sampling_decimal
+    movss [temperature],xmm0
+    jmp .options
+.topk:
+    call next_option
+    call number
+    mov [sample_k],eax
+    jmp .options
+.topp:
+    call sampling_decimal
+    ucomiss xmm0,[one]
+    ja usage_error
+    movss [sample_p],xmm0
+    jmp .options
+.penalty:
+    call sampling_decimal
+    movd eax,xmm0
+    test eax,eax
+    jz usage_error
+    movss [repeat_penalty],xmm0
+    jmp .options
+.seed:
+    call next_option
+    mov r8d,0xffffffff
+    call number_limited
+    inc rax
+    mov [rng_state],rax
+    jmp .options
+.half:
+    mov byte [kv_half],1
+    jmp .options
+.single:
+    mov byte [kv_half],0
+    jmp .options
 .input_ids:
     call next_option
     mov [ids_file],rdi
@@ -204,6 +285,7 @@ _start:
     call sys_write_str
     jmp success
 .allocate:
+    call init_sampling
     call graph_alloc
     cmp byte [dump_mode],1
     je dump_logits
@@ -216,6 +298,8 @@ _start:
     call run_turn
     jmp success
 .numbers:
+    cmp dword [temperature],0
+    jne sample_numbers
     mov r15,[gen_count]
 .generate:
     test r15,r15
@@ -241,6 +325,8 @@ next_option:
     dec r15
     ret
 number:
+    mov r8d,0x7fffffff
+number_limited:
     xor eax,eax
     cmp byte [rdi],0
     je usage_error
@@ -253,7 +339,7 @@ number:
     ja usage_error
     imul rax,rax,10
     add rax,rcx
-    cmp rax,0x7fffffff
+    cmp rax,r8
     ja usage_error
     inc rdi
     jmp .digit
@@ -271,3 +357,4 @@ fatal:
 %include "host_graph.asm"
 %include "host_tokenizer.asm"
 %include "host_chat.asm"
+%include "host_sampling.asm"

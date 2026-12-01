@@ -81,6 +81,12 @@ s_sorted_tok: resq 1
 s_sorted_slot: resq 1
 s_sorted_prob: resq 1
 s_moe_out: resq 1
+route_deferred: resd 1
+alignb 8
+decode_q_input: resq 1
+imma_input: resq 1
+imma_q: resq 1
+imma_sc: resq 1
 logits: resq 1
 state_va: resq 1
 token_ids_va: resq 1
@@ -212,7 +218,7 @@ graph_init:
     RANGE hkey,1,32
     RANGE hvalue,1,64
     RANGE rope_dim,2,256
-    RANGE max_seq,1,32768
+    RANGE max_seq,1,65536
     test byte [dim],31
     jnz bad_shape
     test byte [rope_dim],1
@@ -256,6 +262,8 @@ graph_init:
     mov [kvwidth],rax
     imul rax,[max_seq]
     shl rax,2
+    mov cl,[kv_half]
+    shr rax,cl
     mov [kv_bytes],rax
     mov rax,[hkey]
     lea rcx,[rax-1]
@@ -543,7 +551,7 @@ graph_alloc:
     mov [s_exp_cnt],r12
     add r12,4096
     mov [s_exp_off],r12
-    add r12,4096
+    add r12,10240                   ; offsets plus up to 512 four-word tile descriptors
     ; Deterministic routed MoE prefill output buffer: [CHUNK * topk * dim] f32 (only if MoE!)
     mov [s_moe_out],r12
     cmp qword [experts],0
@@ -570,6 +578,16 @@ graph_alloc:
     pop r13
     pop r12
 
+    cmp byte [use_imma],0
+    je .have_imma
+    mov rdi,MAX_WIDTH*CHUNK*9/8
+    xor esi,esi
+    call alloc_checked
+    mov [imma_q],rax
+    add rax,MAX_WIDTH*CHUNK
+    mov [imma_sc],rax
+    call prepare_imma_weights
+.have_imma:
     mov edi,1<<20
     xor esi,esi
     call alloc_checked
@@ -633,7 +651,7 @@ graph_alloc:
     cmp rax,[rope_dim]
     jb .freq
     call clear_state
-    ; Pre-bake persistent single-submit decode graph ONCE!
+    ; Build the persistent graph for the initial context length.
     jmp build_decode_graph
 
 clear_state:
@@ -667,6 +685,13 @@ clear_state:
     cmp r12,[nlayer]
     jb .zero
     ret
+
+%macro Q8_DECODE_WEIGHT 2
+    mov %1,[%2+tensor.offset]
+    add %1,[weights]
+    cmp qword [%2+tensor.imma],0
+    cmovne %1,[%2+tensor.imma]
+%endmacro
 
 ; --- Graph Construction Helpers ---
 %macro ARG 2
@@ -760,6 +785,8 @@ clear_state:
 ; Vectorized RMSNorm using k_rmsnorm_256 (works for any dim % 4 == 0, any batch!)
 ; RDI=x_va, RSI=w_tensor, RDX=y_va, RCX=batch
 emit_rmsnorm:
+    mov qword [imma_input],0
+    mov qword [decode_q_input],0
     mov [args+0x00],rdi
     mov rax,[rsi+tensor.offset]
     add rax,[weights]
@@ -775,6 +802,22 @@ emit_rmsnorm:
     movss [args+0x20],xmm0
     mov dword [grid_y],1
     mov dword [grid_z],1
+    cmp ecx,1
+    jne .float
+    cmp byte [use_imma],0
+    je .float
+    cmp dword [dim],2048
+    je .packed
+    cmp dword [dim],1024
+    jne .float
+.packed:
+    ; The decode quantizer and normalized FP32 view share the same reduction.
+    mov [decode_q_input],rdx
+    ARG64_AT 0x28,[imma_q]
+    ARG64_AT 0x30,[imma_sc]
+    OP_EX k_norm_quant256,1,256,56,1024
+    ret
+.float:
     OP_EX k_rmsnorm_256,rcx,256,48,1024
     mov eax,[batch]
     mov [grid_y],eax
@@ -838,6 +881,92 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,7
     jnz .try_q8_gemv
+    cmp qword [batch],64
+    jb .hmma
+    cmp byte [use_imma],0
+    je .hmma
+    cmp qword [rbx+tensor.imma],0
+    je .hmma
+    test r14d,2                     ; scaled residual uses the HMMA epilogue
+    jnz .hmma
+    test ecx,255
+    jnz .hmma
+    cmp ecx,MAX_WIDTH
+    ja .hmma
+    cmp r12,[imma_input]
+    je .quantized
+    mov [imma_input],r12
+    ; The shared quantizer and GEMMs read B at state + 16.
+    ARG64_AT 0x00,[imma_q]
+    ARG64_AT 0x08,[imma_sc]
+    mov [args+0x10],r12
+    mov rax,[state_va]
+    sub rax,8
+    mov [args+0x18],rax
+    mov [args+0x20],ecx
+    mov esi,[batch]
+    add esi,127
+    and esi,-128
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_quant_q8_batch,rsi,256,32,1024
+.quantized:
+    mov [args+0x00],r13
+    mov rax,[rbx+tensor.imma]
+    mov [args+0x08],rax
+    ARG64_AT 0x10,[imma_q]
+    ARG64_AT 0x18,[imma_sc]
+    mov rax,[state_va]
+    sub rax,8
+    mov [args+0x20],rax
+    mov eax,[rbx+tensor.n]
+    mov [args+0x28],eax
+    shr eax,6
+    mov [grid_y],eax
+    ARG32_AT 0x2c,[rbx+tensor.k]
+    ARG32_AT 0x30,[rbx+tensor.row]
+    mov [args+0x34],r14d
+    mov esi,[batch]
+    add esi,127
+    shr esi,7
+    mov eax,[grid_y]
+    imul eax,esi
+    mov edi,k_gemm_imma_64x128_q8_0
+    mov dword [k_block_x],256
+    mov dword [k_regs],128
+    mov dword [k_shmem],0x7800
+    mov dword [k_smem_cfg],17
+    mov dword [k_prefetch],8192
+    cmp eax,40
+    jae .imma_launch
+    cmp qword [batch],192
+    ja .imma64
+    mov eax,[rbx+tensor.n]
+    cmp eax,1024
+    ja .imma64
+    mov edi,k_gemm_imma_16x16_sk4_q8_0
+    mov esi,eax
+    shr esi,4
+    mov eax,[batch]
+    add eax,15
+    shr eax,4
+    mov [grid_y],eax
+    mov dword [k_block_x],128
+    mov dword [k_regs],64
+    mov dword [k_shmem],0x2400
+    jmp .imma_launch
+.imma64:
+    mov edi,k_gemm_imma_q8_0
+    mov esi,[batch]
+    add esi,63
+    shr esi,6
+    mov dword [k_regs],80
+    mov dword [k_shmem],0x4800
+.imma_launch:
+    call launch_ex
+    jmp .done
+.hmma:
+    mov eax,[rbx+tensor.n]
     mov [args+0x00],r13             ; Y_va
     mov [args+0x08],rdx             ; W_va
     mov [args+0x10],r12             ; X_va
@@ -890,10 +1019,37 @@ emit_fast_gemv:
     OP_EX k_gemv_q8_4w,rsi,128,48,1024
     jmp .done
 .q8_1w:
+    mov edi,k_gemv_q8_1w
+    cmp qword [rbx+tensor.imma],0
+    je .q8_layout
+    ARG64_AT 0x00,[rbx+tensor.imma]
+    mov edi,k_gemv_q8_planar
+    cmp qword [batch],1
+    jne .q8_layout
+    test ecx,1023
+    jnz .q8_layout
+    ; Preserve the matrix arguments while the quantizer uses the common cbuf.
+    mov rsi,args
+    sub rsp,48
+    mov rdi,rsp
+    mov ecx,6
+    rep movsq
+    mov rdi,r12
+    mov ecx,[rbx+tensor.k]
+    call emit_decode_quant
+    mov rsi,rsp
+    mov rdi,args
+    mov ecx,6
+    rep movsq
+    add rsp,48
+    ARG64_AT 0x70,[imma_q]
+    ARG64_AT 0x78,[imma_sc]
+    mov edi,k_gemv_q8_dp4a
+.q8_layout:
     mov esi,[rbx+tensor.n]
     add esi,3
     shr esi,2
-    OP_EX k_gemv_q8_1w,rsi,128,48,1024
+    OP_EX edi,rsi,128,64,1024
     jmp .done
 
 .try_q4k:
@@ -920,6 +1076,30 @@ emit_fast_gemv:
     jmp .done
 
 .try_q6k:
+    cmp byte [use_imma],0
+    je .q6_f32
+    cmp qword [batch],1
+    jne .q6_f32
+    test ecx,255
+    jnz .q6_f32
+    test r14d,2
+    jnz .fallback
+    mov rdi,r12
+    call emit_decode_quant
+    mov [args],r13
+    WEIGHT_VA 0x08,rbx
+    ARG64_AT 0x10,[imma_q]
+    ARG32_AT 0x18,[rbx+tensor.n]
+    ARG32_AT 0x1c,[rbx+tensor.k]
+    ARG32_AT 0x20,[rbx+tensor.row]
+    mov [args+0x24],r14d
+    ARG64_AT 0x28,[imma_sc]
+    mov esi,[rbx+tensor.n]
+    add esi,3
+    shr esi,2
+    OP_EX k_matvec_q6_k_q8_1,rsi,128,48,1024
+    jmp .done
+.q6_f32:
     test r14d,2
     jnz .fallback
     mov rax,[rbx+tensor.offset]
@@ -1157,10 +1337,9 @@ emit_forward_layers:
     cmp dword [rdx+tensor.type],8
     jne .dn_sep_proj
 
+    call quant_multi_input
     ; Fused QKV + Z + ALPHA + BETA in ONE QMD!
-    mov r8,[weights]
-    mov r9,[rax+tensor.offset]
-    add r9,r8
+    Q8_DECODE_WEIGHT r9,rax
     mov [args+0x00],r9              ; w0 = QKV
     mov r9,[sx_norm]
     mov [args+0x08],r9              ; x
@@ -1174,22 +1353,19 @@ emit_forward_layers:
     mov [args+0x20],r10d            ; row_stride
     mov dword [args+0x24],4         ; flags = multi_proj!
     mov qword [args+0x28],0
-    mov r10,[rbx+tensor.offset]
-    add r10,r8
+    Q8_DECODE_WEIGHT r10,rbx
     mov [args+0x30],r10             ; w1 = Z
     mov r10,[sz]
     mov [args+0x38],r10             ; y1 = sz
     add r9d,[valuewidth]
     mov [args+0x40],r9d             ; M01
-    mov r10,[rcx+tensor.offset]
-    add r10,r8
+    Q8_DECODE_WEIGHT r10,rcx
     mov [args+0x48],r10             ; w2 = ALPHA
     mov r10,[sa]
     mov [args+0x50],r10             ; y2 = sa
     add r9d,[hvalue]
     mov [args+0x58],r9d             ; M012
-    mov r10,[rdx+tensor.offset]
-    add r10,r8
+    Q8_DECODE_WEIGHT r10,rdx
     mov [args+0x60],r10             ; w3 = BETA
     mov r10,[sb]
     mov [args+0x68],r10             ; y3 = sb
@@ -1199,7 +1375,14 @@ emit_forward_layers:
     mov dword [grid_z],1
     lea esi,[r9d+3]
     shr esi,2
-    OP_EX k_gemv_q8_1w,rsi,128,48,1024
+    mov edi,k_gemv_q8_1w
+    mov eax,k_gemv_q8_planar
+    mov edx,k_gemv_q8_dp4a
+    test dword [dim],1023
+    cmovz eax,edx
+    cmp byte [use_imma],0
+    cmovne edi,eax
+    OP_EX edi,rsi,128,64,1024
     jmp .dn_conv
 
 .dn_sep_proj:
@@ -1257,10 +1440,10 @@ emit_forward_layers:
 
     ; Turbo DeltaNet recurrence:
     ; For prefill (batch >= 16, valuewidth % 16 == 0, hvalue pow2):
-    ;   precompute g & beta_sig once + 4-col/warp batched SHFL k_delta128_prefill!
+    ;   precompute the gates once and update eight state columns per warp.
     cmp qword [batch],16
     jb .dn_delta_fast
-    test dword [valuewidth],15
+    test dword [valuewidth],31
     jnz .dn_delta_fast
     mov rax,[hvalue]
     lea rcx,[rax-1]
@@ -1297,8 +1480,8 @@ emit_forward_layers:
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov rsi,[valuewidth]
-    shr rsi,4
-    OP_EX k_delta128_prefill,rsi,128,64,1024
+    shr rsi,5
+    OP_EX k_delta128_prefill,rsi,128,128,1024
     jmp .dn_after_delta
 
 .dn_delta_fast:
@@ -1363,9 +1546,8 @@ emit_forward_layers:
     cmp dword [rcx+tensor.type],8
     jne .fa_sep_proj
 
-    mov r8,[weights]
-    mov r9,[rax+tensor.offset]
-    add r9,r8
+    call quant_multi_input
+    Q8_DECODE_WEIGHT r9,rax
     mov [args+0x00],r9              ; w0 = WQ
     mov r9,[sx_norm]
     mov [args+0x08],r9              ; x
@@ -1380,15 +1562,13 @@ emit_forward_layers:
     mov [args+0x20],r10d            ; row_stride
     mov dword [args+0x24],4         ; flags = multi_proj!
     mov qword [args+0x28],0
-    mov r10,[rbx+tensor.offset]
-    add r10,r8
+    Q8_DECODE_WEIGHT r10,rbx
     mov [args+0x30],r10             ; w1 = WK
     mov r10,[sk]
     mov [args+0x38],r10             ; y1 = sk
     add r9d,[kvwidth]
     mov [args+0x40],r9d             ; M01
-    mov r10,[rcx+tensor.offset]
-    add r10,r8
+    Q8_DECODE_WEIGHT r10,rcx
     mov [args+0x48],r10             ; w2 = WV
     mov r10,[sv]
     mov [args+0x50],r10             ; y2 = sv
@@ -1399,7 +1579,14 @@ emit_forward_layers:
     mov dword [grid_z],1
     lea esi,[r9d+3]
     shr esi,2
-    OP_EX k_gemv_q8_1w,rsi,128,48,1024
+    mov edi,k_gemv_q8_1w
+    mov eax,k_gemv_q8_planar
+    mov edx,k_gemv_q8_dp4a
+    test dword [dim],1023
+    cmovz eax,edx
+    cmp byte [use_imma],0
+    cmovne edi,eax
+    OP_EX edi,rsi,128,64,1024
     jmp .fa_qk_rope
 
 .fa_sep_proj:
@@ -1452,7 +1639,11 @@ emit_forward_layers:
     mov rsi,[nkv]
     add rsi,rsi
     add rsi,[nhead]
-    OP_EX k_qk_norm_rope_kv,rsi,128,40,1024
+    mov edi,k_qk_norm_rope_kv
+    mov eax,k_qk_norm_rope_kv_half
+    cmp byte [kv_half],0
+    cmovne edi,eax
+    OP_EX edi,rsi,128,40,1024
 
     ; 4-Warp FlashDecoding (decode) OR 4-Query Shared-KV Prefill (batch >= 16, hdim == 256)
     ARG64_AT 0x00,[sq]
@@ -1485,19 +1676,60 @@ emit_forward_layers:
     mov dword [k_smem_cfg],9
     mov dword [k_prefetch],12288
     mov rsi,[nhead]
+    cmp byte [kv_half],0
+    je .fa_simt
+    mov eax,[position]
+    or eax,[batch]
+    test eax,15
+    jnz .fa_simt
+    ARG32_AT 0x44,[qwidth]
+    ARG32_AT 0x48,[kvwidth]
+    ARG32_AT 0x4c,[position]
+    mov dword [grid_z],4
+    mov dword [k_block_x],32
+    mov dword [k_regs],224
+    mov dword [k_shmem],2048
+    mov edi,k_flash256_half
+    call launch_ex
+    jmp .fa_wo
+.fa_simt:
     mov edi,k_attn_gate_256_prefill
+    mov eax,k_attn_gate_256_prefill_half
+    cmp byte [kv_half],0
+    cmovne edi,eax
     call launch_ex
     jmp .fa_wo
 
 .fa_attn_dec:
+    cmp qword [batch],1
+    jne .fa_vector
+    cmp qword [position],1024
+    jb .fa_vector
+    cmp qword [hdim],256
+    jne .fa_vector
+    cmp byte [kv_half],0
+    je .fa_vector
+    ; The V projection is already cached. Reuse its CHUNK-row arena for stripes.
+    ARG64_AT 0x40,[sv]
+    mov dword [grid_y],1
+    mov dword [grid_z],8
+    OP_EX k_attn_gate_256_stripes,[nhead],128,56,1024
+    mov dword [grid_z],1
+    OP_EX k_attn_merge_stripes,[nhead],256,40,1024
+    jmp .fa_wo
+.fa_vector:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
     mov edi,k_attn_gate_128
+    mov eax,k_attn_gate_128_half
     cmp qword [hdim],128
     je .fa_launch_attn
     mov edi,k_attn_gate_256
+    mov eax,k_attn_gate_256_half
 .fa_launch_attn:
+    cmp byte [kv_half],0
+    cmovne edi,eax
     mov dword [k_block_x],128
     mov dword [k_regs],64
     mov dword [k_shmem],0x1400
@@ -1634,6 +1866,13 @@ emit_forward_layers:
     mov dword [grid_z],1
     mov rsi,[experts]
     inc rsi
+    cmp qword [dim],2048
+    jne .router_gemv
+    cmp qword [batch],1
+    jne .router_gemv
+    OP_EX k_router_gemv2048,rsi,256,40,1024
+    jmp .moe_topk
+.router_gemv:
     OP_EX k_gemv_f32_4w,rsi,128,48,1024
     jmp .moe_topk
 
@@ -1654,6 +1893,7 @@ emit_forward_layers:
     call emit_fast_gemv
 
 .moe_topk:
+    mov dword [route_deferred],0
     cmp qword [experts],256
     ja .moe_topk_legacy
     cmp qword [topk],32
@@ -1666,6 +1906,28 @@ emit_forward_layers:
     ARG32_AT 0x20,[expert_scale]
     mov dword [grid_y],1
     mov dword [grid_z],1
+    cmp qword [batch],1
+    jne .router_general
+    cmp qword [experts],256
+    jne .router_general
+    cmp qword [topk],8
+    jne .router_general
+    cmp byte [use_imma],0
+    je .router_general
+    cmp dword [dim],1024
+    jb .router_general
+    test dword [dim],255
+    jnz .router_general
+    mov rax,[r13+EG]
+    cmp dword [rax+tensor.type],12
+    jne .router_general
+    mov rax,[r13+EU]
+    cmp dword [rax+tensor.type],12
+    jne .router_general
+    mov dword [route_deferred],1
+    OP_EX k_router_rank256,32,256,40,1024
+    jmp .moe_gu
+.router_general:
     OP_EX k_moe_router_topk_256,[batch],256,32,1024
     jmp .moe_gu
 .moe_topk_legacy:
@@ -1752,48 +2014,15 @@ emit_forward_layers:
     shr rsi,2
     OP_EX k_moe_bucket_p3_scatter,rsi,128,48,1024
 
-    ; 2b. Grouped Gate Q4_K HMMA -> sgate (mode = 0), parallel grid_z = ceil(batch/64)
+    ; Grouped Gate and Up share one CTA and a 16 KiB FP32 gate tile.
     mov r8,[weights]
     mov rbx,[r13+EG]
-    ARG64_AT 0x00,[sgate]
-    mov r9,[rbx+tensor.offset]
-    add r9,r8
-    mov [args+0x08],r9
-    ARG64_AT 0x10,[sx_norm]
-    ARG64_AT 0x18,[sgate]
-    ARG64_AT 0x20,[s_exp_cnt]
-    ARG64_AT 0x28,[s_exp_off]
-    ARG64_AT 0x30,[s_sorted_tok]
-    ARG32_AT 0x38,[ffwidth]
-    ARG32_AT 0x3c,[dim]
-    mov r9,[rbx+tensor.row]
-    mov [args+0x40],r9d
-    mov dword [args+0x44],0         ; mode = 0 (Gate -> sgate)
-    mov eax,[experts]
-    mov [grid_y],eax
-    mov eax,[batch]
-    add eax,63
-    shr eax,6
-    mov [grid_z],eax
-    mov dword [k_block_x],128
-    mov dword [k_regs],128
-    mov dword [k_shmem],0x4000
-    mov dword [k_smem_cfg],17
-    mov dword [k_prefetch],12288
-    mov rsi,[ffwidth]
-    shr rsi,6
-    mov edi,k_moe_grouped_q4k_hmma
-    call launch_ex
-
-    ; 2c. Grouped Up Q4_K HMMA + Fused SwiGLU(sgate) -> sup (mode = 1)
-    mov r8,[weights]
-    mov rbx,[r13+EU]
     ARG64_AT 0x00,[sup]
     mov r9,[rbx+tensor.offset]
     add r9,r8
     mov [args+0x08],r9
     ARG64_AT 0x10,[sx_norm]
-    ARG64_AT 0x18,[sgate]
+    WEIGHT_VA 0x18,[r13+EU]
     ARG64_AT 0x20,[s_exp_cnt]
     ARG64_AT 0x28,[s_exp_off]
     ARG64_AT 0x30,[s_sorted_tok]
@@ -1801,16 +2030,15 @@ emit_forward_layers:
     ARG32_AT 0x3c,[dim]
     mov r9,[rbx+tensor.row]
     mov [args+0x40],r9d
-    mov dword [args+0x44],1         ; mode = 1 (silu(sgate) * Up -> sup)
-    mov eax,[experts]
-    mov [grid_y],eax
     mov eax,[batch]
-    add eax,63
+    imul eax,[topk]
     shr eax,6
-    mov [grid_z],eax
-    mov dword [k_block_x],128
+    add eax,[experts]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    mov dword [k_block_x],256
     mov dword [k_regs],128
-    mov dword [k_shmem],0x4000
+    mov dword [k_shmem],0x8000
     mov dword [k_smem_cfg],17
     mov dword [k_prefetch],12288
     mov rsi,[ffwidth]
@@ -1834,12 +2062,12 @@ emit_forward_layers:
     ARG32_AT 0x3c,[ffwidth]
     mov r9,[rcx+tensor.row]
     mov [args+0x40],r9d
-    mov eax,[experts]
-    mov [grid_y],eax
     mov eax,[batch]
-    add eax,63
+    imul eax,[topk]
     shr eax,6
-    mov [grid_z],eax
+    add eax,[experts]
+    mov [grid_y],eax
+    mov dword [grid_z],1
     mov dword [k_block_x],128
     mov dword [k_regs],128
     mov dword [k_shmem],0x4000
@@ -1872,6 +2100,43 @@ emit_forward_layers:
     jne .moe_legacy_gu
     cmp dword [rbx+tensor.type],12
     jne .moe_legacy_gu
+    cmp byte [use_imma],0
+    je .gu_float
+    cmp qword [batch],1
+    jne .gu_float
+    cmp dword [dim],1024
+    jb .gu_float
+    test dword [dim],255
+    jnz .gu_float
+    mov rdi,[sx_norm]
+    mov ecx,[dim]
+    call emit_decode_quant
+    ARG64_AT 0x00,[sup]
+    WEIGHT_VA 0x08,[r13+EG]
+    ARG64_AT 0x10,[imma_q]
+    ARG32_AT 0x18,[ffwidth]
+    ARG32_AT 0x1c,[dim]
+    mov rax,[r13+EG]
+    ARG32_AT 0x20,[rax+tensor.row]
+    WEIGHT_VA 0x28,[r13+EU]
+    ARG64_AT 0x30,[imma_sc]
+    ARG64_AT 0x38,[sids]
+    mov eax,[topk]
+    mov [grid_y],eax
+    mov rsi,[ffwidth]
+    add rsi,3
+    shr rsi,2
+    mov edi,k_moe_gate_up_dp4a
+    cmp dword [route_deferred],0
+    je .emit_quant_gu
+    ARG64_AT 0x40,[sprob]
+    ARG32_AT 0x48,[expert_scale]
+    mov edi,k_moe_gate_up_dp4a_softmax
+.emit_quant_gu:
+    OP_EX edi,rsi,128,56,1024
+    mov dword [grid_y],1
+    jmp .moe_down
+.gu_float:
     mov r8,[weights]
     mov r9,[rax+tensor.offset]
     add r9,r8
@@ -1964,6 +2229,9 @@ emit_forward_layers:
     call emit_vec_add
 
 .moe_shared:
+%ifdef PROFILE_QMD
+    mov dword [profile_group],0x80000000
+%endif
     ; 4. Shared Expert Gate + Up + SwiGLU -> sgate
     cmp qword [batch],16
     jae .sh_legacy_gu               ; Use HMMA Tensor Core GEMM for prefill!
@@ -1991,6 +2259,24 @@ emit_forward_layers:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
+    cmp qword [batch],1
+    jne .sh_float
+    cmp dword [dim],2048
+    jne .sh_float
+    mov rax,[sx_norm]
+    cmp rax,[decode_q_input]
+    jne .sh_float
+    mov rax,[r13+SG]
+    mov rax,[rax+tensor.imma]
+    test rax,rax
+    jz .sh_float
+    mov [args+0x00],rax
+    ARG64_AT 0x28,[rbx+tensor.imma]
+    ARG64_AT 0x70,[imma_q]
+    ARG64_AT 0x78,[imma_sc]
+    OP_EX k_shared_gu_q8_dp4a,[sharedwidth],128,48,1024
+    jmp .sh_down
+.sh_float:
     ; 4-warp/row for sharedwidth=512 (2048 warps = 25 warps/SM) when dim>=1024!
     cmp qword [dim],1024
     jb .sh_gu_1w
@@ -2035,6 +2321,9 @@ emit_forward_layers:
     call emit_fast_gemv
 
 .next_layer:
+%ifdef PROFILE_QMD
+    mov dword [profile_group],0
+%endif
     inc r12
     add r13,320
     add r14,16
@@ -2080,8 +2369,10 @@ emit_argmax:
     OP_EX k_argmax_fast_p2,1,128,32,1024
     ret
 
-; Build the persistent single-submit decode graph ONCE into dec_pool!
+; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
+    cmp qword [position],1024
+    setae byte [dec_long]
     mov rax,[dec_pool]
     mov [target_pool],rax
     mov qword [pending],0
@@ -2149,8 +2440,12 @@ forward:
     cmp rax,[max_seq]
     ja .capacity
 
+%ifdef PROFILE_SINGLE
+    jmp .dynamic_batch              ; include one-token layer times in the trace
+%else
     cmp edx,1
     jne .dynamic_batch
+%endif
     ; Fast path: single-token forward via pre-baked persistent dec_pool!
     mov eax,[rsi]
     mov rdx,[state_va]
@@ -2180,6 +2475,11 @@ forward:
     sfence
     mov rax,[qmd_pool]
     mov [target_pool],rax
+%ifdef PROFILE_QMD
+    mov edi,k_profile_marker
+    mov esi,1
+    call launch
+%endif
     mov rdi,[token_ids_va]
     call emit_forward_layers
     mov rax,[batch]
@@ -2206,4 +2506,104 @@ greedy_head:
     call flush_graph
     mov rdx,[state_va]
     mov eax,[rdx+12]
+    ret
+
+; Preserve the tensor pointers across the quantizer for multi-projection decode.
+quant_multi_input:
+    cmp byte [use_imma],0
+    je .done
+    test dword [dim],1023
+    jnz .done
+    push rax
+    push rcx
+    push rdx
+    mov rdi,[sx_norm]
+    mov ecx,[dim]
+    call emit_decode_quant
+    ARG64_AT 0x70,[imma_q]
+    ARG64_AT 0x78,[imma_sc]
+    pop rdx
+    pop rcx
+    pop rax
+.done:
+    ret
+
+emit_decode_quant:
+    ; RDI is the FP32 input and ECX is the number of elements.
+    cmp rdi,[decode_q_input]
+    je .done
+    mov [decode_q_input],rdi
+    ARG64_AT 0x00,[imma_q]
+    ARG64_AT 0x08,[imma_sc]
+    mov [args+0x10],rdi
+    mov [args+0x18],ecx
+    mov esi,ecx
+    shr esi,8
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_quant_q8_1_vec,rsi,256,32,1024
+.done:
+    ret
+
+; Each IMMA row holds K signed bytes followed by K/32 FP16 scales.
+prepare_imma_weights:
+    xor r12d,r12d
+    xor r15d,r15d
+    mov r13,tensor_index
+.size:
+    cmp dword [r13+tensor.type],8
+    jne .next
+    cmp dword [r13+tensor.experts],1
+    jne .next
+    test dword [r13+tensor.k],255
+    jnz .next
+    mov rax,[r13+tensor.name]
+    cmp qword [rax],4
+    jb .next
+    cmp dword [rax+8],'blk.'
+    jne .next
+    inc r15
+    mov [r13+tensor.imma],r15       ; offset plus one distinguishes first tensor
+    dec r15
+    add r15,[r13+tensor.bytes]
+.next:
+    add r13,tensor_size
+    inc r12
+    cmp r12,[tensor_count]
+    jb .size
+    test r15,r15
+    jz .done
+    mov rdi,r15
+    xor esi,esi
+    call alloc_checked
+    mov r14,rax
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    xor r12d,r12d
+    mov r13,tensor_index
+.pack:
+    mov rax,[r13+tensor.imma]
+    test rax,rax
+    jz .advance
+    lea rax,[r14+rax-1]
+    mov [r13+tensor.imma],rax
+    mov [args+0x00],rax
+    mov rax,[r13+tensor.offset]
+    add rax,[weights]
+    mov [args+0x08],rax
+    ARG32_AT 0x10,[r13+tensor.k]
+    ARG32_AT 0x14,[r13+tensor.row]
+    mov eax,[r13+tensor.n]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    mov esi,[r13+tensor.k]
+    shr esi,8
+    OP_EX k_q8_planar,rsi,256,32,1024
+.advance:
+    add r13,tensor_size
+    inc r12
+    cmp r12,[tensor_count]
+    jb .pack
+    call flush_graph
+.done:
     ret
