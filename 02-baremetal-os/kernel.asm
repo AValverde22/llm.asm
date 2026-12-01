@@ -217,8 +217,14 @@ kernel_main:
     lea     rsi, [rel msg_nl]
     call    write_cstr
 
-    ; 3.5 Verify read/write access to RAM above 4 GiB
+    ; 3.5 / 3.6 write to RAM and take heap: only with selftest=1 on the cmdline
+    cmp     dword [rel opt_selftest], 0
+    je      .alloc_test_done
+
+    ; 3.5 Verify read/write access to RAM above 4 GiB (outside the model)
     mov     rdi, r12
+    mov     rsi, r13                    ; mod_start
+    mov     rdx, r14                    ; mod_end
     call    highmem_test
     test    rax, rax
     js      .highmem_failed
@@ -1344,7 +1350,8 @@ read_cpu_brand:
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
-;   print_tokens=0|1, temp=F, topp=F, seed=N
+;   print_tokens=0|1, temp=F, topp=F, seed=N, single_turn=0|1,
+;   selftest=0|1 (UEFI boots: RAM / heap tests above 4 GiB)
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1579,10 +1586,21 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_selftest
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_selftest:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_selftest]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_selftest], eax
     jmp     .tok_lp
 
 .done:
@@ -1686,6 +1704,7 @@ key_print_tokens: db "print_tokens", 0
 key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
+key_selftest:     db "selftest", 0
 key_single_turn:  db "single_turn", 0
 
 %if AVX1
@@ -1725,6 +1744,7 @@ opt_raw:          resd 1
 opt_single_turn:  resd 1
 opt_shutdown:     resd 1
 opt_print_toks:   resd 1
+opt_selftest:     resd 1
 opt_has_prompt:   resd 1
 cur_show_ttft:    resd 1
 

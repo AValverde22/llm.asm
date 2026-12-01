@@ -256,6 +256,11 @@ uefi_entry64:
     xor     eax, eax
     rep     stosq
 
+    ; Console text cells start at VGA text memory, as in _start; fb_init may
+    ; swap in a shadow. Left at 0, vga_clear/vga_putc would write from
+    ; physical 0 (IVT/BDA).
+    mov     qword [rel g_vga_base], VGA_MEM
+
     lea     rsp, [rel bsp_stack_top]
 
     rdtsc

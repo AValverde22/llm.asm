@@ -245,10 +245,14 @@ mem_init:
 ; ----------------------------------------------------------------------------
 
 ; ----------------------------------------------------------------------------
-; int highmem_test(uint64 multiboot_info in rdi)
+; int highmem_test(uint64 multiboot_info in rdi, uint64 mod_start in rsi,
+;                  uint64 mod_end in rdx)
 ;
 ; Finds usable RAM above 4 GiB from the Multiboot memory map and performs
-; a reversible 64-bit read/write test.
+; a reversible 64-bit read/write test. The test qword never overlaps the
+; loaded model [mod_start, mod_end): if it would, it moves to the first
+; qword after the model (still inside the same region) or the region is
+; skipped.
 ;
 ; Returns:
 ;   RAX =  0  test passed
@@ -266,6 +270,8 @@ highmem_test:
     push    r15
 
     mov     r12, rdi                    ; Multiboot info
+    mov     r8, rsi                     ; model start (no calls below: r8/r9 stay)
+    mov     r9, rdx                     ; model end
     mov     ebx, [r12 + MBI_MMAP_ADDR]  ; mmap start
     mov     ebp, [r12 + MBI_MMAP_LENGTH]
     add     rbp, rbx                    ; mmap end
@@ -321,6 +327,17 @@ highmem_test:
     ; Align the test address to 8 bytes
     add     rax, 7
     and     rax, -8
+
+    ; Never touch the loaded model: if [rax, rax + 8) overlaps
+    ; [mod_start, mod_end), move past the model's end (8-byte aligned)
+    cmp     rax, r9
+    jae     .no_model
+    lea     r10, [rax + 8]
+    cmp     r10, r8
+    jbe     .no_model
+    lea     rax, [r9 + 7]               ; mod_end: no wrap (kernel checked)
+    and     rax, -8
+.no_model:
 
     ; Ensure an entire 8-byte test location remains inside the region
     lea     r10, [rax + 8]
