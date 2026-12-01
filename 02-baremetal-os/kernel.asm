@@ -45,6 +45,8 @@ extern smp_init
 extern tp_shutdown
 extern model_init
 extern transformer_forward
+extern cs_note_turn
+extern cs_shift
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -109,6 +111,7 @@ kernel_main:
     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
+    mov     qword [rel opt_shift], 0
     mov     dword [rel opt_single_turn], 0
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
@@ -565,6 +568,38 @@ run_inference:
     lea     rcx, [rax + r12 + 64]
     cmp     rcx, [rbp + CTX_MAX_SEQ]
     jb      .ctx_room_ok
+    cmp     qword [rel opt_shift], 0
+    je      .ctx_reset
+    cmp     dword [rel opt_raw], 0      ; raw mode has no turns
+    jne     .ctx_reset
+    mov     rdi, rax                    ; chat_pos
+    mov     rsi, r12                    ; tokens of the new prompt
+    mov     rdx, [rel opt_shift]
+    call    cs_shift                    ; drop the oldest turns instead of everything
+    test    rax, rax
+    jz      .ctx_reset
+    mov     [rel g_chat_pos], rax
+    mov     r13, rax
+    mov     r14, rdx
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_shift1]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r14
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_shift2]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_shift3]
+    call    write_cstr
+    jmp     .ctx_room_ok
+.ctx_reset:
     mov     qword [rel g_chat_pos], 0
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
@@ -577,6 +612,11 @@ run_inference:
     jbe     .prompt_len_ok
     mov     r12, rax
 .prompt_len_ok:
+    cmp     dword [rel opt_single_turn], 0
+    jne     .turn_noted
+    mov     rdi, [rel g_chat_pos]
+    call    cs_note_turn                ; for ctx_shift
+.turn_noted:
 
     ; Optional PROMPT_TOKENS output for automated exact verification
     cmp     dword [rel opt_print_toks], 0
@@ -1251,7 +1291,7 @@ read_cpu_brand:
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
-;   print_tokens=0|1, temp=F, topp=F, seed=N
+;   ctx_shift=0..90, print_tokens=0|1, temp=F, topp=F, seed=N
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1405,10 +1445,25 @@ parse_cmdline:
     lea     rsi, [rel key_think]
     call    str_eq
     test    eax, eax
-    jz      .chk_raw
+    jz      .chk_shift
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_think], eax
+    jmp     .tok_lp
+
+.chk_shift:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_shift]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_raw
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    cmp     rax, 90
+    jbe     .shift_ok
+    mov     eax, 90                     ; keep at most 90 percent
+.shift_ok:
+    mov     [rel opt_shift], rax
     jmp     .tok_lp
 
 .chk_raw:
@@ -1538,6 +1593,9 @@ msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
 msg_more_none:  db "[chat] nothing to continue (only a reply cut at max_tokens, as the last turn)", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_shift1:     db "[chat] context full: dropped the oldest ", 0
+msg_shift2:     db " turn(s), ", 0
+msg_shift3:     db " tokens kept", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
@@ -1582,6 +1640,7 @@ key_ctx:          db "ctx", 0
 key_threads:      db "threads", 0
 key_think:        db "think", 0
 key_raw:          db "raw", 0
+key_shift:        db "ctx_shift", 0
 key_shutdown:     db "shutdown", 0
 key_print_tokens: db "print_tokens", 0
 key_temp:         db "temp", 0
@@ -1613,6 +1672,7 @@ g_mod_size:       resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
 g_trunc_pos:      resq 1
+opt_shift:        resq 1
 g_continue:       resd 1
 
 opt_max_tok:      resq 1
