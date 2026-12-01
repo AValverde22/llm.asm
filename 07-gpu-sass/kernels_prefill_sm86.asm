@@ -2925,7 +2925,7 @@ k_causal_gqa_hmma_batch:
     S_FMUL_R            R40, R40, R58, CTRL_ALU(1)
     S_FMUL_R            R42, R42, R58, CTRL_ALU(4)
     S_MUFU              MUFU_EX2, R26, R40, CTRL_WR(0, 1)   ; alpha0 -> R26 (bar 0)
-    S_MUFU              MUFU_EX2, R27, R42, CTRL_WR(0, 1)   ; alpha1 -> R27 (bar 0)
+    S_MUFU              MUFU_EX2, R27, R42, CTRL_WR(1, 1)   ; alpha1 -> R27 (bar 1)
 
     ; Update m0 = new_m0, m1 = new_m1
     S_MOV_R             R20, R24, CTRL_ALU(1)
@@ -2950,7 +2950,7 @@ k_causal_gqa_hmma_batch:
     S_FMUL_R            R14, R14, R58, CTRL_ALU(1)
     S_FMUL_R            R15, R15, R58, CTRL_ALU(4)
 
-    S_MUFU MUFU_EX2,R8,R8,CTRL_WR_WAIT(0,1,1)
+    S_MUFU MUFU_EX2,R8,R8,CTRL_WR_WAIT(0,3,1)
     S_MUFU MUFU_EX2,R9,R9,CTRL_WR(1,1)
     S_MUFU MUFU_EX2,R12,R12,CTRL_WR(2,1)
     S_MUFU MUFU_EX2,R13,R13,CTRL_WR(4,1)
@@ -2959,8 +2959,9 @@ k_causal_gqa_hmma_batch:
     S_MUFU MUFU_EX2,R14,R14,CTRL_WR(2,1)
     S_MUFU MUFU_EX2,R15,R15,CTRL_WR(4,1)
 
-    ; Rescale all 64 O accumulators by alpha0 (R26) & alpha1 (R27) WHILE EX2(bar 1+2) RUNS!
-    S_FMUL_R            R60, R60, R26, CTRL_WAIT(1, 1)      ; wait bar 0 (alpha0/alpha1)
+    ; Rescale all 64 O accumulators by alpha0 (R26) & alpha1 (R27) WHILE EX2(bars 0,1,2,4) RUNS!
+    ; (bar 0 + bar 1 for alpha0/alpha1 were already drained by CTRL_WR_WAIT(0,3,1) above)
+    S_FMUL_R            R60, R60, R26, CTRL_ALU(1)
     S_FMUL_R            R61, R61, R26, CTRL_ALU(1)
     S_FMUL_R            R62, R62, R27, CTRL_ALU(1)
     S_FMUL_R            R63, R63, R27, CTRL_ALU(1)
@@ -3044,9 +3045,9 @@ k_causal_gqa_hmma_batch:
     S_NOP               CTRL_YLD(12)                        ; ensure R120..R123 finished (12+6+6+12>24c)
 
     ; Normalize O by inv_l0 = 1/l0, inv_l1 = 1/l1
-    S_MUFU              MUFU_RCP, R22, R22, CTRL_WR(0, 1)   ; inv_l0
-    S_MUFU              MUFU_RCP, R23, R23, CTRL_WR(0, 4)   ; inv_l1
-    S_FMUL_R            R60, R60, R22, CTRL_WAIT(1, 1)
+    S_MUFU              MUFU_RCP, R22, R22, CTRL_WR(0, 1)   ; inv_l0 (bar 0)
+    S_MUFU              MUFU_RCP, R23, R23, CTRL_WR(1, 4)   ; inv_l1 (bar 1)
+    S_FMUL_R            R60, R60, R22, CTRL_WAIT(3, 1)      ; wait bar 0 + bar 1
     S_FMUL_R            R61, R61, R22, CTRL_ALU(1)
     S_FMUL_R            R62, R62, R23, CTRL_ALU(1)
     S_FMUL_R            R63, R63, R23, CTRL_ALU(1)

@@ -6,7 +6,7 @@ LD        := ld
 SHARED    := ../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(SHARED)
-LDFLAGS   := -static -nostdlib --gc-sections -s
+LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
 	$(BUILD)/nvrm.o \
