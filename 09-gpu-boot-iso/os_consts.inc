@@ -104,3 +104,14 @@
 ; --- g_gmod struct offsets (must match ../07-gpu-sass/gpu_model.asm) ---
 %define GMOD_NUM_QMDS_DEC       236
 %define GMOD_NUM_QMDS_BPL       396
+
+; --- Model Format & Smart Memory Constants (v2) ---
+%define MODEL_FMT_NONE          0
+%define MODEL_FMT_ASMBIN        1
+%define MODEL_FMT_GGUF          2
+%define MAX_CAND_MODELS         16
+%define CAND_PATH_STRIDE        256
+%define VRAM_SAFETY_MIB         1536
+%define DEFAULT_MAX_SEQ_CAP     16384
+%define BENCH_PP_TOKS           128
+%define BENCH_TG_TOKS           64

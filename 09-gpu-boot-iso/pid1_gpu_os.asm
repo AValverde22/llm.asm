@@ -1,6 +1,6 @@
 ; ============================================================================
 ; pid1_gpu_os.asm - Pure x86-64 NASM Zero-Userspace Linux PID 1 + Multi-Turn
-;                   Interactive SM86 SASS GPU LLM Appliance (RTX 3080 Ti / 3090)
+;                   Interactive SM86 SASS GPU LLM Appliance v2 (GGUF + ASMBIN)
 ;
 ; Zero libc. Zero systemd. Zero bash. Zero busybox. Zero udev. Zero modprobe.
 ; Zero libcuda.so. Static x86-64 ELF built ONLY with nasm + ld.
@@ -15,16 +15,21 @@
 ;          (plus optional KMS fbdev stack when asmllm.fbdev=1).
 ;       4. Creates /dev/nvidiactl, /dev/nvidia0..7, and dynamic-major
 ;          /dev/nvidia-uvm from /proc/devices via SYS_mknodat.
-;       5. Auto-discovers model.asmbin (initramfs or read-only USB/ISO media).
-;       6. Probes GPU VRAM (12 GB RTX 3080 Ti / 24 GB RTX 3090), auto-caps
-;          max_seq safely, uploads weights + SM86 SASS kernels into VRAM.
-;       7. Runs multi-turn interactive chat with persistent KV-cache
-;          (/clear, /stats, /think, /dmesg, /lspci, /lsmod, /reboot, /poweroff).
+;       5. Auto-discovers native .gguf (v2/v3) or .asmbin (v2) models strictly
+;          read-only (MS_RDONLY) across initramfs / ISO9660 / USB media, with
+;          interactive multi-model selection when >1 model is present.
+;       6. Probes PCI-ordered GPU VRAM (12 GB RTX 3080 Ti / 24 GB RTX 3090),
+;          enables FP16 KV-cache by default, auto-caps max_seq safely, and
+;          uploads weights + SM86 SASS kernels into GDDR6X VRAM.
+;       7. Runs multi-turn interactive chat with persistent FP16 KV-cache
+;          (/bench, /clear, /stats, /think, /dmesg, /lspci, /lsmod, /mem,
+;           /reboot, /poweroff).
 ;       8. Never exits PID 1: drops to safe diagnostic shell on no-GPU boot.
 ;
 ;   - When PID != 1 (standalone Linux executable for rig testing & benchmarks):
 ;       Runs interactive multi-turn chat or single-shot benchmark on --gpu N
-;       without modifying mounts/modules and with /reboot /poweroff guarded.
+;       (with optional --kv-fp32 and --sim-vram-mb N) without modifying mounts
+;       or kernel modules, and with /reboot /poweroff guarded.
 ; ============================================================================
 
 bits 64
@@ -32,12 +37,19 @@ default rel
 
 %include "constants.inc"
 %include "nvrm_consts.inc"
+%include "gguf_consts.inc"
 %include "os_consts.inc"
 
 ; --- Engine & Shared Symbols (linked unmodified from 07-gpu-sass & shared) ---
 extern g_ctx
 extern g_gpu
 extern g_gmod
+extern kv_fp16
+extern gg_arch
+extern gg_im_end
+extern gg_newline
+extern gg_weights_size
+extern gg_encode_prompt
 extern gpu_model_init
 extern gpu_forward
 extern gpu_prefill_batch
@@ -46,6 +58,8 @@ extern tok_build_chat_prompt
 extern sys_openat_ro
 extern sys_close
 extern sys_fstat
+extern sys_mmap_file
+extern sys_munmap
 extern sys_write_all
 extern sys_clock_ns
 extern sys_exit_group
@@ -64,6 +78,9 @@ opt_p:              db "-p", 0
 opt_n:              db "-n", 0
 opt_gpu:            db "--gpu", 0
 opt_maxseq:         db "--max-seq", 0
+opt_kv_fp16:        db "--kv-fp16", 0
+opt_kv_fp32:        db "--kv-fp32", 0
+opt_sim_vram:       db "--sim-vram-mb", 0
 opt_raw:            db "--raw", 0
 opt_think:          db "--think", 0
 opt_tokens:         db "--tokens", 0
@@ -75,6 +92,7 @@ opt_help2:          db "--help", 0
 ; Kernel cmdline option prefixes
 cmd_fbdev_on:       db "asmllm.fbdev=1", 0
 cmd_think_on:       db "asmllm.think=1", 0
+cmd_kv_fp32_on:     db "asmllm.kv_fp32=1", 0
 cmd_gpu_pfx:        db "asmllm.gpu=", 0
 cmd_maxseq_pfx:     db "asmllm.max_seq=", 0
 cmd_model_pfx:      db "asmllm.model=", 0
@@ -86,6 +104,7 @@ path_dev:           db "/dev", 0
 path_proc:          db "/proc", 0
 path_sys:           db "/sys", 0
 path_mnt:           db "/mnt", 0
+path_mnt_models:    db "/mnt/models", 0
 fs_devtmpfs:        db "devtmpfs", 0
 fs_proc:            db "proc", 0
 fs_sysfs:           db "sysfs", 0
@@ -96,6 +115,8 @@ fs_exfat:           db "exfat", 0
 path_console:       db "/dev/console", 0
 path_tty0:          db "/dev/tty0", 0
 path_ttys0:         db "/dev/ttyS0", 0
+path_self_exe:      db "/proc/self/exe", 0
+path_init_exe:      db "/init", 0
 path_cmdline:       db "/proc/cmdline", 0
 path_devices:       db "/proc/devices", 0
 path_modules:       db "/proc/modules", 0
@@ -114,12 +135,27 @@ path_nvidia_uvm:    db "/dev/nvidia-uvm", 0
 path_nvidia_pfx:    db "/dev/nvidia", 0
 str_nvidia_uvm_tok: db "nvidia-uvm", 0
 
+path_initrd_gguf:   db "/model.gguf", 0
 path_initrd_model:  db "/model.asmbin", 0
+path_mnt_gguf:      db "/mnt/model.gguf", 0
 path_mnt_model1:    db "/mnt/model.asmbin", 0
-path_mnt_model2:    db "/mnt/models/model.asmbin", 0
 path_dev_sr0:       db "/dev/sr0", 0
 path_dev_sr1:       db "/dev/sr1", 0
 path_dev_slash:     db "/dev/", 0
+ext_gguf:           db ".gguf", 0
+ext_asmbin:         db ".asmbin", 0
+
+; GGUF read-only metadata pre-scanner tables
+gg_widths:          db 1,1,2,2,4,4,4,1,0,0,8,8,8
+gk_gen_arch:        db "general.architecture"
+gk_gen_ftype:       db "general.file_type"
+gk_blk_cnt:         db "block_count"
+gk_emb_len:         db "embedding_length"
+gk_ffn_len:         db "feed_forward_length"
+gk_n_heads:         db "attention.head_count"
+gk_n_kv:            db "attention.head_count_kv"
+gk_key_len:         db "attention.key_length"
+gk_ctx_len:         db "context_length"
 
 ; PCI sysfs subfiles
 sub_vendor:         db "/vendor", 0
@@ -168,6 +204,7 @@ fallback_mods:
     dq 0, 0
 
 ; Interactive commands
+cmd_bench:          db "/bench", 0
 cmd_clear:          db "/clear", 0
 cmd_stats:          db "/stats", 0
 cmd_think:          db "/think", 0
@@ -182,23 +219,67 @@ cmd_poweroff:       db "/poweroff", 0
 cmd_quit:           db "/quit", 0
 cmd_exit:           db "/exit", 0
 
-; UI / Banner / Log strings
+; ANSI color escapes (VT100 / Linux fbcon / serial safe)
 ansi_clear:         db 27, "[2J", 27, "[H", 0
+ansi_reset:         db 27, "[0m", 0
+ansi_dim:           db 27, "[2m", 0
+ansi_bold:          db 27, "[1m", 0
+ansi_cyan:          db 27, "[1;36m", 0
+ansi_green:         db 27, "[1;32m", 0
+ansi_yellow:        db 27, "[1;33m", 0
+ansi_white:         db 27, "[1;37m", 0
+
 msg_usage:
-    db "Usage: asm-llm-gpu-os -m <model-v2.asmbin> [--gpu 0] [--max-seq 4096]", 10
-    db "       [-n 512] [-p prompt] [--think] [--raw] [--tokens] [--bench-pp N]", 10, 0
+    db "Usage: asm-llm-gpu-os -m <model.gguf|model.asmbin> [--gpu 0] [--max-seq N]", 10
+    db "       [--kv-fp16|--kv-fp32] [--sim-vram-mb N] [-n 512] [-p prompt]", 10
+    db "       [--think] [--raw] [--tokens] [--pp-serial] [--bench-pp N]", 10, 0
 
 msg_banner_pid1:
-    db "========================================================================", 10
-    db "  asm-llm GPU OS  |  Pure x86-64 NASM PID 1 + Ampere SM86 SASS Engine", 10
-    db "  Zero libc | Zero systemd | Zero bash | Zero libcuda | Zero shell", 10
-    db "========================================================================", 10, 0
+    db 27, "[1;36m========================================================================", 10
+    db "  asm-llm GPU OS v2  |  Pure x86-64 NASM PID 1 + Ampere SM86 SASS", 10
+    db "  Native GGUF + ASMBIN | 0 libs / 0 CUDA / PID 1 | FP16 KV-Cache", 10
+    db "========================================================================", 27, "[0m", 10, 0
 
 msg_banner_cli:
-    db "=== asm-llm GPU OS (Standalone Mode) | Pure NASM + SM86 SASS | Zero libc/CUDA ===", 10, 0
+    db 27, "[1;36m=== asm-llm GPU OS v2 (Standalone) | Pure NASM + SM86 SASS | 0 libs / 0 CUDA ===", 27, "[0m", 10, 0
+
+msg_rdy_top:        db 27, "[1;36m========================================================================", 10, 0
+msg_rdy_title:      db "  asm-llm GPU OS v2  |  ", 27, "[1;37m", 0
+msg_rdy_kb:         db " KB static ELF  |  0 libs / 0 CUDA / ", 0
+msg_rdy_pid1:       db "PID 1", 27, "[0m", 10, 0
+msg_rdy_std:        db "Standalone", 27, "[0m", 10, 0
+msg_rdy_sep:        db 27, "[1;36m------------------------------------------------------------------------", 27, "[0m", 10, 0
+msg_rdy_gpu:        db "  ", 27, "[1;32mGPU:   ", 27, "[1;37m", 0
+msg_rdy_lbr:        db " [", 0
+msg_rdy_rbr:        db "]", 27, "[0m | ", 0
+msg_rdy_vram_gsp:   db " MiB | GSP ", 0
+msg_rdy_mod:        db "  ", 27, "[1;32mModel: ", 27, "[1;37m", 0
+msg_rdy_lp:         db 27, "[0m (", 0
+msg_rdy_comma:      db ", ", 0
+msg_rdy_rp_pipe:    db " MiB) | ", 0
+msg_rdy_L:          db "L / ", 0
+msg_rdy_d:          db "d / ", 0
+msg_rdy_q:          db "Q:", 0
+msg_rdy_kv_nl:      db "KV", 10, 0
+msg_rdy_eng:        db "  ", 27, "[1;32mKV:    ", 27, "[1;37m", 0
+msg_rdy_qmds_sep:   db ") ", 27, "[0m| ", 0
+msg_rdy_qmds_mid:   db " dec / ", 0
+msg_rdy_qmds_end:   db " prefill QMDs | load ", 0
+msg_rdy_bot:        db 27, "[1;36m========================================================================", 27, "[0m", 10, 0
+
+str_fmt_gguf_q8:    db "GGUF Q8_0", 0
+str_fmt_gguf_f16:   db "GGUF F16", 0
+str_fmt_gguf_f32:   db "GGUF F32", 0
+str_fmt_gguf:       db "GGUF", 0
+str_fmt_asmbin:     db "ASMBIN v2", 0
+str_kv_fp16:        db "FP16 (", 0
+str_kv_fp32:        db "FP32 (", 0
+str_kv_fp16_lbl:    db "FP16", 0
+str_kv_fp32_lbl:    db "FP32", 0
 
 msg_kernel:         db "[OK] Linux kernel ", 0
-msg_pid1_mode:      db " | PID 1 userspace: 1 static NASM ELF", 10, 0
+msg_pid1_mode:      db " | PID 1 userspace: 1 static NASM ELF (", 0
+msg_pid1_bytes:     db " bytes)", 10, 0
 msg_vfs_ok:         db "[OK] Mounted /dev (devtmpfs), /proc (proc), /sys (sysfs)", 10, 0
 msg_disp_efifb:     db "[OK] Display mode: preserved UEFI efifb console (zero modeset flicker)", 10, 0
 msg_disp_kms:       db "[OK] Display mode: NVIDIA KMS fbdev (nvidia-modeset + nvidia-drm fbdev=1)", 10, 0
@@ -212,12 +293,23 @@ msg_uvm_end:        db ", minor=0)", 10, 0
 msg_uvm_miss:       db "[WARN] nvidia-uvm not found in /proc/devices (no GPU or module absent)", 10, 0
 msg_dev_ok:         db "[OK] NVIDIA device nodes ready (/dev/nvidiactl, /dev/nvidia0..7)", 10, 0
 
-msg_model_scan:     db "[..] Scanning for model.asmbin (initramfs / USB / ISO9660)...", 10, 0
+msg_model_scan:     db "[..] Scanning for .gguf / .asmbin models (initramfs / USB / ISO9660 RO)...", 10, 0
 msg_model_found:    db "[OK] Model ready: ", 0
 msg_model_from:     db " via ", 0
 msg_model_mib1:     db " (", 0
-msg_model_mib2:     db " MiB)", 10, 0
-msg_model_none:     db "[WARN] No model.asmbin found on initramfs or boot media.", 10, 0
+msg_model_mib_b:    db " MiB, ", 0
+msg_model_bytes:    db " B, ", 0
+msg_model_ver_v:    db " v", 0
+msg_model_mib2:     db ")", 10, 0
+msg_model_none:     db "[WARN] No valid .gguf or .asmbin model found on initramfs or boot media.", 10, 0
+msg_model_bad:      db "[FAIL] Invalid model header (expected GGUF v2/v3 or ASMBIN v2).", 10, 0
+
+msg_menu_hdr:       db 10, 27, "[1;36m[OK] Multiple models found on boot media:", 27, "[0m", 10, 0
+msg_menu_item1:     db "  [", 0
+msg_menu_item2:     db "] ", 0
+msg_menu_prompt:    db 27, "[1;33mSelect model [1-", 0
+msg_menu_prompt2:   db "] (Enter for 1): ", 27, "[0m", 0
+msg_menu_invalid:   db "[WARN] Invalid selection. Enter a number from the list.", 10, 0
 
 msg_gpu_info:       db "[OK] GPU ", 0
 msg_gpu_colon:      db ": ", 0
@@ -227,8 +319,14 @@ msg_gpu_bar1:       db " | BAR1: ", 0
 msg_mib_nl:         db " MiB", 10, 0
 msg_gpu_unknown:    db "NVIDIA Ampere GPU", 0
 msg_fw_unknown:     db "GSP-RM", 0
-msg_cap_seq:        db "[OK] Auto-capped max_seq=", 0
-msg_cap_seq2:       db " for detected VRAM", 10, 0
+msg_sim_vram:       db "[INFO] Simulating VRAM limit: ", 0
+msg_sim_vram2:      db " MiB (physical: ", 0
+msg_sim_vram3:      db " MiB)", 10, 0
+msg_cap_seq:        db "[OK] Smart KV budget: max_seq=", 0
+msg_cap_seq_kv:     db " (KV=", 0
+msg_cap_seq_vram:   db ", eff_vram=", 0
+msg_cap_seq_wt:     db " MiB, weights=", 0
+msg_cap_seq2:       db " MiB)", 10, 0
 
 msg_load_ok:        db "[OK] Model loaded to GDDR6X VRAM | ", 0
 msg_load_qmds:      db " decode QMDs, ", 0
@@ -241,24 +339,31 @@ msg_rm_err:         db " rmStatus=", 0
 msg_no_gpu:         db "[INFO] No NVIDIA GPU detected on PCIe bus (expected in QEMU without passthrough).", 10, 0
 
 msg_chat_help:
-    db "Commands: /clear  /stats  /think  /dmesg  /lspci  /lsmod  /reboot  /poweroff", 10, 0
+    db 27, "[2mCommands: /bench  /clear  /stats  /think  /dmesg  /lspci  /lsmod  /mem  /reboot  /poweroff", 27, "[0m", 10, 0
 msg_cli_help:
-    db "Commands: /clear  /stats  /think  /dmesg  /lspci  /lsmod  /quit", 10, 0
+    db 27, "[2mCommands: /bench  /clear  /stats  /think  /dmesg  /lspci  /lsmod  /mem  /quit", 27, "[0m", 10, 0
 msg_diag_banner:
     db 10, "--- Safe PID 1 Diagnostic Console (kernel will not panic) ---", 10
     db "Commands: /dmesg  /lspci  /lsmod  /mem  /retry  /help  /reboot  /poweroff", 10, 0
 
-msg_you_p1:         db 10, "You [kv=", 0
+msg_you_p1:         db 10, 27, "[1;33mYou [kv=", 0
 msg_you_p2:         db "/", 0
-msg_you_p3:         db "]> ", 0
-msg_asst:           db "Assistant> ", 0
+msg_you_p3:         db "]> ", 27, "[0m", 0
+msg_asst:           db 27, "[1;36mAssistant> ", 27, "[0m", 0
 msg_diag_prompt:    db 10, "diag> ", 0
 
-msg_footer_pp:      db 10, "[pp: ", 0
+msg_footer_pp:      db 10, 27, "[2m[prefill: ", 0
 msg_footer_at:      db " tok @ ", 0
-msg_footer_dec:     db " tok/s | dec: ", 0
+msg_footer_dec:     db " tok/s | decode: ", 0
 msg_footer_kv:      db " tok/s | kv: ", 0
-msg_footer_end:     db "]", 10, 0
+msg_footer_end:     db "]", 27, "[0m", 10, 0
+
+msg_bench_hdr:      db 10, 27, "[1;36m--- Live GPU Benchmark (pp128 + tg64 | KV=", 0
+msg_bench_hdr2:     db ") ---", 27, "[0m", 10, 0
+msg_bench_pp:       db "  Prefill (pp128): ", 0
+msg_bench_tg:       db "  Decode  (tg64):  ", 0
+msg_bench_done:     db "[OK] Benchmark complete (KV-cache reset to 0).", 10, 0
+msg_bench_short:    db "[WARN] max_seq too small for built-in benchmark (need >= 256).", 10, 0
 
 msg_cleared:        db "[OK] KV-cache cleared (kv_pos = 0).", 10, 0
 msg_think_on:       db "[OK] Qwen3 thinking mode: ON", 10, 0
@@ -270,8 +375,9 @@ msg_rebooting:      db "[..] Syncing filesystems and rebooting...", 10, 0
 msg_powering_off:   db "[..] Syncing filesystems and powering off...", 10, 0
 msg_unknown_cmd:    db "[WARN] Unknown command. Type /help for available commands.", 10, 0
 
-msg_stats_hdr:      db "--- asm-llm GPU OS Stats ---", 10, 0
+msg_stats_hdr:      db "--- asm-llm GPU OS v2 Stats ---", 10, 0
 msg_stats_gpu:      db "  GPU:        ", 0
+msg_stats_mod:      db "  Model:      ", 0
 msg_stats_kv:       db "  KV-cache:   ", 0
 msg_stats_turns:    db " tokens (", 0
 msg_stats_turns2:   db " turns) | think=", 0
@@ -281,7 +387,8 @@ msg_stats_tot_dec:  db "  Total dec:  ", 0
 msg_stats_in:       db " tok in ", 0
 msg_stats_ms:       db " ms (", 0
 msg_stats_tps:      db " tok/s)", 10, 0
-msg_stats_bin:      db "  Userspace:  Pure x86-64 NASM + SM86 SASS (0 libc, 0 libcuda, 0 shell)", 10, 0
+msg_stats_bin:      db "  Userspace:  Pure x86-64 NASM + SM86 SASS (0 libs, 0 CUDA, ", 0
+msg_stats_bin_end:  db " KB static ELF)", 10, 0
 
 msg_lspci_hdr:      db "--- PCI Devices (/sys/bus/pci/devices) ---", 10, 0
 msg_lsmod_hdr:      db "--- Loaded Kernel Modules (/proc/modules) ---", 10, 0
@@ -294,7 +401,7 @@ msg_off:            db "OFF", 10, 0
 ; One-shot benchmark messages (compatible with 07-gpu-sass)
 msg_prompt_tok:     db "[..] Prompt tokens: ", 0
 msg_sep:            db 10, "--- Output ---", 10, 0
-msg_os_stats1:      db 10, "--- Perf (Pure NASM + SM86 SASS, 0 libc, 0 libcuda) ---", 10, "Prefill: ", 0
+msg_os_stats1:      db 10, "--- Perf (Pure NASM + SM86 SASS, 0 libs, 0 CUDA) ---", 10, "Prefill: ", 0
 msg_os_dec_hdr:     db "Decode:  ", 0
 msg_tok_hdr:        db "Gen token IDs: ", 0
 
@@ -322,6 +429,7 @@ g_is_pid1:          resq 1
 g_t_boot_0:         resq 1
 g_serial_fd:        resq 1              ; -1 if disabled, else fd for /dev/ttyS0 mirror
 g_gpu_ready:        resq 1
+g_bin_size:         resq 1
 
 ; Runtime configuration
 cfg_model:          resq 1
@@ -330,6 +438,7 @@ cfg_max_gen:        resq 1
 cfg_gpu_idx:        resq 1
 cfg_max_seq:        resq 1
 cfg_max_seq_set:    resq 1              ; 1 if user explicitly set --max-seq
+cfg_sim_vram_mb:    resq 1              ; standalone-only VRAM simulation (MiB)
 cfg_raw:            resq 1
 cfg_think:          resq 1
 cfg_print_toks:     resq 1
@@ -347,7 +456,30 @@ g_last_dec_ns:      resq 1
 g_total_dec_tok:    resq 1
 g_total_dec_ns:     resq 1
 g_gpu_vram_mib:     resq 1
+g_eff_vram_mib:     resq 1
 g_model_size:       resq 1
+g_model_fmt:        resq 1              ; MODEL_FMT_ASMBIN or MODEL_FMT_GGUF
+g_model_ver:        resq 1              ; GGUF v2/v3 or ASMBIN v2
+g_load_ns:          resq 1
+
+; Pre-scanned model metadata (populated cleanly before gpu_model_init)
+g_meta_arch:        resq 1
+g_meta_n_layers:    resq 1
+g_meta_dim:         resq 1
+g_meta_hidden_dim:  resq 1
+g_meta_n_heads:     resq 1
+g_meta_n_kv_heads:  resq 1
+g_meta_head_dim:    resq 1
+g_meta_ctx_len:     resq 1
+g_meta_ftype:       resq 1
+g_meta_weights:     resq 1
+
+; Multi-model discovery candidate table
+g_cand_count:       resq 1
+g_cand_sizes:       resq MAX_CAND_MODELS
+g_cand_fmts:        resq MAX_CAND_MODELS
+g_cand_vers:        resq MAX_CAND_MODELS
+g_cand_paths:       resb MAX_CAND_MODELS * CAND_PATH_STRIDE
 
 ; String & I/O buffers
 alignb 16
@@ -369,6 +501,8 @@ g_stat_buf:         resb STAT_SIZE
 g_probe_cards:      resb CARDINFO_SIZE * 64
 g_probe_tmp:        resb 256
 g_dents_buf:        resb 8192
+g_scan_dents:       resb 8192
+g_part_buf:         resb 16384
 g_io_buf:           resb 65536
 
 ; ============================================================================
@@ -657,6 +791,134 @@ str_contains:
 .not_found:
     xor     eax, eax
     pop     r12
+    pop     rbx
+    ret
+
+; str_ends_with_ci(rdi = str, rsi = suffix_lower) -> eax = 1 if match, else 0
+str_ends_with_ci:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    call    str_len
+    mov     r13, rax                    ; len(str)
+    mov     rdi, r12
+    call    str_len                     ; rax = len(suffix)
+    cmp     r13, rax
+    jb      .no
+    sub     r13, rax
+    lea     rdi, [rbx + r13]            ; tail of str
+    mov     rsi, r12
+    mov     rcx, rax
+.lp:
+    test    rcx, rcx
+    jz      .yes
+    movzx   eax, byte [rdi]
+    cmp     al, 'A'
+    jb      .no_fold
+    cmp     al, 'Z'
+    ja      .no_fold
+    or      al, 0x20
+.no_fold:
+    cmp     al, [rsi]
+    jne     .no
+    inc     rdi
+    inc     rsi
+    dec     rcx
+    jmp     .lp
+.yes:
+    mov     eax, 1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.no:
+    xor     eax, eax
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; str_basename(rdi = path) -> rax = pointer to filename component
+str_basename:
+    mov     rax, rdi
+.lp:
+    movzx   ecx, byte [rdi]
+    test    cl, cl
+    jz      .done
+    inc     rdi
+    cmp     cl, '/'
+    jne     .lp
+    cmp     byte [rdi], 0
+    je      .lp
+    mov     rax, rdi
+    jmp     .lp
+.done:
+    ret
+
+; mem_eq_slice(rdi = a, rsi = b, rcx = len) -> eax = 1 if equal, 0 otherwise
+mem_eq_slice:
+    test    rcx, rcx
+    jz      .yes
+    repe    cmpsb
+    je      .yes
+    xor     eax, eax
+    ret
+.yes:
+    mov     eax, 1
+    ret
+
+; get_model_fmt_cstr() -> rax = human-readable format string ("GGUF Q8_0", "ASMBIN v2", etc.)
+get_model_fmt_cstr:
+    cmp     qword [rel g_model_fmt], MODEL_FMT_ASMBIN
+    je      .is_asm
+    mov     rax, [rel g_meta_ftype]
+    cmp     rax, 7
+    je      .is_q8
+    cmp     rax, 1
+    je      .is_f16
+    test    rax, rax
+    jz      .is_f32
+    lea     rax, [rel str_fmt_gguf]
+    ret
+.is_q8:
+    lea     rax, [rel str_fmt_gguf_q8]
+    ret
+.is_f16:
+    lea     rax, [rel str_fmt_gguf_f16]
+    ret
+.is_f32:
+    lea     rax, [rel str_fmt_gguf_f32]
+    ret
+.is_asm:
+    lea     rax, [rel str_fmt_asmbin]
+    ret
+
+; query_self_binary_size() - Populates g_bin_size via /proc/self/exe (fallback /init)
+query_self_binary_size:
+    push    rbx
+    lea     rdi, [rel path_self_exe]
+    call    sys_openat_ro
+    test    rax, rax
+    jns     .got_fd
+    lea     rdi, [rel path_init_exe]
+    call    sys_openat_ro
+    test    rax, rax
+    js      .done
+.got_fd:
+    mov     rbx, rax
+    mov     rdi, rbx
+    lea     rsi, [rel g_stat_buf]
+    call    sys_fstat
+    test    rax, rax
+    js      .close
+    mov     rax, [rel g_stat_buf + STAT_ST_SIZE]
+    mov     [rel g_bin_size], rax
+.close:
+    mov     rdi, rbx
+    call    sys_close
+.done:
     pop     rbx
     ret
 
@@ -1126,8 +1388,17 @@ parse_proc_cmdline:
     lea     rsi, [rel cmd_think_on]
     call    str_eq
     test    eax, eax
-    jz      .chk_gpu
+    jz      .chk_kv32
     mov     qword [rel cfg_think], 1
+    jmp     .next_tok
+
+.chk_kv32:
+    mov     rdi, rbx
+    lea     rsi, [rel cmd_kv_fp32_on]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_gpu
+    mov     dword [rel kv_fp16], 0
     jmp     .next_tok
 
 .chk_gpu:
@@ -1552,10 +1823,12 @@ setup_nvidia_devnodes:
     pop     rbx
     ret
 
-; check_asmbin_file(rdi = path) -> rax = file_size (>0) if valid ASML v2, else 0
-check_asmbin_file:
+; check_model_file(rdi = path) -> rax = file_size (>0) if valid GGUF v2/v3 or ASML v2, else 0
+; Also returns edx = MODEL_FMT_GGUF / MODEL_FMT_ASMBIN / MODEL_FMT_NONE and leaves header in g_hdr_buf.
+check_model_file:
     push    rbx
     push    r12
+    push    r13
     call    sys_openat_ro
     test    rax, rax
     js      .bad
@@ -1566,36 +1839,608 @@ check_asmbin_file:
     test    rax, rax
     js      .bad_close
     mov     r12, [rel g_stat_buf + STAT_ST_SIZE]
-    cmp     r12, 128
+    cmp     r12, 24
     jb      .bad_close
     mov     edi, ebx
     lea     rsi, [rel g_hdr_buf]
     mov     edx, 128
     mov     eax, SYS_read
     syscall
-    cmp     rax, 128
-    jne     .bad_close
+    mov     r13, rax                    ; bytes read
     mov     rdi, rbx
     call    sys_close
+    cmp     r13, 24
+    jl      .bad
+
+    ; Check GGUF magic (0x46554747) + version 2 or 3
+    cmp     dword [rel g_hdr_buf], GGUF_MAGIC
+    jne     .chk_asmbin
+    mov     eax, [rel g_hdr_buf + 4]
+    sub     eax, 2
+    cmp     eax, 1
+    ja      .bad
+    mov     rax, r12
+    mov     edx, MODEL_FMT_GGUF
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+.chk_asmbin:
+    cmp     r12, 128
+    jb      .bad
+    cmp     r13, 128
+    jl      .bad
     cmp     dword [rel g_hdr_buf + HDR_MAGIC], ASMBIN_MAGIC
     jne     .bad
     cmp     dword [rel g_hdr_buf + HDR_VERSION], ASMBIN_VERSION_V2
     jne     .bad
     mov     rax, r12
+    mov     edx, MODEL_FMT_ASMBIN
+    pop     r13
     pop     r12
     pop     rbx
     ret
+
 .bad_close:
     mov     rdi, rbx
     call    sys_close
 .bad:
     xor     eax, eax
+    xor     edx, edx
+    pop     r13
     pop     r12
     pop     rbx
     ret
 
-; try_mount_and_find_model(rdi = dev_path) -> rax = file_size (>0) if found (keeps /mnt mounted!), else 0
-try_mount_and_find_model:
+; gg_meta_take(rax = n, rbx = cur, r15 = end) -> CF=0, rdx=old_cur, rbx+=n; CF=1 on OOB
+gg_meta_take:
+    mov     rdx, r15
+    sub     rdx, rbx
+    cmp     rax, rdx
+    ja      .oob
+    mov     rdx, rbx
+    add     rbx, rax
+    clc
+    ret
+.oob:
+    stc
+    ret
+
+; gg_meta_skip_val(r8d = type, r14d = depth, rbx = cur, r15 = end) -> CF=0 ok, CF=1 err
+; Preserves rbp, r9, r12, r13, r14, r15.
+gg_meta_skip_val:
+    cmp     r8d, 8
+    je      .skip_str
+    cmp     r8d, 9
+    je      .skip_arr
+    cmp     r8d, 12
+    ja      .err
+    lea     rdx, [rel gg_widths]
+    movzx   eax, byte [rdx + r8]
+    jmp     gg_meta_take
+.skip_str:
+    mov     eax, 8
+    call    gg_meta_take
+    jc      .err
+    mov     rax, [rdx]
+    jmp     gg_meta_take
+.skip_arr:
+    mov     eax, 12
+    call    gg_meta_take
+    jc      .err
+    mov     r8d, [rdx]                  ; elem type
+    mov     rcx, [rdx + 4]              ; elem count
+    cmp     r8d, 12
+    ja      .err
+    cmp     r8d, 8
+    je      .arr_str
+    cmp     r8d, 9
+    je      .arr_nest
+    lea     rdx, [rel gg_widths]
+    movzx   eax, byte [rdx + r8]
+    mul     rcx
+    test    rdx, rdx
+    jnz     .err
+    jmp     gg_meta_take
+.arr_str:
+    test    rcx, rcx
+    jz      .ok
+.arr_str_lp:
+    mov     eax, 8
+    call    gg_meta_take
+    jc      .err
+    mov     rax, [rdx]
+    call    gg_meta_take
+    jc      .err
+    dec     rcx
+    jnz     .arr_str_lp
+.ok:
+    clc
+    ret
+.arr_nest:
+    test    rcx, rcx
+    jz      .ok
+    test    r14d, r14d
+    jz      .err
+    dec     r14d
+.arr_nest_lp:
+    push    rcx
+    mov     r8d, 9
+    call    gg_meta_skip_val
+    pop     rcx
+    jc      .nest_err
+    dec     rcx
+    jnz     .arr_nest_lp
+    inc     r14d
+    clc
+    ret
+.nest_err:
+    inc     r14d
+.err:
+    stc
+    ret
+
+; gg_meta_read_int(rdi = val_ptr, esi = val_type) -> CF=0, rax=val; CF=1 if unsupported
+gg_meta_read_int:
+    cmp     esi, 4                      ; UINT32
+    je      .u32
+    cmp     esi, 5                      ; INT32
+    je      .i32
+    cmp     esi, 10                     ; UINT64
+    je      .u64
+    cmp     esi, 11                     ; INT64
+    je      .i64
+    stc
+    ret
+.u32:
+    mov     eax, [rdi]
+    clc
+    ret
+.i32:
+    movsxd  rax, dword [rdi]
+    test    rax, rax
+    js      .neg
+    clc
+    ret
+.u64:
+    mov     rax, [rdi]
+    clc
+    ret
+.i64:
+    mov     rax, [rdi]
+    test    rax, rax
+    js      .neg
+    clc
+    ret
+.neg:
+    stc
+    ret
+
+; inspect_model_meta(rdi = path) -> eax = 1 on success, 0 on error
+; Read-only pre-scanner for both GGUF v2/v3 and ASMBIN v2. Does not touch gguf_loader BSS.
+inspect_model_meta:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                     ; 6*8 + 40 + 8 = 96 (16B aligned)
+    ; [rsp + 0]  = mmap_base
+    ; [rsp + 8]  = mmap_size
+    ; [rsp + 16] = key_ptr
+    ; [rsp + 24] = key_len
+
+    mov     r12, rdi                    ; path
+    mov     qword [rel g_meta_arch], 0
+    mov     qword [rel g_meta_n_layers], 0
+    mov     qword [rel g_meta_dim], 0
+    mov     qword [rel g_meta_hidden_dim], 0
+    mov     qword [rel g_meta_n_heads], 0
+    mov     qword [rel g_meta_n_kv_heads], 0
+    mov     qword [rel g_meta_head_dim], 0
+    mov     qword [rel g_meta_ctx_len], 0
+    mov     qword [rel g_meta_ftype], -1
+    mov     qword [rel g_meta_weights], 0
+
+    mov     rdi, r12
+    call    check_model_file
+    test    rax, rax
+    jz      .fail
+    mov     [rsp + 8], rax              ; file_size
+    mov     [rel g_model_size], rax
+    mov     [rel g_model_fmt], rdx
+    mov     ecx, [rel g_hdr_buf + 4]
+    mov     [rel g_model_ver], rcx
+
+    cmp     edx, MODEL_FMT_ASMBIN
+    jne     .scan_gguf
+
+    ; ASMBIN v2 header is already in g_hdr_buf
+    mov     qword [rel g_meta_arch], 3
+    mov     qword [rel g_meta_ftype], 7
+    mov     ecx, [rel g_hdr_buf + HDR_DIM]
+    mov     [rel g_meta_dim], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_HIDDEN_DIM]
+    mov     [rel g_meta_hidden_dim], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_N_LAYERS]
+    mov     [rel g_meta_n_layers], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_N_HEADS]
+    mov     [rel g_meta_n_heads], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_N_KV_HEADS]
+    mov     [rel g_meta_n_kv_heads], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_HEAD_DIM]
+    mov     [rel g_meta_head_dim], rcx
+    mov     ecx, [rel g_hdr_buf + HDR_MAX_SEQ_LEN]
+    mov     [rel g_meta_ctx_len], rcx
+    sub     rax, [rel g_hdr_buf + HDR_OFF_EMBED]
+    mov     [rel g_meta_weights], rax
+    mov     eax, 1
+    jmp     .ret
+
+.scan_gguf:
+    ; Default weights estimate = full file size (refined after KV scan)
+    mov     [rel g_meta_weights], rax
+
+    mov     rdi, r12
+    call    sys_openat_ro
+    test    rax, rax
+    js      .fail
+    mov     rbx, rax
+    mov     rdi, [rsp + 8]
+    mov     rsi, rbx
+    call    sys_mmap_file
+    mov     [rsp + 0], rax              ; mmap_base
+    mov     rdi, rbx
+    call    sys_close
+    mov     rax, [rsp + 0]
+    test    rax, rax
+    js      .fail
+
+    mov     rbx, rax
+    mov     r15, rax
+    add     r15, [rsp + 8]              ; mmap_end
+    mov     eax, 24
+    call    gg_meta_take
+    jc      .gg_unmap_fail
+    mov     r13, [rdx + 16]             ; kv_count
+    cmp     r13, 65536
+    ja      .gg_unmap_fail
+
+.kv_lp:
+    test    r13, r13
+    jz      .kv_done
+    ; Read key string
+    mov     eax, 8
+    call    gg_meta_take
+    jc      .gg_unmap_fail
+    mov     rax, [rdx]                  ; key_len
+    mov     [rsp + 24], rax
+    call    gg_meta_take
+    jc      .gg_unmap_fail
+    mov     [rsp + 16], rdx             ; key_ptr
+
+    ; Read value type
+    mov     eax, 4
+    call    gg_meta_take
+    jc      .gg_unmap_fail
+    mov     ebp, [rdx]                  ; val_type
+    cmp     ebp, 12
+    ja      .gg_unmap_fail
+    mov     r9, rbx                     ; val_ptr (start of value payload)
+
+    ; Advance cursor past value safely
+    mov     r8d, ebp
+    mov     r14d, 64
+    call    gg_meta_skip_val
+    jc      .gg_unmap_fail
+
+    ; Match key_ptr / key_len
+    mov     rsi, [rsp + 16]
+    mov     rcx, [rsp + 24]
+
+    ; 1. "general.architecture" (20)
+    cmp     rcx, 20
+    jne     .chk_ftype
+    mov     rdi, rsi
+    push    rsi
+    push    rcx
+    lea     rsi, [rel gk_gen_arch]
+    call    mem_eq_slice
+    pop     rcx
+    pop     rsi
+    test    eax, eax
+    jz      .chk_ftype
+    cmp     ebp, 8
+    jne     .next_kv
+    cmp     qword [r9], 5
+    jne     .next_kv
+    cmp     dword [r9 + 8], 'qwen'
+    jne     .chk_arch_ll
+    cmp     byte [r9 + 12], '3'
+    jne     .chk_arch_q2
+    mov     qword [rel g_meta_arch], 3
+    jmp     .next_kv
+.chk_arch_q2:
+    cmp     byte [r9 + 12], '2'
+    jne     .next_kv
+    mov     qword [rel g_meta_arch], 2
+    jmp     .next_kv
+.chk_arch_ll:
+    cmp     dword [r9 + 8], 'llam'
+    jne     .next_kv
+    cmp     byte [r9 + 12], 'a'
+    jne     .next_kv
+    mov     qword [rel g_meta_arch], 1
+    jmp     .next_kv
+
+.chk_ftype:
+    ; 2. "general.file_type" (17)
+    cmp     rcx, 17
+    jne     .strip_arch
+    mov     rdi, rsi
+    push    rsi
+    push    rcx
+    lea     rsi, [rel gk_gen_ftype]
+    call    mem_eq_slice
+    pop     rcx
+    pop     rsi
+    test    eax, eax
+    jz      .strip_arch
+    mov     rdi, r9
+    mov     esi, ebp
+    call    gg_meta_read_int
+    jc      .next_kv
+    mov     [rel g_meta_ftype], rax
+    jmp     .next_kv
+
+.strip_arch:
+    ; Skip general.* and tokenizer.* before stripping <arch>. prefix
+    cmp     rcx, 8
+    jb      .next_kv
+    cmp     dword [rsi], 'gene'
+    je      .next_kv
+    cmp     dword [rsi], 'toke'
+    je      .next_kv
+    ; Find first '.' within first 16 chars
+    xor     eax, eax
+.dot_lp:
+    cmp     rax, rcx
+    jae     .next_kv
+    cmp     rax, 16
+    jae     .next_kv
+    cmp     byte [rsi + rax], '.'
+    je      .got_dot
+    inc     rax
+    jmp     .dot_lp
+.got_dot:
+    inc     rax
+    add     rsi, rax
+    sub     rcx, rax
+
+%macro CHECK_GG_INT 3
+    cmp     rcx, %2
+    jne     %%skip
+    mov     rdi, rsi
+    push    rsi
+    push    rcx
+    lea     rsi, [rel %1]
+    call    mem_eq_slice
+    pop     rcx
+    pop     rsi
+    test    eax, eax
+    jz      %%skip
+    mov     rdi, r9
+    mov     esi, ebp
+    call    gg_meta_read_int
+    jc      .next_kv
+    mov     [rel %3], rax
+    jmp     .next_kv
+%%skip:
+%endmacro
+
+    CHECK_GG_INT gk_blk_cnt, 11, g_meta_n_layers
+    CHECK_GG_INT gk_emb_len, 16, g_meta_dim
+    CHECK_GG_INT gk_ffn_len, 19, g_meta_hidden_dim
+    CHECK_GG_INT gk_n_heads, 20, g_meta_n_heads
+    CHECK_GG_INT gk_n_kv,    23, g_meta_n_kv_heads
+    CHECK_GG_INT gk_key_len, 20, g_meta_head_dim
+    CHECK_GG_INT gk_ctx_len, 14, g_meta_ctx_len
+
+.next_kv:
+    dec     r13
+    jmp     .kv_lp
+
+.kv_done:
+    ; Fallback head_dim = dim / n_heads if attention.key_length omitted
+    cmp     qword [rel g_meta_head_dim], 0
+    jne     .hd_ok
+    mov     rcx, [rel g_meta_n_heads]
+    test    rcx, rcx
+    jz      .hd_ok
+    mov     rax, [rel g_meta_dim]
+    xor     edx, edx
+    div     rcx
+    mov     [rel g_meta_head_dim], rax
+.hd_ok:
+    ; Refined weights size = file_end - metadata_end
+    mov     rax, r15
+    sub     rax, rbx
+    mov     [rel g_meta_weights], rax
+
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    call    sys_munmap
+    mov     eax, 1
+    jmp     .ret
+
+.gg_unmap_fail:
+    mov     rdi, [rsp + 0]
+    mov     rsi, [rsp + 8]
+    call    sys_munmap
+.fail:
+    xor     eax, eax
+.ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; add_model_candidate(rdi = path) -> eax = 1 if added, 0 otherwise
+add_model_candidate:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+
+    mov     r13, [rel g_cand_count]
+    cmp     r13, MAX_CAND_MODELS
+    jae     .no
+
+    ; Check duplicate path
+    xor     ebx, ebx
+.dup_lp:
+    cmp     rbx, r13
+    jae     .chk_magic
+    mov     rax, rbx
+    shl     rax, 8                      ; * 256
+    lea     rsi, [rel g_cand_paths]
+    add     rsi, rax
+    mov     rdi, r12
+    call    str_eq
+    test    eax, eax
+    jnz     .no
+    inc     rbx
+    jmp     .dup_lp
+
+.chk_magic:
+    mov     rdi, r12
+    call    check_model_file
+    test    rax, rax
+    jz      .no
+    mov     r14, rax                    ; file_size
+    mov     r15, rdx                    ; fmt
+
+    mov     rax, r13
+    shl     rax, 8
+    lea     rdi, [rel g_cand_paths]
+    add     rdi, rax
+    mov     rsi, r12
+    mov     rdx, CAND_PATH_STRIDE
+    call    str_copy
+
+    lea     rcx, [rel g_cand_sizes]
+    mov     [rcx + r13*8], r14
+    lea     rcx, [rel g_cand_fmts]
+    mov     [rcx + r13*8], r15
+    mov     eax, [rel g_hdr_buf + 4]
+    lea     rcx, [rel g_cand_vers]
+    mov     [rcx + r13*8], rax
+    inc     qword [rel g_cand_count]
+    mov     eax, 1
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+.no:
+    xor     eax, eax
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; scan_dir_for_models(rdi = dir_path) - Scans directory for *.gguf and *.asmbin candidates
+scan_dir_for_models:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rdi
+
+    mov     rdi, AT_FDCWD
+    mov     rsi, r12
+    mov     edx, O_RDONLY_DIR_CLOEXEC
+    xor     r10d, r10d
+    mov     eax, SYS_openat
+    syscall
+    test    rax, rax
+    js      .done
+    mov     r13, rax                    ; dir fd
+
+.dents_lp:
+    mov     edi, r13d
+    lea     rsi, [rel g_scan_dents]
+    mov     edx, 8192
+    mov     eax, SYS_getdents64
+    syscall
+    test    rax, rax
+    jle     .close_dir
+    mov     r14, rax
+    xor     ebx, ebx
+.ent_lp:
+    cmp     rbx, r14
+    jae     .dents_lp
+    lea     rbp, [rel g_scan_dents + rbx]
+    movzx   eax, word [rbp + DIRENT_RECLEN]
+    add     rbx, rax
+    lea     rdi, [rbp + DIRENT_NAME]
+    cmp     byte [rdi], '.'
+    je      .ent_lp
+
+    ; Check .gguf or .asmbin suffix (case-insensitive)
+    lea     rsi, [rel ext_gguf]
+    call    str_ends_with_ci
+    test    eax, eax
+    jnz     .try_add
+    lea     rdi, [rbp + DIRENT_NAME]
+    lea     rsi, [rel ext_asmbin]
+    call    str_ends_with_ci
+    test    eax, eax
+    jz      .ent_lp
+
+.try_add:
+    lea     rdi, [rel g_path_tmp2]
+    mov     rsi, r12
+    mov     rdx, 256
+    call    str_copy
+    lea     rdi, [rel g_path_tmp2]
+    lea     rsi, [rel path_dev_slash + 4] ; "/"
+    mov     rdx, 256
+    call    str_cat
+    lea     rdi, [rel g_path_tmp2]
+    lea     rsi, [rbp + DIRENT_NAME]
+    mov     rdx, 256
+    call    str_cat
+    lea     rdi, [rel g_path_tmp2]
+    call    add_model_candidate
+    jmp     .ent_lp
+
+.close_dir:
+    mov     rdi, r13
+    call    sys_close
+.done:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; try_mount_and_find_models(rdi = dev_path) -> rax = candidate count (>0 keeps /mnt mounted RO!), else 0
+try_mount_and_find_models:
     push    rbx
     push    r12
     push    r13
@@ -1639,30 +2484,21 @@ try_mount_and_find_model:
     test    rax, rax
     js      .next_fs
 
-    ; Mounted! Check /mnt/model.asmbin then /mnt/models/model.asmbin
+    ; Mounted RO! Probe priority paths then scan /mnt and /mnt/models
+    mov     qword [rel g_cand_count], 0
+    lea     rdi, [rel path_mnt_gguf]
+    call    add_model_candidate
     lea     rdi, [rel path_mnt_model1]
-    call    check_asmbin_file
-    test    rax, rax
-    jz      .chk_m2
-    push    rax
-    lea     rdi, [rel g_model_path_buf]
-    lea     rsi, [rel path_mnt_model1]
-    mov     rdx, 256
-    call    str_copy
-    jmp     .found_keep
+    call    add_model_candidate
+    lea     rdi, [rel path_mnt]
+    call    scan_dir_for_models
+    lea     rdi, [rel path_mnt_models]
+    call    scan_dir_for_models
 
-.chk_m2:
-    lea     rdi, [rel path_mnt_model2]
-    call    check_asmbin_file
+    mov     rax, [rel g_cand_count]
     test    rax, rax
     jz      .unmount_next
-    push    rax
-    lea     rdi, [rel g_model_path_buf]
-    lea     rsi, [rel path_mnt_model2]
-    mov     rdx, 256
-    call    str_copy
 
-.found_keep:
     lea     rdi, [rel g_model_dev_buf]
     mov     rsi, r12
     mov     rdx, 64
@@ -1671,10 +2507,7 @@ try_mount_and_find_model:
     mov     rsi, r13
     mov     rdx, 32
     call    str_copy
-    lea     rax, [rel g_model_path_buf]
-    mov     [rel cfg_model], rax
-    pop     rax
-    mov     [rel g_model_size], rax
+    mov     rax, [rel g_cand_count]
     pop     r13
     pop     r12
     pop     rbx
@@ -1697,35 +2530,172 @@ try_mount_and_find_model:
     pop     rbx
     ret
 
+; select_discovered_model() - Auto-selects when 1 model found; shows interactive menu when >1
+; Returns rax = chosen file_size
+select_discovered_model:
+    push    rbx
+    push    r12
+    push    r13
+
+    mov     r12, [rel g_cand_count]
+    xor     r13d, r13d                  ; chosen index = 0
+    cmp     r12, 1
+    jbe     .apply_choice
+
+    ; Multi-model selection menu
+    lea     rdi, [rel msg_menu_hdr]
+    call    con_cstr
+
+    xor     ebx, ebx
+.menu_lp:
+    cmp     rbx, r12
+    jae     .ask_choice
+    lea     rdi, [rel msg_menu_item1]
+    call    con_cstr
+    lea     rdi, [rbx + 1]
+    call    con_u64
+    lea     rdi, [rel msg_menu_item2]
+    call    con_cstr
+    mov     rax, rbx
+    shl     rax, 8
+    lea     rdi, [rel g_cand_paths]
+    add     rdi, rax
+    call    con_cstr
+    lea     rdi, [rel msg_model_mib1]
+    call    con_cstr
+    lea     rcx, [rel g_cand_sizes]
+    mov     rdi, [rcx + rbx*8]
+    shr     rdi, 20
+    call    con_u64
+    lea     rdi, [rel msg_model_mib_b]
+    call    con_cstr
+    lea     rcx, [rel g_cand_fmts]
+    cmp     qword [rcx + rbx*8], MODEL_FMT_ASMBIN
+    je      .m_asm
+    lea     rdi, [rel str_fmt_gguf]
+    jmp     .m_fmt
+.m_asm:
+    lea     rdi, [rel str_fmt_asmbin]
+.m_fmt:
+    call    con_cstr
+    lea     rdi, [rel msg_model_mib2]
+    call    con_cstr
+    inc     rbx
+    jmp     .menu_lp
+
+.ask_choice:
+    lea     rdi, [rel msg_menu_prompt]
+    call    con_cstr
+    mov     rdi, r12
+    call    con_u64
+    lea     rdi, [rel msg_menu_prompt2]
+    call    con_cstr
+
+    lea     rdi, [rel g_input_buf]
+    mov     rsi, 64
+    call    con_read_line
+    test    rax, rax
+    jle     .apply_choice               ; Enter or EOF -> default 1 (index 0)
+    lea     rdi, [rel g_input_buf]
+    call    parse_u64
+    test    rax, rax
+    jz      .bad_choice
+    cmp     rax, r12
+    ja      .bad_choice
+    lea     r13, [rax - 1]
+    jmp     .apply_choice
+
+.bad_choice:
+    lea     rdi, [rel msg_menu_invalid]
+    call    con_cstr
+    jmp     .ask_choice
+
+.apply_choice:
+    mov     rax, r13
+    shl     rax, 8
+    lea     rsi, [rel g_cand_paths]
+    add     rsi, rax
+    lea     rdi, [rel g_model_path_buf]
+    mov     rdx, 256
+    call    str_copy
+    lea     rax, [rel g_model_path_buf]
+    mov     [rel cfg_model], rax
+
+    lea     rcx, [rel g_cand_sizes]
+    mov     rax, [rcx + r13*8]
+    mov     [rel g_model_size], rax
+    lea     rcx, [rel g_cand_fmts]
+    mov     rdx, [rcx + r13*8]
+    mov     [rel g_model_fmt], rdx
+    lea     rcx, [rel g_cand_vers]
+    mov     rdx, [rcx + r13*8]
+    mov     [rel g_model_ver], rdx
+
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; print_model_size_fmt() - Prints " (<MiB> MiB, <exact> B, GGUF|ASMBIN vN)\n"
+print_model_size_fmt:
+    lea     rdi, [rel msg_model_mib1]
+    call    con_cstr
+    mov     rdi, [rel g_model_size]
+    shr     rdi, 20
+    call    con_u64
+    lea     rdi, [rel msg_model_mib_b]
+    call    con_cstr
+    mov     rdi, [rel g_model_size]
+    call    con_u64
+    lea     rdi, [rel msg_model_bytes]
+    call    con_cstr
+    cmp     qword [rel g_model_fmt], MODEL_FMT_ASMBIN
+    je      .pm_asm
+    lea     rdi, [rel str_fmt_gguf]
+    jmp     .pm_ver
+.pm_asm:
+    lea     rdi, [rel str_fmt_asmbin]
+    call    con_cstr
+    lea     rdi, [rel msg_model_mib2]
+    jmp     con_cstr
+.pm_ver:
+    call    con_cstr
+    lea     rdi, [rel msg_model_ver_v]
+    call    con_cstr
+    mov     rdi, [rel g_model_ver]
+    call    con_u64
+    lea     rdi, [rel msg_model_mib2]
+    jmp     con_cstr
+
 ; discover_model() -> rax = file_size (>0) if found, else 0
 discover_model:
     push    rbx
     push    r12
     push    r13
 
-    ; 1. Explicit path already configured?
+    ; 1. Explicit path already configured (asmllm.model=...)?
     mov     rdi, [rel cfg_model]
     test    rdi, rdi
     jz      .chk_initrd
-    call    check_asmbin_file
+    call    check_model_file
     test    rax, rax
     jz      .chk_initrd
     mov     [rel g_model_size], rax
+    mov     [rel g_model_fmt], rdx
+    mov     ecx, [rel g_hdr_buf + 4]
+    mov     [rel g_model_ver], rcx
     jmp     .log_found_direct
 
 .chk_initrd:
-    ; 2. Embedded /model.asmbin in initramfs?
+    ; 2. Embedded /model.gguf or /model.asmbin in initramfs?
+    mov     qword [rel g_cand_count], 0
+    lea     rdi, [rel path_initrd_gguf]
+    call    add_model_candidate
     lea     rdi, [rel path_initrd_model]
-    call    check_asmbin_file
-    test    rax, rax
-    jz      .scan_media
-    mov     [rel g_model_size], rax
-    lea     rdi, [rel g_model_path_buf]
-    lea     rsi, [rel path_initrd_model]
-    mov     rdx, 256
-    call    str_copy
-    lea     rax, [rel g_model_path_buf]
-    mov     [rel cfg_model], rax
+    call    add_model_candidate
+    cmp     qword [rel g_cand_count], 0
+    je      .scan_media
+    call    select_discovered_model
     jmp     .log_found_direct
 
 .scan_media:
@@ -1741,24 +2711,24 @@ discover_model:
 
     ; Try optical / QEMU CD-ROM first
     lea     rdi, [rel path_dev_sr0]
-    call    try_mount_and_find_model
+    call    try_mount_and_find_models
     test    rax, rax
-    jnz     .log_found_mnt
+    jnz     .found_on_mnt
 
     lea     rdi, [rel path_dev_sr1]
-    call    try_mount_and_find_model
+    call    try_mount_and_find_models
     test    rax, rax
-    jnz     .log_found_mnt
+    jnz     .found_on_mnt
 
-    ; Parse /proc/partitions and probe every block device / partition read-only
+    ; Parse /proc/partitions into dedicated g_part_buf and probe every device read-only
     lea     rdi, [rel path_partitions]
-    lea     rsi, [rel g_io_buf]
+    lea     rsi, [rel g_part_buf]
     mov     rdx, 16384
     call    read_file_to_buf
     test    rax, rax
     jle     .pass_sleep
 
-    lea     rbx, [rel g_io_buf]
+    lea     rbx, [rel g_part_buf]
     ; Skip 2 header lines
     xor     ecx, ecx
 .hdr_skip:
@@ -1780,9 +2750,8 @@ discover_model:
     je      .part_next_char
 
     ; Line format: "   8        0  31266816 sda\n" -> extract 4th column (name)
-    xor     r13d, r13d                  ; field count
+    xor     r13d, r13d
 .fld_lp:
-    ; Skip whitespace
 .fws:
     movzx   eax, byte [rbx]
     test    al, al
@@ -1801,7 +2770,6 @@ discover_model:
 .f_start:
     cmp     r13d, 3
     je      .extract_name
-    ; Skip non-whitespace field
 .f_skip:
     movzx   eax, byte [rbx]
     test    al, al
@@ -1819,7 +2787,6 @@ discover_model:
     jmp     .fld_lp
 
 .extract_name:
-    ; Build "/dev/<name>" in g_path_tmp
     lea     rdi, [rel g_path_tmp]
     lea     rsi, [rel path_dev_slash]
     mov     rdx, 64
@@ -1845,7 +2812,6 @@ discover_model:
     jmp     .nm_lp
 .nm_done:
     mov     byte [rdi + rcx], 0
-    ; Skip to end of line
 .eol_lp:
     movzx   eax, byte [rbx]
     test    al, al
@@ -1857,13 +2823,12 @@ discover_model:
 .probe_part:
     test    ecx, ecx
     jz      .part_line_lp
-    ; Save rbx across mount probe
     push    rbx
     lea     rdi, [rel g_path_tmp]
-    call    try_mount_and_find_model
+    call    try_mount_and_find_models
     pop     rbx
     test    rax, rax
-    jnz     .log_found_mnt
+    jnz     .found_on_mnt
     jmp     .part_line_lp
 
 .part_next_char:
@@ -1878,19 +2843,17 @@ discover_model:
     call    sleep_ms
     jmp     .pass_lp
 
+.found_on_mnt:
+    call    select_discovered_model
+    jmp     .log_found_mnt
+
 .log_found_direct:
     call    log_ts
     lea     rdi, [rel msg_model_found]
     call    con_cstr
     mov     rdi, [rel cfg_model]
     call    con_cstr
-    lea     rdi, [rel msg_model_mib1]
-    call    con_cstr
-    mov     rdi, [rel g_model_size]
-    shr     rdi, 20
-    call    con_u64
-    lea     rdi, [rel msg_model_mib2]
-    call    con_cstr
+    call    print_model_size_fmt
     mov     rax, [rel g_model_size]
     jmp     .ret
 
@@ -1904,13 +2867,7 @@ discover_model:
     call    con_cstr
     lea     rdi, [rel g_model_dev_buf]
     call    con_cstr
-    lea     rdi, [rel msg_model_mib1]
-    call    con_cstr
-    mov     rdi, [rel g_model_size]
-    shr     rdi, 20
-    call    con_u64
-    lea     rdi, [rel msg_model_mib2]
-    call    con_cstr
+    call    print_model_size_fmt
     mov     rax, [rel g_model_size]
     jmp     .ret
 
@@ -2151,22 +3108,37 @@ probe_gpu_vram:
     test    rax, rax
     js      .close_no_gpu
 
-    ; Find valid entry #r12d
+    ; PCI-sorted selection (matches 07-gpu-sass/nvrm.asm gpu_init exactly!)
+    mov     r13d, r12d                  ; remaining steps = gpu_idx
+.select_card:
     lea     rsi, [rel g_probe_cards]
-    xor     ecx, ecx
-    xor     edx, edx
+    mov     ecx, 64
+    mov     r8, -1                      ; lowest remaining PCI address
+    xor     edi, edi                    ; selected record ptr
 .scan:
-    cmp     ecx, 64
-    jae     .close_no_gpu
     cmp     byte [rsi + CARDINFO_VALID], 0
     je      .next_c
-    cmp     edx, r12d
-    je      .got_c
-    inc     edx
+    mov     eax, [rsi + CARDINFO_PCI_DOMAIN]
+    shl     rax, 24
+    mov     edx, [rsi + CARDINFO_PCI_BUS]
+    bswap   edx
+    shr     edx, 8
+    or      rax, rdx
+    cmp     rax, r8
+    cmovb   rdi, rsi
+    cmovb   r8, rax
 .next_c:
     add     rsi, CARDINFO_SIZE
-    inc     ecx
-    jmp     .scan
+    dec     ecx
+    jnz     .scan
+    test    rdi, rdi
+    jz      .close_no_gpu
+    mov     rsi, rdi
+    test    r13d, r13d
+    jz      .got_c
+    mov     byte [rdi + CARDINFO_VALID], 0
+    dec     r13d
+    jmp     .select_card
 
 .got_c:
     mov     eax, [rsi + CARDINFO_GPU_ID]
@@ -2174,8 +3146,55 @@ probe_gpu_vram:
     mov     eax, [rsi + CARDINFO_MINOR]
     mov     [rsp + 56], eax
 
-    ; Populate GPU name & firmware from /proc/driver/nvidia/gpus
-    mov     edi, eax
+    ; Format fallback PCI BDF "DDDD:BB:SS.F" from CARDINFO into g_gpu_bus_buf
+    lea     rdi, [rel g_gpu_bus_buf]
+    lea     r9, [rel hex_chars]
+    mov     eax, [rsi + CARDINFO_PCI_DOMAIN]
+    mov     ecx, eax
+    shr     ecx, 12
+    and     ecx, 15
+    mov     dl, [r9 + rcx]
+    mov     [rdi + 0], dl
+    mov     ecx, eax
+    shr     ecx, 8
+    and     ecx, 15
+    mov     dl, [r9 + rcx]
+    mov     [rdi + 1], dl
+    mov     ecx, eax
+    shr     ecx, 4
+    and     ecx, 15
+    mov     dl, [r9 + rcx]
+    mov     [rdi + 2], dl
+    and     eax, 15
+    mov     dl, [r9 + rax]
+    mov     [rdi + 3], dl
+    mov     byte [rdi + 4], ':'
+    movzx   eax, byte [rsi + CARDINFO_PCI_BUS + 0]
+    mov     ecx, eax
+    shr     ecx, 4
+    mov     dl, [r9 + rcx]
+    mov     [rdi + 5], dl
+    and     eax, 15
+    mov     dl, [r9 + rax]
+    mov     [rdi + 6], dl
+    mov     byte [rdi + 7], ':'
+    movzx   eax, byte [rsi + CARDINFO_PCI_BUS + 1]
+    mov     ecx, eax
+    shr     ecx, 4
+    mov     dl, [r9 + rcx]
+    mov     [rdi + 8], dl
+    and     eax, 15
+    mov     dl, [r9 + rax]
+    mov     [rdi + 9], dl
+    mov     byte [rdi + 10], '.'
+    movzx   eax, byte [rsi + CARDINFO_PCI_BUS + 2]
+    and     eax, 7
+    add     al, '0'
+    mov     [rdi + 11], al
+    mov     byte [rdi + 12], 0
+
+    ; Populate GPU name, firmware & Bus Location from /proc/driver/nvidia/gpus
+    mov     edi, [rsp + 56]
     call    inspect_gpu_procfs
 
     ; Open /dev/nvidia<minor> + REGISTER_FD
@@ -2372,64 +3391,191 @@ probe_gpu_vram:
     pop     rbx
     ret
 
-; auto_cap_max_seq() - Safely caps cfg_max_seq for 12 GB RTX 3080 Ti / any VRAM
+; auto_cap_max_seq() - Smart dynamic max_seq budget for 12 GB RTX 3080 Ti / 24 GB RTX 3090
+; Supports native GGUF v2/v3 & ASMBIN v2, FP16/FP32 KV-cache, and standalone --sim-vram-mb.
 auto_cap_max_seq:
     push    rbx
-    cmp     qword [rel cfg_max_seq_set], 0
-    jne     .done                       ; honor explicit --max-seq
-    mov     rdi, [rel cfg_model]
-    call    check_asmbin_file
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    ; 1. Resolve effective VRAM budget (honor --sim-vram-mb in standalone mode only)
+    mov     rax, [rel g_gpu_vram_mib]
+    cmp     qword [rel g_is_pid1], 0
+    jne     .no_sim
+    mov     rcx, [rel cfg_sim_vram_mb]
+    test    rcx, rcx
+    jz      .no_sim
+    mov     rax, rcx
+    mov     [rel g_eff_vram_mib], rax
+    call    log_ts
+    lea     rdi, [rel msg_sim_vram]
+    call    con_cstr
+    mov     rdi, [rel g_eff_vram_mib]
+    call    con_u64
+    lea     rdi, [rel msg_sim_vram2]
+    call    con_cstr
+    mov     rdi, [rel g_gpu_vram_mib]
+    call    con_u64
+    lea     rdi, [rel msg_sim_vram3]
+    call    con_cstr
+    jmp     .vram_ready
+.no_sim:
     test    rax, rax
+    jnz     .store_vram
+    mov     rax, 12288                  ; conservative 12 GB assumption if NVRM query failed
+.store_vram:
+    mov     [rel g_eff_vram_mib], rax
+.vram_ready:
+
+    ; 2. Always pre-scan model metadata (for banner file_type & smart VRAM math)
+    mov     rdi, [rel cfg_model]
+    call    inspect_model_meta
+    test    eax, eax
     jz      .done
 
-    mov     rbx, [rel g_gpu_vram_mib]
-    test    rbx, rbx
-    jnz     .have_vram
-    mov     rbx, 12288                  ; conservative 12 GB assumption if unknown
-.have_vram:
-    ; Usable VRAM budget = (vram_mib - 1024) MiB (leaves 1 GiB headroom for GSP + fb + prefill)
-    cmp     rbx, 2048
-    jbe     .done
-    sub     rbx, 1024
+    ; Honor explicit --max-seq if user passed it
+    cmp     qword [rel cfg_max_seq_set], 0
+    jne     .done
+
+    ; Compute kv_per_tok = 2 * n_layers * n_kv_heads * head_dim * (kv_fp16 ? 2 : 4)
+    mov     rax, [rel g_meta_n_layers]
+    imul    rax, [rel g_meta_n_kv_heads]
+    imul    rax, [rel g_meta_head_dim]
+    test    rax, rax
+    jz      .done
+    cmp     dword [rel kv_fp16], 0
+    jne     .kv_half
+    shl     rax, 3                      ; * 8 (K+V * f32)
+    jmp     .kv_ready
+.kv_half:
+    shl     rax, 2                      ; * 4 (K+V * f16)
+.kv_ready:
+    mov     r12, rax                    ; r12 = kv_per_tok
+
+    ; usable_vram = (eff_vram_mib - VRAM_SAFETY_MIB) << 20
+    mov     rbx, [rel g_eff_vram_mib]
+    cmp     rbx, (VRAM_SAFETY_MIB + 512)
+    jbe     .cap_min
+    sub     rbx, VRAM_SAFETY_MIB
     shl     rbx, 20                     ; usable bytes
 
-    ; Subtract weights_bytes = file_size - off_embed
-    mov     rcx, rax
-    sub     rcx, [rel g_hdr_buf + HDR_OFF_EMBED]
+    ; raw_avail = usable_vram - model_weights_bytes
+    mov     rcx, [rel g_meta_weights]
     cmp     rbx, rcx
     jbe     .cap_min
-    sub     rbx, rcx                    ; bytes left for KV cache
+    sub     rbx, rcx                    ; rbx = raw_avail bytes
 
-    ; kv_per_tok = 2 * n_layers * n_kv_heads * head_dim * 4
-    mov     eax, [rel g_hdr_buf + HDR_N_LAYERS]
-    mov     ecx, [rel g_hdr_buf + HDR_N_KV_HEADS]
-    imul    rax, rcx
-    mov     ecx, [rel g_hdr_buf + HDR_HEAD_DIM]
-    imul    rax, rcx
-    shl     rax, 3                      ; * 8 (2 for K+V, 4 for f32)
-    test    rax, rax
-    jz      .done
-
-    mov     rcx, rax
+    ; hard_max = raw_avail / kv_per_tok -> r13
     mov     rax, rbx
     xor     edx, edx
-    div     rcx                         ; rax = max_fit_seq
-    cmp     rax, 512
-    jae     .chk_cur
+    div     r12
+    mov     r13, rax
+
+    ; Target 25% of remaining free VRAM for KV-cache (leaves generous headroom & hits 16K/8K/4K tiers)
+    mov     rax, rbx
+    shr     rax, 2
+    xor     edx, edx
+    div     r12
+    mov     r14, rax                    ; budget_toks
+    cmp     r14, 1024
+    jae     .budget_ok
+    ; On very tight VRAM, allow up to 50% of remaining free VRAM so context stays usable
+    mov     rax, rbx
+    shr     rax, 1
+    xor     edx, edx
+    div     r12
+    mov     r14, rax
+.budget_ok:
+    mov     rax, r14
+    cmp     rax, r13
+    jbe     .cand_ok
+    mov     rax, r13
+.cand_ok:
+    ; Cap to DEFAULT_MAX_SEQ_CAP (16384) and model context_length
+    cmp     rax, DEFAULT_MAX_SEQ_CAP
+    jbe     .cap_ctx
+    mov     rax, DEFAULT_MAX_SEQ_CAP
+.cap_ctx:
+    mov     rcx, [rel g_meta_ctx_len]
+    test    rcx, rcx
+    jz      .pow2_tier
+    cmp     rax, rcx
+    jbe     .pow2_tier
+    mov     rax, rcx
+
+.pow2_tier:
+    cmp     rax, 16384
+    jae     .t_16k
+    cmp     rax, 8192
+    jae     .t_8k
+    cmp     rax, 4096
+    jae     .t_4k
+    cmp     rax, 2048
+    jae     .t_2k
+    cmp     rax, 1024
+    jae     .t_1k
+    cmp     r13, 512
+    jae     .cap_min
+    mov     rax, r13
+    and     rax, -64
+    cmp     rax, 256
+    jae     .store_seq
+    mov     eax, 256
+    jmp     .store_seq
+.t_16k:
+    mov     eax, 16384
+    jmp     .store_seq
+.t_8k:
+    mov     eax, 8192
+    jmp     .store_seq
+.t_4k:
+    mov     eax, 4096
+    jmp     .store_seq
+.t_2k:
+    mov     eax, 2048
+    jmp     .store_seq
+.t_1k:
+    mov     eax, 1024
+    jmp     .store_seq
 .cap_min:
     mov     eax, 512
-.chk_cur:
-    cmp     rax, [rel cfg_max_seq]
-    jae     .done
+
+.store_seq:
     mov     [rel cfg_max_seq], rax
     call    log_ts
     lea     rdi, [rel msg_cap_seq]
     call    con_cstr
     mov     rdi, [rel cfg_max_seq]
     call    con_u64
+    lea     rdi, [rel msg_cap_seq_kv]
+    call    con_cstr
+    cmp     dword [rel kv_fp16], 0
+    jne     .log_f16
+    lea     rdi, [rel str_kv_fp32_lbl]
+    jmp     .log_kv
+.log_f16:
+    lea     rdi, [rel str_kv_fp16_lbl]
+.log_kv:
+    call    con_cstr
+    lea     rdi, [rel msg_cap_seq_vram]
+    call    con_cstr
+    mov     rdi, [rel g_eff_vram_mib]
+    call    con_u64
+    lea     rdi, [rel msg_cap_seq_wt]
+    call    con_cstr
+    mov     rdi, [rel g_meta_weights]
+    shr     rdi, 20
+    call    con_u64
     lea     rdi, [rel msg_cap_seq2]
     call    con_cstr
+
 .done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 
@@ -2720,13 +3866,24 @@ cmd_do_stats:
     lea     rdi, [rel msg_stats_hdr]
     call    con_cstr
 
-    ; GPU line
+    ; GPU line (Name [PCI BDF] | VRAM | GSP)
     lea     rdi, [rel msg_stats_gpu]
     call    con_cstr
     lea     rdi, [rel g_gpu_name_buf]
     call    con_cstr
+    cmp     byte [rel g_gpu_bus_buf], 0
+    je      .st_no_bdf
+    lea     rdi, [rel msg_rdy_lbr]
+    call    con_cstr
+    lea     rdi, [rel g_gpu_bus_buf]
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_rbr]
+    call    con_cstr
+    jmp     .st_vram
+.st_no_bdf:
     lea     rdi, [rel msg_gpu_vram]
     call    con_cstr
+.st_vram:
     mov     rdi, [rel g_gpu_vram_mib]
     call    con_u64
     lea     rdi, [rel msg_gpu_mib]
@@ -2736,15 +3893,61 @@ cmd_do_stats:
     lea     rdi, [rel msg_nl]
     call    con_cstr
 
+    ; Model line (filename, format, dims)
+    lea     rdi, [rel msg_stats_mod]
+    call    con_cstr
+    mov     rdi, [rel cfg_model]
+    call    str_basename
+    mov     rdi, rax
+    call    con_cstr
+    lea     rdi, [rel msg_model_mib1]
+    call    con_cstr
+    call    get_model_fmt_cstr
+    mov     rdi, rax
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_comma]
+    call    con_cstr
+    mov     rdi, [rel g_model_size]
+    shr     rdi, 20
+    call    con_u64
+    lea     rdi, [rel msg_rdy_rp_pipe]
+    call    con_cstr
+    lea     rbx, [rel g_ctx]
+    mov     rdi, [rbx + CTX_N_LAYERS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_L]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_DIM]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_d]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_N_HEADS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_q]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_N_KV_HEADS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_kv_nl]
+    call    con_cstr
+
     ; KV-cache line
     lea     rdi, [rel msg_stats_kv]
+    call    con_cstr
+    cmp     dword [rel kv_fp16], 0
+    jne     .st_f16
+    lea     rdi, [rel str_kv_fp32_lbl]
+    jmp     .st_kv_lbl
+.st_f16:
+    lea     rdi, [rel str_kv_fp16_lbl]
+.st_kv_lbl:
+    call    con_cstr
+    lea     rdi, [rel msg_sp]
     call    con_cstr
     mov     rdi, [rel g_kv_pos]
     call    con_u64
     lea     rdi, [rel msg_you_p2]
     call    con_cstr
-    lea     rax, [rel g_ctx]
-    mov     rdi, [rax + CTX_MAX_SEQ]
+    mov     rdi, [rbx + CTX_MAX_SEQ]
     call    con_u64
     lea     rdi, [rel msg_stats_turns]
     call    con_cstr
@@ -2784,6 +3987,261 @@ cmd_do_stats:
 
     lea     rdi, [rel msg_stats_bin]
     call    con_cstr
+    mov     rdi, [rel g_bin_size]
+    add     rdi, 1023
+    shr     rdi, 10
+    call    con_u64
+    lea     rdi, [rel msg_stats_bin_end]
+    call    con_cstr
+    pop     rbx
+    ret
+
+; cmd_do_bench() - Built-in live console benchmark (128-tok prefill + 64-tok decode)
+cmd_do_bench:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6*8 + 8 + 8 = 64 (16B aligned)
+
+    lea     rbx, [rel g_ctx]
+    cmp     qword [rbx + CTX_MAX_SEQ], (BENCH_PP_TOKS + BENCH_TG_TOKS + 4)
+    jae     .len_ok
+    lea     rdi, [rel msg_bench_short]
+    call    con_cstr
+    jmp     .done
+
+.len_ok:
+    lea     rdi, [rel msg_bench_hdr]
+    call    con_cstr
+    cmp     dword [rel kv_fp16], 0
+    jne     .b_f16
+    lea     rdi, [rel str_kv_fp32_lbl]
+    jmp     .b_hdr2
+.b_f16:
+    lea     rdi, [rel str_kv_fp16_lbl]
+.b_hdr2:
+    call    con_cstr
+    lea     rdi, [rel msg_bench_hdr2]
+    call    con_cstr
+
+    ; Quick 1-token warmup (overwritten by pos=0 prefill below)
+    mov     edi, 100
+    xor     esi, esi
+    mov     edx, 1
+    call    gpu_forward
+
+    ; Fill 128 valid token IDs in CTX_BUF_PROMPT
+    mov     rbp, [rbx + CTX_BUF_PROMPT]
+    xor     ecx, ecx
+.fill_lp:
+    cmp     rcx, BENCH_PP_TOKS
+    jae     .run_pp
+    lea     eax, [ecx + 100]
+    and     eax, 0x3fff
+    cmp     rax, [rbx + CTX_VOCAB_SIZE]
+    jb      .store_id
+    xor     edx, edx
+    div     qword [rbx + CTX_VOCAB_SIZE]
+    mov     eax, edx
+.store_id:
+    mov     [rbp + rcx*4], eax
+    inc     rcx
+    jmp     .fill_lp
+
+.run_pp:
+    call    sys_clock_ns
+    mov     r14, rax                    ; t0
+    mov     rdi, rbp
+    mov     rsi, BENCH_PP_TOKS
+    xor     edx, edx                    ; start_pos = 0
+    mov     ecx, 1                      ; compute_logits = 1
+    call    gpu_prefill_batch
+    mov     r15d, eax                   ; first generated token
+    call    sys_clock_ns
+    sub     rax, r14
+    mov     r12, rax                    ; pp_ns
+
+    ; Run 64 decode steps ignoring EOS for exact tg64 measurement
+    call    sys_clock_ns
+    mov     r14, rax                    ; t0
+    mov     r13, BENCH_PP_TOKS
+    xor     ebp, ebp
+.dec_lp:
+    cmp     rbp, BENCH_TG_TOKS
+    jae     .dec_done
+    mov     eax, r15d
+    cmp     rax, [rbx + CTX_VOCAB_SIZE]
+    jb      .tok_ok
+    mov     r15d, 100
+.tok_ok:
+    mov     edi, r15d
+    mov     rsi, r13
+    mov     edx, 1
+    call    gpu_forward
+    mov     r15d, eax
+    inc     r13
+    inc     rbp
+    jmp     .dec_lp
+
+.dec_done:
+    call    sys_clock_ns
+    sub     rax, r14
+    mov     r13, rax                    ; dec_ns
+
+    ; Update stats and reset KV-cache cleanly
+    mov     qword [rel g_last_pref_tok], BENCH_PP_TOKS
+    mov     [rel g_last_pref_ns], r12
+    mov     qword [rel g_last_dec_tok], BENCH_TG_TOKS
+    mov     [rel g_last_dec_ns], r13
+    mov     qword [rel g_kv_pos], 0
+    mov     qword [rel g_turns], 0
+
+    lea     rdi, [rel msg_bench_pp]
+    call    con_cstr
+    mov     rdi, BENCH_PP_TOKS
+    mov     rsi, r12
+    call    print_rate_line
+
+    lea     rdi, [rel msg_bench_tg]
+    call    con_cstr
+    mov     rdi, BENCH_TG_TOKS
+    mov     rsi, r13
+    call    print_rate_line
+
+    lea     rdi, [rel msg_bench_done]
+    call    con_cstr
+
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; print_ready_banner() - Crisp ANSI colorized v2 status banner after model load
+print_ready_banner:
+    push    rbx
+    lea     rbx, [rel g_ctx]
+
+    lea     rdi, [rel msg_rdy_top]
+    call    con_cstr
+
+    ; Title + static binary size + 0 libs / 0 CUDA / PID 1 (or Standalone)
+    lea     rdi, [rel msg_rdy_title]
+    call    con_cstr
+    mov     rdi, [rel g_bin_size]
+    add     rdi, 1023
+    shr     rdi, 10
+    call    con_u64
+    lea     rdi, [rel msg_rdy_kb]
+    call    con_cstr
+    cmp     qword [rel g_is_pid1], 0
+    je      .is_std
+    lea     rdi, [rel msg_rdy_pid1]
+    jmp     .pr_mode
+.is_std:
+    lea     rdi, [rel msg_rdy_std]
+.pr_mode:
+    call    con_cstr
+
+    lea     rdi, [rel msg_rdy_sep]
+    call    con_cstr
+
+    ; GPU line: Name [PCI BDF] | VRAM MiB | GSP version
+    lea     rdi, [rel msg_rdy_gpu]
+    call    con_cstr
+    lea     rdi, [rel g_gpu_name_buf]
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_lbr]
+    call    con_cstr
+    lea     rdi, [rel g_gpu_bus_buf]
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_rbr]
+    call    con_cstr
+    mov     rdi, [rel g_gpu_vram_mib]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_vram_gsp]
+    call    con_cstr
+    lea     rdi, [rel g_gpu_fw_buf]
+    call    con_cstr
+    lea     rdi, [rel msg_nl]
+    call    con_cstr
+
+    ; Model line: filename (format, MiB) | layersL / dimd / nHeadsQ:nKVHeadsKV
+    lea     rdi, [rel msg_rdy_mod]
+    call    con_cstr
+    mov     rdi, [rel cfg_model]
+    call    str_basename
+    mov     rdi, rax
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_lp]
+    call    con_cstr
+    call    get_model_fmt_cstr
+    mov     rdi, rax
+    call    con_cstr
+    lea     rdi, [rel msg_rdy_comma]
+    call    con_cstr
+    mov     rdi, [rel g_model_size]
+    shr     rdi, 20
+    call    con_u64
+    lea     rdi, [rel msg_rdy_rp_pipe]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_N_LAYERS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_L]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_DIM]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_d]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_N_HEADS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_q]
+    call    con_cstr
+    mov     rdi, [rbx + CTX_N_KV_HEADS]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_kv_nl]
+    call    con_cstr
+
+    ; KV + QMD + load time line
+    lea     rdi, [rel msg_rdy_eng]
+    call    con_cstr
+    cmp     dword [rel kv_fp16], 0
+    jne     .b_kv16
+    lea     rdi, [rel str_kv_fp32]
+    jmp     .b_kv_pr
+.b_kv16:
+    lea     rdi, [rel str_kv_fp16]
+.b_kv_pr:
+    call    con_cstr
+    mov     rdi, [rbx + CTX_MAX_SEQ]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_qmds_sep]
+    call    con_cstr
+    lea     rax, [rel g_gmod]
+    mov     edi, [rax + GMOD_NUM_QMDS_DEC]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_qmds_mid]
+    call    con_cstr
+    lea     rax, [rel g_gmod]
+    mov     edi, [rax + GMOD_NUM_QMDS_BPL]
+    call    con_u64
+    lea     rdi, [rel msg_rdy_qmds_end]
+    call    con_cstr
+    vcvtsi2sd xmm0, xmm0, qword [rel g_load_ns]
+    vdivsd  xmm0, xmm0, [rel d_1e6]
+    call    con_f64_2dp
+    lea     rdi, [rel msg_ms_nl]
+    call    con_cstr
+
+    lea     rdi, [rel msg_rdy_bot]
+    call    con_cstr
     pop     rbx
     ret
 
@@ -2820,76 +4278,25 @@ print_rate_line:
     ret
 
 ; ----------------------------------------------------------------------------
-; Multi-Turn Incremental Qwen3 Tokenizer Builder
-; tok_build_turn(rdi = user_text, rsi = out_toks, rdx = max_toks,
-;                rcx = is_followup (kv_pos > 0), r8 = think_mode) -> rax = n_toks
+; Unified Dual-Format Prompt Encoder (GGUF BPE+Pretokenizer vs ASMBIN BPE)
+; encode_chat_prompt(rdi = text, rsi = out_toks, rdx = max_toks,
+;                    rcx = raw_mode, r8 = think_mode, r9 = is_first_turn)
+; -> rax = n_toks (>= 0), or -1 on insufficient capacity
 ; ----------------------------------------------------------------------------
-tok_build_turn:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    mov     r12, rdi                    ; user_text
-    mov     r13, rsi                    ; out_toks
-    mov     r14, rdx                    ; max_toks
-    mov     r15, rcx                    ; is_followup
-    mov     rbx, r8                     ; think_mode
-
-    xor     ecx, ecx                    ; count = 0
-    test    r15, r15
-    jz      .first_turn
-    ; Follow-up turn closes previous assistant turn first: <|im_end|> \n
-    mov     dword [r13 + 0], TOK_IM_END
-    mov     dword [r13 + 4], TOK_NL
-    mov     ecx, 2
-.first_turn:
-    ; <|im_start|> user \n
-    mov     dword [r13 + rcx*4 + 0], TOK_IM_START
-    mov     dword [r13 + rcx*4 + 4], TOK_USER
-    mov     dword [r13 + rcx*4 + 8], TOK_NL
-    add     rcx, 3
-    push    rcx                         ; save prefix token count
-
-    mov     rdi, r12
-    call    str_len
-    mov     rsi, rax                    ; byte len
-    pop     rcx
-    push    rcx
-    mov     rdi, r12
-    lea     rdx, [r13 + rcx*4]
-    mov     rax, r14
-    sub     rax, rcx
-    sub     rax, 16
-    mov     rcx, rax
-    call    tok_encode_bpe
-    pop     rcx
-    add     rcx, rax
-
-    ; Suffix: <|im_end|> \n <|im_start|> assistant \n
-    mov     dword [r13 + rcx*4 + 0],  TOK_IM_END
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL
-    mov     dword [r13 + rcx*4 + 8],  TOK_IM_START
-    mov     dword [r13 + rcx*4 + 12], TOK_ASSISTANT
-    mov     dword [r13 + rcx*4 + 16], TOK_NL
-    add     rcx, 5
-
-    ; If think_mode == 0, append empty think block: <think>\n\n</think>\n\n
-    test    rbx, rbx
-    jnz     .done
-    mov     dword [r13 + rcx*4 + 0],  TOK_THINK_START
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL2
-    mov     dword [r13 + rcx*4 + 8],  TOK_THINK_END
-    mov     dword [r13 + rcx*4 + 12], TOK_NL2
-    add     rcx, 4
-
-.done:
-    mov     rax, rcx
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
+encode_chat_prompt:
+    cmp     qword [rel gg_arch], 0
+    jne     gg_encode_prompt            ; exact GGUF pretokenizer + special tokens + BPE!
+    ; Legacy ASMBIN v2 tokenizer path
+    cmp     rdx, 32
+    jb      .overflow
+    push    rdx
+    call    tok_build_chat_prompt
+    pop     rdx
+    cmp     rax, rdx
+    ja      .overflow
+    ret
+.overflow:
+    mov     rax, -1
     ret
 
 ; ----------------------------------------------------------------------------
@@ -2903,21 +4310,37 @@ try_init_gpu_engine:
 
     mov     qword [rel g_gpu_ready], 0
 
-    ; Ensure model exists
+    ; Ensure model exists and header magic is valid (GGUF v2/v3 or ASMBIN v2)
     cmp     qword [rel cfg_model], 0
-    jne     .have_model_path
+    jne     .verify_explicit_model
     call    discover_model
     test    rax, rax
     jz      .fail
-.have_model_path:
+    jmp     .have_model_path
 
-    ; Probe GPU presence & exact VRAM (12 GB RTX 3080 Ti vs 24 GB RTX 3090)
+.verify_explicit_model:
+    mov     rdi, [rel cfg_model]
+    call    check_model_file
+    test    rax, rax
+    jnz     .explicit_ok
+    call    log_ts
+    lea     rdi, [rel msg_model_bad]
+    call    con_cstr
+    jmp     .fail
+.explicit_ok:
+    mov     [rel g_model_size], rax
+    mov     [rel g_model_fmt], rdx
+    mov     ecx, [rel g_hdr_buf + 4]
+    mov     [rel g_model_ver], rcx
+
+.have_model_path:
+    ; Probe PCI-ordered GPU presence & exact VRAM (12 GB RTX 3080 Ti vs 24 GB RTX 3090)
     mov     edi, [rel cfg_gpu_idx]
     call    probe_gpu_vram
     test    rax, rax
     js      .no_gpu_found
 
-    ; Auto-cap max_seq safely for detected VRAM
+    ; Smart dynamic max_seq budget for detected (or simulated) VRAM & FP16/FP32 KV-cache
     call    auto_cap_max_seq
 
     ; Load model weights into GDDR6X VRAM + bake SM86 QMD graphs
@@ -2957,56 +4380,13 @@ try_init_gpu_engine:
     call    sys_clock_ns
     sub     rax, r12
     mov     r13, rax                    ; load_ns
+    mov     [rel g_load_ns], r13
     mov     qword [rel g_gpu_ready], 1
     mov     qword [rel g_kv_pos], 0
     mov     qword [rel g_turns], 0
 
-    ; Print GPU details (Name, VRAM, GSP firmware, BAR1)
-    call    log_ts
-    lea     rdi, [rel msg_gpu_info]
-    call    con_cstr
-    mov     rdi, [rel cfg_gpu_idx]
-    call    con_u64
-    lea     rdi, [rel msg_gpu_colon]
-    call    con_cstr
-    lea     rdi, [rel g_gpu_name_buf]
-    call    con_cstr
-    lea     rdi, [rel msg_gpu_vram]
-    call    con_cstr
-    mov     rdi, [rel g_gpu_vram_mib]
-    call    con_u64
-    lea     rdi, [rel msg_gpu_mib]
-    call    con_cstr
-    lea     rdi, [rel g_gpu_fw_buf]
-    call    con_cstr
-    lea     rdi, [rel msg_gpu_bar1]
-    call    con_cstr
-    lea     rax, [rel g_gpu]
-    mov     rdi, [rax + GPU_FB_SIZE]
-    shr     rdi, 20
-    call    con_u64
-    lea     rdi, [rel msg_mib_nl]
-    call    con_cstr
-
-    ; Print QMD graph + load timing
-    call    log_ts
-    lea     rdi, [rel msg_load_ok]
-    call    con_cstr
-    lea     rax, [rel g_gmod]
-    mov     edi, [rax + GMOD_NUM_QMDS_DEC]
-    call    con_u64
-    lea     rdi, [rel msg_load_qmds]
-    call    con_cstr
-    lea     rax, [rel g_gmod]
-    mov     edi, [rax + GMOD_NUM_QMDS_BPL]
-    call    con_u64
-    lea     rdi, [rel msg_load_bpq]
-    call    con_cstr
-    vcvtsi2sd xmm0, xmm0, r13
-    vdivsd  xmm0, xmm0, [rel d_1e6]
-    call    con_f64_2dp
-    lea     rdi, [rel msg_ms_end]
-    call    con_cstr
+    ; Print crisp ANSI v2 system card
+    call    print_ready_banner
 
     mov     eax, 1
     pop     r13
@@ -3022,7 +4402,7 @@ try_init_gpu_engine:
     ret
 
 ; ----------------------------------------------------------------------------
-; Interactive Multi-Turn Chat Loop (Persistent KV-Cache!)
+; Interactive Multi-Turn Chat Loop (Persistent FP16/FP32 KV-Cache!)
 ; ----------------------------------------------------------------------------
 run_interactive_chat:
     push    rbx
@@ -3031,6 +4411,7 @@ run_interactive_chat:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 24                     ; 6*8 + 24 + 8 = 80 (16B aligned); [rsp+0] = turn_limit
 
     cmp     qword [rel g_is_pid1], 0
     je      .show_cli_help
@@ -3078,6 +4459,15 @@ run_interactive_chat:
     jne     .do_turn
 
     lea     rdi, [rel g_input_buf]
+    lea     rsi, [rel cmd_bench]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_c_clear
+    call    cmd_do_bench
+    jmp     .chat_lp
+
+.chk_c_clear:
+    lea     rdi, [rel g_input_buf]
     lea     rsi, [rel cmd_clear]
     call    str_eq
     test    eax, eax
@@ -3088,6 +4478,7 @@ run_interactive_chat:
     je      .cl_msg
     lea     rdi, [rel ansi_clear]
     call    con_cstr
+    call    print_ready_banner
 .cl_msg:
     lea     rdi, [rel msg_cleared]
     call    con_cstr
@@ -3217,20 +4608,43 @@ run_interactive_chat:
 ; --- Execute Multi-Turn Inference with Persistent KV-Cache ---
 .do_turn:
     lea     rbx, [rel g_ctx]
+    ; Reserve 3 slots (2 for llama) for last-token KV sync + closing <|im_end|> + \n
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    mov     edx, 3
+    cmp     qword [rel gg_arch], 1
+    jne     .tl_sub
+    mov     edx, 2
+.tl_sub:
+    sub     rax, rdx
+    jc      .ctx_full
+    mov     [rsp + 0], rax              ; turn_limit
+
+    ; Remaining prompt token budget = turn_limit - kv_pos
+    sub     rax, [rel g_kv_pos]
+    jbe     .ctx_full
+    cmp     rax, 32
+    jb      .ctx_full
+
+    ; Unified GGUF / ASMBIN ChatML encoder
     lea     rdi, [rel g_input_buf]
     mov     rsi, [rbx + CTX_BUF_PROMPT]
-    mov     rdx, MAX_PROMPT_TOKENS
-    mov     rcx, [rel g_kv_pos]         ; is_followup = (kv_pos != 0)
+    mov     rdx, rax                    ; remaining capacity (<= CTX_MAX_SEQ)
+    xor     ecx, ecx                    ; raw = 0
     mov     r8,  [rel cfg_think]
-    call    tok_build_turn
+    xor     r9d, r9d
+    cmp     qword [rel g_kv_pos], 0
+    sete    r9b                         ; is_first_turn = (kv_pos == 0)
+    call    encode_chat_prompt
+    test    rax, rax
+    jle     .ctx_full
     mov     r12, rax                    ; r12 = n_new_tokens
 
-    ; Check remaining KV-cache room
+    ; Verify room for prompt + at least 1 generated token
     mov     rax, [rel g_kv_pos]
     add     rax, r12
-    add     rax, 16
-    cmp     rax, [rbx + CTX_MAX_SEQ]
+    cmp     rax, [rsp + 0]
     jb      .kv_room_ok
+.ctx_full:
     lea     rdi, [rel msg_ctx_full]
     call    con_cstr
     jmp     .chat_lp
@@ -3241,7 +4655,7 @@ run_interactive_chat:
     mov     r14, rax                    ; t_pref_0
 
     mov     rdi, [rbx + CTX_BUF_PROMPT]
-    mov     rsi, r12                    ; n_new_tokens (>= 12)
+    mov     rsi, r12                    ; n_new_tokens
     mov     rdx, [rel g_kv_pos]         ; start_pos = persistent kv_pos!
     mov     ecx, 1                      ; compute_logits = 1
     call    gpu_prefill_batch
@@ -3267,9 +4681,15 @@ run_interactive_chat:
 .dec_lp:
     cmp     rbp, [rel cfg_max_gen]
     jae     .dec_done
-    cmp     r13, [rbx + CTX_MAX_SEQ]
+    cmp     r13, [rsp + 0]
     jae     .dec_done
 
+    ; Check GGUF im_end / Llama eot_id + model EOS tokens
+    cmp     qword [rel gg_arch], 0
+    je      .dec_ctx_eos
+    cmp     r15d, [rel gg_im_end]
+    je      .hit_eos
+.dec_ctx_eos:
     cmp     r15, [rbx + CTX_EOS_1]
     je      .hit_eos
     cmp     r15, [rbx + CTX_EOS_2]
@@ -3281,10 +4701,10 @@ run_interactive_chat:
 
     cmp     rbp, [rel cfg_max_gen]
     jae     .dec_done
-    cmp     r13, [rbx + CTX_MAX_SEQ]
+    cmp     r13, [rsp + 0]
     jae     .dec_done
 
-    ; Single BAR0 doorbell -> 145 chained SM86 SASS kernels
+    ; Single BAR0 doorbell -> chained SM86 SASS decode graph
     mov     edi, r15d
     mov     rsi, r13
     mov     edx, 1
@@ -3301,10 +4721,9 @@ run_interactive_chat:
     sub     rax, r14                    ; rax = dec_ns
     mov     r14, rax
 
-    ; If we stopped due to max_gen cap (not EOS), feed the last emitted token into KV cache
-    ; so Turn N+1 sees the complete assistant reply with zero missing token!
+    ; Sync trailing token + close assistant turn in KV-cache (exact parity with 07-gpu-sass!)
     test    r12d, r12d
-    jnz     .kv_synced
+    jnz     .close_turn_eos
     test    rbp, rbp
     jz      .kv_synced
     cmp     r13, [rbx + CTX_MAX_SEQ]
@@ -3314,12 +4733,46 @@ run_interactive_chat:
     xor     edx, edx                    ; compute_logits = 0
     call    gpu_forward
     inc     r13
+
+.close_turn_eos:
+    cmp     r13, [rbx + CTX_MAX_SEQ]
+    jae     .kv_synced
+    mov     edi, TOK_IM_END
+    cmp     qword [rel gg_arch], 0
+    je      .feed_end
+    mov     edi, [rel gg_im_end]
+    test    edi, edi
+    jns     .feed_end
+    mov     edi, [rbx + CTX_EOS_1]
+.feed_end:
+    mov     rsi, r13
+    xor     edx, edx
+    call    gpu_forward
+    inc     r13
+
+    cmp     qword [rel gg_arch], 1      ; Llama uses <|eot_id|> without extra \n
+    je      .kv_synced
+    cmp     r13, [rbx + CTX_MAX_SEQ]
+    jae     .kv_synced
+    mov     edi, TOK_NL
+    cmp     qword [rel gg_arch], 0
+    je      .feed_nl
+    mov     edi, [rel gg_newline]
+.feed_nl:
+    mov     rsi, r13
+    xor     edx, edx
+    call    gpu_forward
+    inc     r13
+
 .kv_synced:
     mov     [rel g_kv_pos], r13
     inc     qword [rel g_turns]
 
-    ; Record decode steps = max(0, n_gen - 1)
+    ; Exact decode step count: rbp if EOS ended the loop (last emitted tok ran forward),
+    ; else max(0, rbp - 1) when max_gen/limit stopped before the final forward.
     mov     rax, rbp
+    test    r12d, r12d
+    jnz     .dec_save
     cmp     rax, 1
     jbe     .dec_z
     dec     rax
@@ -3332,7 +4785,8 @@ run_interactive_chat:
     add     [rel g_total_dec_tok], rax
     add     [rel g_total_dec_ns], r14
 
-    ; Print compact 1-line perf footer
+    ; Print clean muted dim status line:
+    ; [prefill: X tok @ Y tok/s | decode: A tok @ B tok/s | kv: pos/max]
     lea     rdi, [rel msg_footer_pp]
     call    con_cstr
     mov     rdi, [rel g_last_pref_tok]
@@ -3342,7 +4796,7 @@ run_interactive_chat:
     mov     rax, [rel g_last_pref_ns]
     test    rax, rax
     jz      .pp_z
-    vcvtsi2sd xmm0, xmm0, [rel g_last_pref_tok]
+    vcvtsi2sd xmm0, xmm0, qword [rel g_last_pref_tok]
     vmulsd  xmm0, xmm0, [rel d_1e9]
     vcvtsi2sd xmm1, xmm1, rax
     vdivsd  xmm0, xmm0, xmm1
@@ -3361,7 +4815,7 @@ run_interactive_chat:
     mov     rax, [rel g_last_dec_ns]
     test    rax, rax
     jz      .dc_z
-    vcvtsi2sd xmm0, xmm0, [rel g_last_dec_tok]
+    vcvtsi2sd xmm0, xmm0, qword [rel g_last_dec_tok]
     vmulsd  xmm0, xmm0, [rel d_1e9]
     vcvtsi2sd xmm1, xmm1, rax
     vdivsd  xmm0, xmm0, xmm1
@@ -3384,6 +4838,7 @@ run_interactive_chat:
     jmp     .chat_lp
 
 .chat_eof:
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -3512,6 +4967,7 @@ run_oneshot_mode:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 24                     ; 16B aligned: [rsp+0]=pref_ns, [rsp+8]=dec_ns, [rsp+16]=hit_eos
 
     lea     rbx, [rel g_ctx]
     mov     r12, [rel cfg_bench_pp]
@@ -3528,6 +4984,12 @@ run_oneshot_mode:
     jae     .os_ready
     lea     eax, [ecx + 100]
     and     eax, 0x3fff
+    cmp     rax, [rbx + CTX_VOCAB_SIZE]
+    jb      .os_bp_store
+    xor     edx, edx
+    div     qword [rbx + CTX_VOCAB_SIZE]
+    mov     eax, edx
+.os_bp_store:
     mov     [rbp + rcx*4], eax
     inc     rcx
     jmp     .os_bp_lp
@@ -3535,10 +4997,13 @@ run_oneshot_mode:
 .os_tok:
     mov     rdi, [rel cfg_prompt]
     mov     rsi, [rbx + CTX_BUF_PROMPT]
-    mov     rdx, MAX_PROMPT_TOKENS
+    mov     rdx, [rbx + CTX_MAX_SEQ]
     mov     rcx, [rel cfg_raw]
     mov     r8,  [rel cfg_think]
-    call    tok_build_chat_prompt
+    mov     r9d, 1                      ; first turn (adds BOS if GGUF requires it)
+    call    encode_chat_prompt
+    test    rax, rax
+    jle     .os_done
     mov     r12, rax
 
 .os_ready:
@@ -3597,7 +5062,8 @@ run_oneshot_mode:
 .os_pref_done:
     call    sys_clock_ns
     sub     rax, r14
-    push    rax                         ; [rsp] = pref_ns
+    mov     [rsp + 0], rax              ; pref_ns
+    mov     qword [rsp + 16], 0         ; hit_eos = 0
 
     call    sys_clock_ns
     mov     r14, rax
@@ -3607,10 +5073,15 @@ run_oneshot_mode:
     jae     .os_dec_done
     cmp     r13, [rbx + CTX_MAX_SEQ]
     jae     .os_dec_done
+    cmp     qword [rel gg_arch], 0
+    je      .os_ctx_eos
+    cmp     r15d, [rel gg_im_end]
+    je      .os_hit_eos
+.os_ctx_eos:
     cmp     r15, [rbx + CTX_EOS_1]
-    je      .os_dec_done
+    je      .os_hit_eos
     cmp     r15, [rbx + CTX_EOS_2]
-    je      .os_dec_done
+    je      .os_hit_eos
 
     mov     rax, [rbx + CTX_BUF_GEN]
     mov     [rax + rbp*4], r15d
@@ -3631,11 +5102,13 @@ run_oneshot_mode:
     inc     r13
     jmp     .os_dec_lp
 
+.os_hit_eos:
+    mov     qword [rsp + 16], 1
+
 .os_dec_done:
     call    sys_clock_ns
     sub     rax, r14
-    pop     r14                         ; pref_ns
-    push    rax                         ; dec_ns
+    mov     [rsp + 8], rax              ; dec_ns
 
     cmp     qword [rel cfg_print_toks], 0
     je      .os_stats
@@ -3659,14 +5132,15 @@ run_oneshot_mode:
     call    con_cstr
 
 .os_stats:
-    pop     r15                         ; dec_ns
     lea     rdi, [rel msg_os_stats1]
     call    con_cstr
     mov     rdi, r12
-    mov     rsi, r14
+    mov     rsi, [rsp + 0]
     call    print_rate_line
 
     mov     rax, rbp
+    cmp     qword [rsp + 16], 0
+    jne     .os_dpr
     cmp     rax, 1
     jbe     .os_dz
     dec     rax
@@ -3674,14 +5148,15 @@ run_oneshot_mode:
 .os_dz:
     xor     eax, eax
 .os_dpr:
-    push    rax
+    mov     r13, rax
     lea     rdi, [rel msg_os_dec_hdr]
     call    con_cstr
-    pop     rdi
-    mov     rsi, r15
+    mov     rdi, r13
+    mov     rsi, [rsp + 8]
     call    print_rate_line
 
 .os_done:
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -3698,14 +5173,16 @@ _start:
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; strict 16-byte stack alignment
 
-    ; Initialize runtime globals
+    ; Initialize runtime globals (FP16 KV-cache enabled by default for 12 GB RTX 3080 Ti!)
     mov     qword [rel g_serial_fd], -1
+    mov     dword [rel kv_fp16], 1
     mov     qword [rel cfg_model], 0
     mov     qword [rel cfg_prompt], 0
     mov     qword [rel cfg_max_gen], 512
     mov     qword [rel cfg_gpu_idx], 0
-    mov     qword [rel cfg_max_seq], 4096
+    mov     qword [rel cfg_max_seq], DEFAULT_MAX_SEQ_CAP
     mov     qword [rel cfg_max_seq_set], 0
+    mov     qword [rel cfg_sim_vram_mb], 0
     mov     qword [rel cfg_raw], 0
     mov     qword [rel cfg_think], 0
     mov     qword [rel cfg_print_toks], 0
@@ -3760,6 +5237,24 @@ _start:
     call    str_eq
     test    eax, eax
     jnz     .set_maxseq
+
+    mov     rdi, r14
+    lea     rsi, [rel opt_kv_fp16]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_kv_fp16
+
+    mov     rdi, r14
+    lea     rsi, [rel opt_kv_fp32]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_kv_fp32
+
+    mov     rdi, r14
+    lea     rsi, [rel opt_sim_vram]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_sim_vram
 
     mov     rdi, r14
     lea     rsi, [rel opt_raw]
@@ -3850,6 +5345,23 @@ _start:
     mov     qword [rel cfg_max_seq_set], 1
     inc     rbx
     jmp     .arg_lp
+.set_kv_fp16:
+    mov     dword [rel kv_fp16], 1
+    inc     rbx
+    jmp     .arg_lp
+.set_kv_fp32:
+    mov     dword [rel kv_fp16], 0
+    inc     rbx
+    jmp     .arg_lp
+.set_sim_vram:
+    inc     rbx
+    cmp     rbx, r12
+    jae     .show_usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel cfg_sim_vram_mb], rax
+    inc     rbx
+    jmp     .arg_lp
 .set_raw:
     mov     qword [rel cfg_raw], 1
     inc     rbx
@@ -3911,6 +5423,8 @@ _start:
     mov     eax, SYS_mkdirat
     syscall
 
+    call    query_self_binary_size
+
     ; 2. Open & configure console (monitor + USB keyboard + optional serial mirror)
     call    setup_console
     call    parse_proc_cmdline
@@ -3930,6 +5444,10 @@ _start:
     lea     rdi, [rel g_utsname + UTSNAME_RELEASE]
     call    con_cstr
     lea     rdi, [rel msg_pid1_mode]
+    call    con_cstr
+    mov     rdi, [rel g_bin_size]
+    call    con_u64
+    lea     rdi, [rel msg_pid1_bytes]
     call    con_cstr
 
     call    log_ts
@@ -3959,7 +5477,7 @@ _start:
     ; 5. Create / verify NVIDIA device nodes
     call    setup_nvidia_devnodes
 
-    ; 6. Auto-discover model.asmbin + initialize GPU engine
+    ; 6. Auto-discover .gguf / .asmbin model + initialize GPU engine
     call    try_init_gpu_engine
     test    eax, eax
     jz      .pid1_diag
@@ -3971,11 +5489,13 @@ _start:
     jmp     .pid1_diag
 
     ; ========================================================================
-    ; STANDALONE LINUX CLI ENTRY (for rig GPU 3 testing & benchmarks)
+    ; STANDALONE LINUX CLI ENTRY (for rig GPU 2 testing & benchmarks)
     ; ========================================================================
 .standalone_entry:
     cmp     qword [rel cfg_model], 0
     je      .show_usage
+
+    call    query_self_binary_size
 
     lea     rdi, [rel msg_banner_cli]
     call    con_cstr

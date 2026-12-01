@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-# build_iso.sh - Reproducible Hybrid UEFI + USB Bootable ISO Builder
-#                for asm-llm GPU OS (Zero-Userspace Pure NASM PID 1)
+# build_iso.sh - Reproducible Hybrid UEFI + USB Bootable ISO Builder (v2)
+#                for asm-llm GPU OS v2 (Zero-Userspace Pure NASM PID 1)
+#
+# Supports native GGUF v2/v3 (.gguf) and legacy ASMBIN v2 (.asmbin), including
+# >4 GiB models (e.g. Qwen3-4B / Qwen3-8B Q8_0) via ISO9660 Level-3 zero-copy
+# graft points, plus optional multi-model USB images via repeated --model.
 #
 # Resolves exact kernel module dependencies via modinfo (zero hardcoded kernel
 # or driver versions), bundles matched NVIDIA GSP firmware, verifies zero
@@ -15,8 +19,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KVER="$(uname -r)"
 KERNEL_PATH=""
 BINARY_PATH="${SCRIPT_DIR}/build/asm-llm-gpu-os"
-MODEL_PATH=""
-OUT_ISO="${SCRIPT_DIR}/out/asm-llm-gpu-os.iso"
+MODEL_PATHS=()
+MODEL_FMTS=()
+MODEL_VERS=()
+MODEL_SIZES=()
+OUT_ISO="${SCRIPT_DIR}/out/asm-llm-gpu-os-v2.iso"
 STAGING_DIR="${SCRIPT_DIR}/staging"
 EMBED_MODEL=0
 INCLUDE_FBDEV_MODS=1
@@ -25,13 +32,14 @@ KEEP_STAGING=0
 usage() {
     cat <<EOF
 Usage: $0 [options]
-  --model <path>        Path to .asmbin v2 model file (recommended)
+  --model <path>        Path to .gguf (v2/v3) or .asmbin (v2) model file
+                        (may be repeated for a multi-model boot menu USB)
   --output <path.iso>   Output hybrid UEFI ISO path (default: ${OUT_ISO})
   --binary <path>       Static pure-NASM PID 1 ELF (default: ${BINARY_PATH})
   --kernel <path>       Linux kernel bzImage (default: /boot/vmlinuz-\${KVER})
   --kver <version>      Target kernel version for modinfo (default: ${KVER})
   --staging <dir>       Working staging directory (default: ${STAGING_DIR})
-  --embed-model         Embed model.asmbin inside initramfs instead of ISO root
+  --embed-model         Embed single <=1 GiB model inside initramfs instead of ISO root
   --no-fbdev-mods       Skip optional nvidia-modeset/nvidia-drm KMS fbdev modules
   --keep-staging        Preserve staging directory after build
   -h, --help            Show this help
@@ -40,7 +48,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --model)          MODEL_PATH="$2"; shift 2 ;;
+        --model)          MODEL_PATHS+=("$2"); shift 2 ;;
         --output)         OUT_ISO="$2"; shift 2 ;;
         --binary)         BINARY_PATH="$2"; shift 2 ;;
         --kernel)         KERNEL_PATH="$2"; shift 2 ;;
@@ -59,7 +67,7 @@ if [[ -z "${KERNEL_PATH}" ]]; then
 fi
 
 # Check required host tools
-for tool in modinfo cpio xorriso grub-mkstandalone mkfs.vfat mmd mcopy readelf stat; do
+for tool in modinfo cpio xorriso grub-mkstandalone mkfs.vfat mmd mcopy readelf stat od; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "[ERROR] Required tool not found: ${tool}" >&2
         exit 1
@@ -78,15 +86,61 @@ if readelf -l "${BINARY_PATH}" | grep -q "INTERP"; then
     exit 1
 fi
 
-if [[ -n "${MODEL_PATH}" ]]; then
-    if [[ ! -f "${MODEL_PATH}" ]]; then
-        echo "[ERROR] Model file not found: ${MODEL_PATH}" >&2
+# Validate each supplied model file via binary magic + header version
+detect_model_format() {
+    local path="$1"
+    if [[ ! -f "${path}" ]]; then
+        echo "[ERROR] Model file not found: ${path}" >&2
         exit 1
     fi
-    # Verify ASML magic bytes (0x4C4D5341 = "ASML")
-    MAGIC="$(head -c 4 "${MODEL_PATH}" | tr -dc 'A-Z')"
-    if [[ "${MAGIC}" != "ASML" ]]; then
-        echo "[ERROR] ${MODEL_PATH} does not have ASML .asmbin header magic!" >&2
+    local sz
+    sz="$(stat -c %s "${path}")"
+    if [[ "${sz}" -lt 24 ]]; then
+        echo "[ERROR] Model file too small (${sz} bytes): ${path}" >&2
+        exit 1
+    fi
+    local hdr
+    hdr="$(od -An -tx4 -N8 -v "${path}" | tr -s ' ' | sed 's/^ //')"
+    local magic_hex ver_hex
+    magic_hex="$(echo "${hdr}" | awk '{print $1}')"
+    ver_hex="$(echo "${hdr}" | awk '{print $2}')"
+    local ver_dec="$((16#${ver_hex}))"
+
+    if [[ "${magic_hex}" == "46554747" ]]; then
+        if [[ "${ver_dec}" -ne 2 && "${ver_dec}" -ne 3 ]]; then
+            echo "[ERROR] Unsupported GGUF version ${ver_dec} in ${path} (expected v2 or v3)" >&2
+            exit 1
+        fi
+        MODEL_FMTS+=("gguf")
+        MODEL_VERS+=("${ver_dec}")
+        MODEL_SIZES+=("${sz}")
+    elif [[ "${magic_hex}" == "4c4d5341" ]]; then
+        if [[ "${ver_dec}" -ne 2 ]]; then
+            echo "[ERROR] Unsupported ASMBIN version ${ver_dec} in ${path} (expected v2)" >&2
+            exit 1
+        fi
+        MODEL_FMTS+=("asmbin")
+        MODEL_VERS+=("${ver_dec}")
+        MODEL_SIZES+=("${sz}")
+    else
+        echo "[ERROR] ${path} has unrecognized magic 0x${magic_hex} (expected GGUF or ASML)!" >&2
+        exit 1
+    fi
+}
+
+for mp in "${MODEL_PATHS[@]}"; do
+    detect_model_format "${mp}"
+done
+
+NUM_MODELS="${#MODEL_PATHS[@]}"
+if [[ "${EMBED_MODEL}" -eq 1 ]]; then
+    if [[ "${NUM_MODELS}" -gt 1 ]]; then
+        echo "[ERROR] --embed-model supports only 1 model; omit it for multi-model ISO9660 Level-3." >&2
+        exit 1
+    fi
+    if [[ "${NUM_MODELS}" -eq 1 && "${MODEL_SIZES[0]}" -gt 1073741824 ]]; then
+        echo "[ERROR] --embed-model is restricted to <=1 GiB models to avoid UEFI initramfs OOM." >&2
+        echo "        Omit --embed-model to place >1 GiB models on ISO9660 Level-3 root." >&2
         exit 1
     fi
 fi
@@ -104,16 +158,17 @@ if [[ ! -f "${GSP_FW}" ]]; then
 fi
 
 echo "========================================================================"
-echo " Building asm-llm GPU OS Hybrid UEFI ISO"
+echo " Building asm-llm GPU OS v2 Hybrid UEFI + USB ISO (ISO9660 Level-3)"
 echo "   Kernel:      ${KVER} (${KERNEL_PATH})"
 echo "   NVIDIA kmod: ${NV_VER} (GSP: ${GSP_FW})"
 echo "   PID 1 ELF:   ${BINARY_PATH} ($(stat -c %s "${BINARY_PATH}") bytes)"
-if [[ -n "${MODEL_PATH}" ]]; then
-    MODEL_BYTES="$(stat -c %s "${MODEL_PATH}")"
-    MODEL_MIB="$((MODEL_BYTES / 1048576))"
-    echo "   Model:       ${MODEL_PATH} (${MODEL_MIB} MiB, embed=${EMBED_MODEL})"
-else
+if [[ "${NUM_MODELS}" -eq 0 ]]; then
     echo "   Model:       (none - diagnostic ISO)"
+else
+    for ((i = 0; i < NUM_MODELS; i++)); do
+        mib="$((MODEL_SIZES[i] / 1048576))"
+        echo "   Model [$((i + 1))/${NUM_MODELS}]: ${MODEL_PATHS[i]} (${MODEL_FMTS[i]} v${MODEL_VERS[i]}, ${mib} MiB, ${MODEL_SIZES[i]} B, embed=${EMBED_MODEL})"
+    done
 fi
 echo "   Output ISO:  ${OUT_ISO}"
 echo "========================================================================"
@@ -261,9 +316,10 @@ fi
 echo "[3/6] Bundling signed GSP firmware (${GSP_FW})..."
 cp -f "${GSP_FW}" "${INITRD_DIR}/lib/firmware/nvidia/${NV_VER}/gsp_ga10x.bin"
 
-if [[ -n "${MODEL_PATH}" && "${EMBED_MODEL}" -eq 1 ]]; then
-    echo "      Embedding model.asmbin directly inside initramfs..."
-    cp -f "${MODEL_PATH}" "${INITRD_DIR}/model.asmbin"
+if [[ "${NUM_MODELS}" -eq 1 && "${EMBED_MODEL}" -eq 1 ]]; then
+    EMBED_NAME="model.${MODEL_FMTS[0]}"
+    echo "      Embedding ${EMBED_NAME} directly inside initramfs..."
+    cp -f "${MODEL_PATHS[0]}" "${INITRD_DIR}/${EMBED_NAME}"
 fi
 
 # 4. Strict Zero-Userspace Audit & CPIO+zstd Packing
@@ -291,7 +347,7 @@ fi
 INITRD_NAME="$(basename "${INITRD_OUT}")"
 echo "      Packed ${INITRD_NAME}: $(stat -c %s "${INITRD_OUT}") bytes ($(( $(stat -c %s "${INITRD_OUT}") / 1048576 )) MiB)"
 
-# 5. Stage Linux kernel, GRUB2 UEFI bootloader, and external model.asmbin
+# 5. Stage Linux kernel, GRUB2 UEFI bootloader, and zero-copy ISO9660 Level-3 model grafts
 echo "[5/6] Staging Linux kernel, GRUB2 UEFI bootloader, and ISO layout..."
 if [[ -r "${KERNEL_PATH}" ]]; then
     cp -f "${KERNEL_PATH}" "${ISO_DIR}/boot/vmlinuz"
@@ -302,14 +358,35 @@ fi
 chmod 0644 "${ISO_DIR}/boot/vmlinuz"
 
 cat > "${ISO_DIR}/.asm-llm-media" <<EOF
-asm-llm-gpu-os
+asm-llm-gpu-os-v2
 kver=${KVER}
 nvidia=${NV_VER}
 EOF
 
-if [[ -n "${MODEL_PATH}" && "${EMBED_MODEL}" -eq 0 ]]; then
-    echo "      Placing model.asmbin on ISO9660 Level-3 root (fast UEFI load, supports >4 GiB models)..."
-    ln -f "${MODEL_PATH}" "${ISO_DIR}/model.asmbin" 2>/dev/null || cp -f "${MODEL_PATH}" "${ISO_DIR}/model.asmbin"
+GRAFT_ARGS=()
+EXPECTED_ISO_PATHS=()
+EXPECTED_ISO_SIZES=()
+if [[ "${NUM_MODELS}" -eq 1 && "${EMBED_MODEL}" -eq 0 ]]; then
+    ISO_MODEL_PATH="/model.${MODEL_FMTS[0]}"
+    echo "      Grafting ${ISO_MODEL_PATH} on ISO9660 Level-3 root (zero-copy, >4 GiB safe)..."
+    GRAFT_ARGS+=("${ISO_MODEL_PATH}=${MODEL_PATHS[0]}")
+    EXPECTED_ISO_PATHS+=("${ISO_MODEL_PATH}")
+    EXPECTED_ISO_SIZES+=("${MODEL_SIZES[0]}")
+elif [[ "${NUM_MODELS}" -gt 1 ]]; then
+    mkdir -p "${ISO_DIR}/models"
+    declare -A USED_NAMES=()
+    for ((i = 0; i < NUM_MODELS; i++)); do
+        base="$(basename "${MODEL_PATHS[i]}")"
+        if [[ -n "${USED_NAMES[${base}]:-}" ]]; then
+            base="$((i + 1))-${base}"
+        fi
+        USED_NAMES["${base}"]=1
+        ISO_MODEL_PATH="/models/${base}"
+        echo "      Grafting ${ISO_MODEL_PATH} on ISO9660 Level-3 (multi-model menu)..."
+        GRAFT_ARGS+=("${ISO_MODEL_PATH}=${MODEL_PATHS[i]}")
+        EXPECTED_ISO_PATHS+=("${ISO_MODEL_PATH}")
+        EXPECTED_ISO_SIZES+=("${MODEL_SIZES[i]}")
+    done
 fi
 
 cat > "${ISO_DIR}/boot/grub/grub.cfg" <<EOF
@@ -318,20 +395,20 @@ set default=0
 set gfxmode=auto
 set gfxpayload=keep
 
-menuentry "asm-llm GPU OS (RTX 3080 Ti / 3090 - Monitor + USB Keyboard)" {
-    echo "Loading Linux ${KVER} + pure NASM PID 1 + NVIDIA ${NV_VER}..."
+menuentry "asm-llm GPU OS v2 (RTX 3080 Ti / 3090 - Monitor + USB Keyboard)" {
+    echo "Loading Linux ${KVER} + pure NASM PID 1 v2 + NVIDIA ${NV_VER}..."
     linux /boot/vmlinuz console=ttyS0,115200n8 console=tty0 fbcon=nodefer fbcon=font:TER16x32 loglevel=3
     initrd /boot/${INITRD_NAME}
 }
 
-menuentry "asm-llm GPU OS (NVIDIA KMS fbdev Console - Alternate Display)" {
-    echo "Loading Linux ${KVER} + pure NASM PID 1 + NVIDIA KMS fbdev..."
+menuentry "asm-llm GPU OS v2 (NVIDIA KMS fbdev Console - Alternate Display)" {
+    echo "Loading Linux ${KVER} + pure NASM PID 1 v2 + NVIDIA KMS fbdev..."
     linux /boot/vmlinuz console=ttyS0,115200n8 console=tty0 fbcon=nodefer fbcon=font:TER16x32 asmllm.fbdev=1 loglevel=3
     initrd /boot/${INITRD_NAME}
 }
 
-menuentry "asm-llm GPU OS (Serial Console ttyS0 / Headless Debug)" {
-    echo "Loading Linux ${KVER} + pure NASM PID 1 (serial console)..."
+menuentry "asm-llm GPU OS v2 (Serial Console ttyS0 / Headless Debug)" {
+    echo "Loading Linux ${KVER} + pure NASM PID 1 v2 (serial console)..."
     linux /boot/vmlinuz console=tty0 console=ttyS0,115200n8 fbcon=nodefer loglevel=6
     initrd /boot/${INITRD_NAME}
 }
@@ -363,14 +440,15 @@ mkfs.vfat -n "ASMLLM_EFI" "${EFI_IMG}" >/dev/null
 mmd -i "${EFI_IMG}" ::/EFI ::/EFI/BOOT
 mcopy -i "${EFI_IMG}" "${EFI_DIR}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 
-# 6. Assemble Hybrid UEFI + USB Bootable ISO via xorriso
-echo "[6/6] Building hybrid UEFI + USB ISO with xorriso..."
+# 6. Assemble Hybrid UEFI + USB Bootable ISO via xorriso (ISO9660 Level-3)
+echo "[6/6] Building hybrid UEFI + USB ISO9660 Level-3 image with xorriso..."
 rm -f "${OUT_ISO}"
 xorriso -as mkisofs \
     -iso-level 3 \
     -full-iso9660-filenames \
     -volid "ASM_LLM_OS" \
     -R -J \
+    -graft-points \
     -append_partition 2 0xef "${EFI_IMG}" \
     -appended_part_as_gpt \
     -eltorito-alt-boot \
@@ -378,17 +456,30 @@ xorriso -as mkisofs \
     -no-emul-boot \
     -isohybrid-gpt-basdat \
     -o "${OUT_ISO}" \
-    "${ISO_DIR}" 2>&1 | grep -v "^xorriso : UPDATE :" || true
+    "${ISO_DIR}" \
+    "${GRAFT_ARGS[@]}" 2>&1 | grep -v "^xorriso : UPDATE :" || true
 
 if [[ ! -f "${OUT_ISO}" ]]; then
     echo "[ERROR] ISO generation failed!" >&2
     exit 1
 fi
 
+# Verify exact 64-bit model sizes inside ISO9660 Level-3 (zero >4 GiB truncation!)
+for ((i = 0; i < ${#EXPECTED_ISO_PATHS[@]}; i++)); do
+    ep="${EXPECTED_ISO_PATHS[i]}"
+    es="${EXPECTED_ISO_SIZES[i]}"
+    iso_sz="$(xorriso -indev "${OUT_ISO}" -lsl "${ep}" 2>/dev/null | awk 'NF >= 5 && $1 ~ /^-/ {print $5}' | tail -n 1)"
+    if [[ "${iso_sz}" != "${es}" ]]; then
+        echo "[ERROR] ISO9660 size mismatch for ${ep}: expected ${es}, got '${iso_sz}'" >&2
+        exit 1
+    fi
+    echo "      [ISO9660 VERIFIED] ${ep} = ${iso_sz} bytes (exact match)"
+done
+
 ISO_BYTES="$(stat -c %s "${OUT_ISO}")"
 ISO_MIB="$((ISO_BYTES / 1048576))"
 echo "========================================================================"
-echo "[OK] Hybrid UEFI Bootable ISO created successfully!"
+echo "[OK] Hybrid UEFI Bootable ISO v2 created successfully!"
 echo "     Path: ${OUT_ISO}"
 echo "     Size: ${ISO_BYTES} bytes (${ISO_MIB} MiB)"
 echo "========================================================================"
