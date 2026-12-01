@@ -27,7 +27,7 @@ def byte_tokens():
     return [chr(n if n in visible else next(extra)) for n in range(256)]
 
 
-def fixture(version, arch):
+def metadata(arch, dim, hidden, layers, heads, kv_heads):
     vocab = byte_tokens()
     md = {}
     md["general.architecture"] = u32(8) + string(arch)
@@ -36,9 +36,9 @@ def fixture(version, arch):
     md["unused.nested"] = (u32(9) + u32(9) + u64(3) + u32(4) + u64(1) + u32(42)
                            + u32(8) + u64(1) + string("nested")
                            + u32(9) + u64(1) + u32(5) + u64(0))
-    for name, value in {"embedding_length": 128, "feed_forward_length": 384,
-                        "block_count": 1, "attention.head_count": 1,
-                        "attention.head_count_kv": 1, "context_length": 8192}.items():
+    for name, value in {"embedding_length": dim, "feed_forward_length": hidden,
+                        "block_count": layers, "attention.head_count": heads,
+                        "attention.head_count_kv": kv_heads, "context_length": 8192}.items():
         md[f"{arch}.{name}"] = u32(4) + u32(value)
     for name, value in {"attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 1e6}.items():
         md[f"{arch}.{name}"] = u32(6) + struct.pack("<f", value)
@@ -46,6 +46,11 @@ def fixture(version, arch):
     md["tokenizer.ggml.merges"] = u32(9) + u32(8) + u64(0)
     md["tokenizer.ggml.token_type"] = u32(9) + u32(5) + u64(256) + u32(1)*256
     md["tokenizer.ggml.eos_token_id"] = u32(4) + u32(0)
+    return md
+
+
+def fixture(version, arch):
+    md = metadata(arch, 128, 384, 1, 1, 1)
     tensors, expected = [], bytearray()
 
     def vec(name, k, typ=0):
@@ -105,6 +110,37 @@ def fixture(version, arch):
     return header + bytes(-len(header)%64) + data, expected
 
 
+def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied):
+    md = metadata("qwen3", dim, hidden, layers, heads, kv_heads)
+    md["qwen3.attention.key_length"] = u32(4) + u32(128)
+    qdim, kdim = heads*128, kv_heads*128
+    tensors = [("token_embd.weight", (dim, 256)), ("output_norm.weight", (dim,))]
+    if untied:
+        tensors.append(("output.weight", (dim, 256)))
+    formats = [("attn_norm", (dim,)), ("attn_q_norm", (128,)), ("attn_k_norm", (128,)),
+               ("ffn_norm", (dim,)), ("attn_q", (dim, qdim)), ("attn_k", (dim, kdim)),
+               ("attn_v", (dim, kdim)), ("attn_output", (qdim, dim)),
+               ("ffn_gate", (dim, hidden)), ("ffn_up", (dim, hidden)),
+               ("ffn_down", (hidden, dim))]
+    for layer in range(layers):
+        tensors.extend((f"blk.{layer}.{name}.weight", dims) for name, dims in formats)
+    header = bytearray(b"GGUF" + u32(3) + u64(len(tensors)) + u64(len(md)))
+    header.extend(b"".join(string(k)+v for k,v in md.items()))
+    data_bytes = packed = 0
+    for name, shape in reversed(tensors):
+        data_bytes += -data_bytes % 64
+        typ = 8 if len(shape) == 2 else 0
+        header += (string(name) + u32(len(shape)) + b"".join(map(u64, shape))
+                   + u32(typ) + u64(data_bytes))
+        size = shape[0]*4 if typ == 0 else shape[0]//32 * 34 * shape[1]
+        data_bytes += size
+        packed += size
+    with path.open("wb") as f:
+        f.write(header)
+        f.truncate(len(header) + (-len(header) % 64) + data_bytes)
+    return packed
+
+
 def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"fixture.gguf"
@@ -128,6 +164,13 @@ def main(exe):
         for blob in (blob[:17],blob[:-1],blob[:24]+u64(2**64-1)+blob[32:]):
             path.write_bytes(blob)
             assert subprocess.run([exe,path,"1"],capture_output=True).returncode == 1
+        configs = [(1024, 3072, 28, 16, 8, False), (2048, 6144, 28, 16, 8, False),
+                   (2560, 9728, 36, 32, 8, False), (4096, 12288, 36, 32, 8, True),
+                   (5120, 17408, 40, 40, 8, True), (5120, 25600, 64, 64, 8, True)]
+        for config in configs:
+            packed = sparse_family(path, *config)
+            assert subprocess.check_output([exe, path, "s"]) == u64(packed), config
+    print("Six sparse family layouts matched, including 40 and 64 layers")
     print(f"RoPE through position 32767: maximum error {worst:.3g}")
     print("12 byte-exact native staging comparisons and 3 malformed-input checks passed")
 

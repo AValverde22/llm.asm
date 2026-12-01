@@ -38,6 +38,8 @@ _start:
     call    gg_parse
     test    eax,eax
     jnz     .fail
+    cmp     byte [r15],'s'
+    je      .size
     cmp     byte [r15],'r'
     je      .rope
     mov     rdi,[gg_weights_size]
@@ -58,6 +60,12 @@ _start:
 .success:
     xor     edi,edi
     jmp     .exit
+.size:
+    mov     edi,1
+    lea     rsi,[gg_weights_size]
+    mov     edx,8
+    call    sys_write_all
+    jmp     .success
 .rope:
     lea     rdi,[freqs]
     mov     rsi,[g_ctx+CTX_HEAD_DIM]
