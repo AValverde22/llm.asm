@@ -95,9 +95,12 @@ gg_matrix_formats:
     times 6*gf_size db 0
     codec 32, 34, 32, 34, pack_q8_row
     times 3*gf_size db 0
-    codec 256, 144, 256, 144, pack_q4k_row ; Q4_K
+    codec 256, 144, 256, 160, pack_q4k_row ; Q4_K
     times gf_size db 0
     codec 256, 210, 256, 210, pack_q6k_row ; Q6_K
+q4_lo6: dd 0x3f3f3f3f
+q4_lo4: dd 0x0f0f0f0f
+q4_hi2: dd 0x30303030
 abs_mask: dd 0x7fffffff
 q8_limit: dd 127.0
 widths: db 1,1,2,2,4,4,4,1,0,0,8,8,8
@@ -634,6 +637,12 @@ plan:
 %endmacro
     row_stride gf.src_elems, gf.src_bytes, gt.src_stride
     row_stride gf.dst_elems, gf.dst_bytes, gt.dst_stride
+    cmp dword [r14+gt.type], GGML_Q6_K
+    jne .stride_ready
+    add rax, 32-1
+    and rax, -32
+    mov [r14+gt.dst_stride], rax
+.stride_ready:
     mov rdx, rax
     imul rdx, rdi
     mov rcx, [r14+gt.src_stride]
@@ -903,22 +912,89 @@ pack_f32_row:
 pack_f16_row:
     FLOAT_ROW 2
 
-; Native Q4_K / Q6_K row codecs: verbatim super-block copy with zero expansion.
+; Lossless device rows put quant payloads and metadata in separate planes.
 pack_q4k_row:
+    ; Expand the source header into four aligned groups after the nibble plane.
     mov rcx, r15
     shr rcx, 8
-    imul rcx, 18                        ; 144 / 8 = 18 qwords per Q4_K block
-    rep movsq
+    mov r8, r15
+    shr r8, 1
+    add r8, rdi
+    mov r9, r8
+    vpbroadcastd xmm12, [q4_lo6]
+    vpbroadcastd xmm13, [q4_lo4]
+    vpbroadcastd xmm14, [q4_hi2]
+.block:
+    %assign j 0
+    %rep 4
+        vmovdqu ymm0, [rsi+16+j]
+        vmovdqu [rdi+j], ymm0
+        %assign j j+32
+    %endrep
+    vmovd xmm0, [rsi+4]
+    vmovd xmm1, [rsi+8]
+    vmovd xmm2, [rsi+12]
+    vpand xmm3, xmm0, xmm12
+    vpand xmm4, xmm1, xmm12
+    vpsrld xmm0, xmm0, 2
+    vpsrld xmm1, xmm1, 2
+    vpand xmm0, xmm0, xmm14
+    vpand xmm1, xmm1, xmm14
+    vpsrld xmm5, xmm2, 4
+    vpand xmm2, xmm2, xmm13
+    vpand xmm5, xmm5, xmm13
+    vpor xmm0, xmm0, xmm2
+    vpor xmm1, xmm1, xmm5
+    vpunpckldq xmm3, xmm3, xmm0
+    vpunpckldq xmm4, xmm4, xmm1
+    ; Four groups each contain the common half deltas and two adjacent
+    ; unsigned scale/minimum bytes. One aligned 64-bit load serves eight lanes.
+    vpunpcklwd xmm3, xmm3, xmm4
+    vpbroadcastd xmm6, [rsi]
+    vpunpckldq xmm5, xmm6, xmm3
+    vpunpckhdq xmm7, xmm6, xmm3
+    vmovdqu [r9], xmm5
+    vmovdqu [r9+16], xmm7
+    add r9, 32
+    add rsi, 144
+    add rdi, 128
+    dec rcx
+    jnz .block
+    mov rdi, r9
     ret
 
 pack_q6k_row:
+    ; Quant bytes, signed sub-block scales and half deltas occupy separate planes.
     mov rcx, r15
     shr rcx, 8
-    imul rcx, 210
-    mov rax, rcx
-    shr rcx, 3
-    rep movsq
-    mov rcx, rax
-    and ecx, 7
-    rep movsb
+    imul r8, rcx, 192
+    add r8, rdi
+    mov r9, rcx
+    shl r9, 4
+    add r9, r8
+.block:
+    %assign j 0
+    %rep 6
+        vmovdqu ymm0, [rsi+j]
+        vmovdqu [rdi+j], ymm0
+        %assign j j+32
+    %endrep
+    vmovdqu xmm0, [rsi+192]
+    vmovdqu [r8], xmm0
+    movzx eax, word [rsi+208]
+    mov [r9], ax
+    add rsi, 210
+    add rdi, 192
+    add r8, 16
+    add r9, 2
+    dec rcx
+    jnz .block
+    mov rdi, r9
+    mov r9, r15
+    shr r9, 8
+    imul r9, -210
+    and r9d, 32-1
+    mov rcx, r9
+    xor eax, eax
+    rep stosb
     ret

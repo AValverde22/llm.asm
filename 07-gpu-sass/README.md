@@ -7,6 +7,8 @@ make
 build/asm-llm-gpu -m Qwen3-8B-Q8_0.gguf --gpu 0 --chat --kv-fp16 --max-seq 16384
 ```
 
+For seeded generation, add `--temp 0.7 --top-k 40 --top-p 0.9 --seed 42` to either a prompt or a chat command. Use `--repeat-penalty 1.1` to penalize tokens seen in the last 64 positions. The default `--temp 0` runs GPU argmax.
+
 The GPU index follows PCI domain, bus, slot and function order. For CUDA reference runs on this rig, use `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0` to select the same card as `--gpu 0`.
 
 Chat retains the KV cache across turns. Use `/stats` to inspect occupancy and the last turn's throughput, `/clear` to start an empty conversation, and `/quit`, `/exit`, or EOF to leave. FP32 KV remains the default for compatibility. FP16 KV halves cache storage. The verification commands, native tensor ABI, measured performance and model coverage are in [the engineering report](ENGINEERING.md).
@@ -155,9 +157,12 @@ Use `--raw` for a preformatted prompt, `--think` to leave reasoning enabled, and
 | `sass_sm86.inc` | Ampere instruction and scheduling encodings |
 | `kernels_sm86.asm`, `matvec_128.inc` | Decode and single-token prefill |
 | `kernels_prefill_sm86.asm` | Batched embedding, quantization, IMMA projections and causal attention |
+| `q4k/` | Q4_K and Q6_K decode, HMMA and IMMA kernels, and a standalone GPU test suite |
+| `sampling.asm`, `kernels_sample_sm86.inc` | Seeded sampling, repeat history and GPU candidate selection |
 | `gguf_loader.asm`, `gguf_consts.inc` | Bounded GGUF reader, tensor descriptors, codecs and upload |
 | `tokenizer_gguf.asm`, `pretokenizer.inc`, `unicode_categories.inc` | Byte-level BPE vocabulary, Unicode-aware splitting, ranked merges and ChatML |
 | `gpu_model.asm` | GPU memory layout, RoPE initialization and QMD graphs |
 | `main.asm`, `chat_io.inc` | CLI, persistent chat, performance counters and input handling |
 | `test_gguf_loader.asm`, `test_gguf_loader.py`, `verify_gguf.py` | Host layout fixtures and GPU differential checks |
+| `test_sampling.py`, `audit_sass.py`, `profile_qmd.py` | Sampler reference tests, SM86 scoreboard audit and per-stage GPU timings |
 | `test_hello.asm` | Standalone NVRM compute smoke test |
