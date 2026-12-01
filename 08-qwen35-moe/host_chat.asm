@@ -258,9 +258,17 @@ section .text
 ; Separate the timed runs from model loading, cache reset and warmup.
 benchmark:
     mov rdi,text_ids
-    mov eax,9707
+    mov r8d,1
     mov ecx,512
-    rep stosd
+    ; Sample the full vocabulary so prefill exercises diverse expert routes.
+.random_id:
+    imul r8d,r8d,1664525
+    add r8d,1013904223
+    mov eax,r8d
+    mul dword [vocab]
+    mov eax,edx
+    stosd
+    loop .random_id
     mov rsi,text_ids
     mov edx,1
     call forward
@@ -283,11 +291,12 @@ benchmark:
     call sys_clock_ns
     mov [timer],rax
 %%step:
-    mov rsi,text_ids
+    mov eax,%1
+    sub rax,[remaining]
+    lea rsi,[text_ids+rax*4]
     mov edx,1
     call forward
     call greedy_head
-    mov [text_ids],eax
     dec qword [remaining]
     jnz %%step
     mov edi,%2

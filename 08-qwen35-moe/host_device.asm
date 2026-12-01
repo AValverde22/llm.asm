@@ -84,7 +84,7 @@ device_init:
     call alloc_checked
     mov [ctrl],rax
     mov edi,4<<20
-    mov esi,1|2|8
+    mov esi,2|8|16                   ; BAR-mapped VRAM for descriptor uploads
     call alloc_checked
     mov [qmd_pool],rax
     mov edi,sass_end
@@ -100,7 +100,7 @@ device_init:
     rep movsb
     sfence
     mov edi,16<<20
-    mov esi,1|2
+    mov esi,2|16                     ; 16 MiB BAR window, then VRAM-to-VRAM DMA
     call alloc_checked
     mov [stage],rax
     mov rdi,[data_bytes]

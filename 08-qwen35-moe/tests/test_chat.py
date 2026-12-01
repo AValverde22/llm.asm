@@ -25,13 +25,16 @@ def main():
         "What access phrase did I give you? Reply with the exact two words.",
     ]
     max_gen = "32"
-    script = "".join(prompt+"\n/stats\n" for prompt in prompts)+"/clear\n/stats\n/quit\n"
+    script = "".join(prompt+"\n/stats\n" for prompt in prompts)
+    script += "/clear\n"+prompts[0]+"\n/stats\n/quit\n"
     out = call("--chat", "--tokens", "-n", max_gen, stdin=script.encode()).decode()
     segments = re.split(r"position = (\d+) / [^\n]*\n", out)
-    assert len(segments) == 9, out
+    assert len(segments) == 11, out
     replies = [list(map(int, segments[i].split())) for i in [0,2,4]]
     positions = [int(segments[i]) for i in [1,3,5,7]]
     assert positions[-1] == 0, positions
+    assert list(map(int, segments[8].split())) == replies[0], out
+    assert int(segments[9]) == positions[0], out
     sep = ids("--tokenize", "--raw", "-p", "<|im_end|>\n")
     history = []
     with tempfile.TemporaryDirectory() as folder:

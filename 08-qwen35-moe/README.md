@@ -29,13 +29,14 @@ build/qwen35 -m "$MODEL" --gpu 2 --token 9707 --dump-logits > logits.f32
 build/qwen35 -m "$MODEL" --gpu 2 --bench
 python3 tests/test_model.py build/qwen35
 python3 tests/test_model.py build/qwen35 --gpu 2
-python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 2 --long-tokens 2048
+python3 tests/test_parity.py build/qwen35 "$MODEL" --gpu 2 --dense "$DENSE_MODEL"
+python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 2 --long-tokens 4096
 ```
 
 `--tokenize` emits decimal IDs without initializing a GPU. `--raw` accepts formatted text including Qwen control tokens. The default prompt format adds the user and assistant ChatML roles and opens a reasoning block. `--no-think` emits the closed reasoning prefix. `--dump-logits` writes the final prompt's FP32 logits in little-endian vocabulary order. `--prefill-chunk 1` selects token-by-token prefill for comparison. `--bench` reports elapsed nanoseconds and tokens per second for pp128, pp512, tg64 and tg128 after a warmup and a cache reset before each run.
 
 An exact replay can supply little-endian 32-bit IDs with `--input-ids FILE`. The `--detokenize` option decodes that file without initializing a GPU.
 
-The synthetic tests validate GGUF spans and tokenization. With a GPU argument they also compare full logits with a CPU calculation for four mixtures of expert formats, including tied router scores and nonadjacent selected experts. The engineering report records which paths have run on the rig.
+The synthetic tests validate GGUF spans and tokenization. With a GPU argument they also compare full logits with a CPU calculation for four mixtures of expert formats, including tied router scores and nonadjacent selected experts. The parity test uses greedy IDs from the pinned llama.cpp build and the GGUF revisions listed in [the engineering report](REPORT.md).
 
 The supported geometry uses 128-element DeltaNet states, four convolution taps, and 128- or 256-element full-attention heads. The loader checks shapes and workspace limits before uploading. It expects separate tensor entries for QKV and the recurrent gate, and separate routed gate and up tensors. This executable targets text inference. Vision, MTP and multi-file GGUF loading are outside its implemented interface.
