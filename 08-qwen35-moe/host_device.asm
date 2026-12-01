@@ -1,12 +1,16 @@
 section .rodata
-devctl: db '/dev/nvidiactl',0
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 section .bss
-cards: resb CARDINFO_SIZE*64
 ctrl: resq 1
 qmd_pool: resq 1
+dec_pool: resq 1
 sequence: resq 1
 pending: resq 1
+dec_ready: resb 1
+dec_linked: resb 1
+alignb 8
+dec_fwd_cnt: resq 1
+dec_tot_cnt: resq 1
 alignb 64
 qmd_host: resb 4096*1024
 program: resq 1
@@ -15,78 +19,29 @@ weights: resq 1
 args: resq 32
 grid_y: resd 1
 grid_z: resd 1
+k_block_x: resd 1
+k_regs: resd 1
+k_shmem: resd 1
+k_smem_cfg: resd 1
+k_prefetch: resd 1
 section .text
-; NVML numbers the four assigned boards by PCI address. RM enumerates them in
-; minor order, which can change after a reboot. Rank the live PCI tuples before
-; calling gpu_init so the runtime never opens another board's device node.
-pci_ordinal:
-    mov r12d,edi
-    mov eax,2
-    lea rdi,[devctl]
-    mov esi,2
-    syscall
-    test rax,rax
-    js fail_gpu
-    mov edi,eax
-    mov eax,16
-    mov esi,IOCTL_NV_CARD_INFO
-    lea rdx,[cards]
-    syscall
-    test rax,rax
-    js fail_gpu
-    call sys_close
-    lea rsi,[cards]
-    xor edi,edi
-    xor r8d,r8d
-.outer:
-    cmp edi,64
-    je fail_gpu
-    cmp byte [rsi],0
-    je .next
-    lea rdx,[cards]
-    xor r9d,r9d
-    mov ecx,64
-.inner:
-    cmp byte [rdx],0
-    je .skip
-    mov eax,[rdx+4]                  ; PCI domain
-    cmp eax,[rsi+4]
-    jb .lower
-    ja .skip
-    mov ax,[rdx+8]                   ; bus, device
-    xchg al,ah
-    mov r10w,[rsi+8]
-    rol r10w,8
-    cmp ax,r10w
-    jae .skip
-.lower:
-    inc r9d
-.skip:
-    add rdx,CARDINFO_SIZE
-    loop .inner
-    cmp r9d,r12d
-    je .found
-    inc r8d
-.next:
-    inc edi
-    add rsi,CARDINFO_SIZE
-    jmp .outer
-.found:
-    mov edi,r8d
-    ret
+; gpu_init already ranks NVRM CARD_INFO entries by PCI domain/bus/device/function.
 device_init:
-    call pci_ordinal
     call gpu_init
     test rax,rax
     js fail_gpu
-    mov edi,65536
+    mov edi,1048576
     mov esi,1|2|8
     call alloc_checked
     mov [ctrl],rax
     mov edi,4<<20
-    mov esi,2|8|16                   ; BAR-mapped VRAM for descriptor uploads
+    mov esi,2|8|16                   ; BAR-mapped VRAM for dynamic/prefill QMDs
     call alloc_checked
     mov [qmd_pool],rax
+    mov edi,2<<20
+    mov esi,2|8|16                   ; BAR-mapped VRAM for persistent decode QMD graph
+    call alloc_checked
+    mov [dec_pool],rax
     mov edi,sass_end
     sub edi,sass_begin
     add edi,4096
@@ -128,6 +83,13 @@ device_init:
     jnz .upload
     mov dword [grid_y],1
     mov dword [grid_z],1
+    mov dword [k_block_x],32
+    mov dword [k_regs],64
+    mov dword [k_shmem],1024
+    mov dword [k_smem_cfg],9
+    mov dword [k_prefetch],4096
+    mov byte [dec_ready],0
+    mov byte [dec_linked],0
     ret
 ; Copy to a CPU-visible GPU mapping. Non-temporal stores coalesce the
 ; write-combined PCIe transactions for both weights and QMDs.
@@ -162,24 +124,18 @@ alloc_checked:
 fail_gpu:
     lea rdi,[bad_gpu]
     jmp fatal
-; EDI = linked SASS symbol, ESI = grid width. The caller fills args, grid_y,
-; and grid_z. Completion releases a CPU-visible 64-bit semaphore.
+
+; Legacy 32-thread launch wrapper (used by fallback kernels).
 launch:
-%ifdef TRACE
-    push rdi
-    push rsi
-    mov eax,1
-    mov edi,2
-    mov rsi,rsp
-    mov edx,16
-    syscall
-    mov eax,1
-    lea rsi,[args]
-    mov edx,128
-    syscall
-    pop rsi
-    pop rdi
-%endif
+    mov dword [k_block_x],32
+    mov dword [k_regs],64
+    mov dword [k_shmem],1024
+    mov dword [k_smem_cfg],9
+    mov dword [k_prefetch],4096
+; Configurable launch: EDI = linked SASS symbol, ESI = grid_x.
+; Caller fills args, grid_y, grid_z, k_block_x, k_regs, k_shmem, k_smem_cfg, k_prefetch.
+; Targets [qmd_pool] unless building persistent decode graph ([build_target_pool]).
+launch_ex:
     push rbx
     push rsi
     sub edi,sass_begin
@@ -191,14 +147,30 @@ launch:
     shl ebx,10
     add rbx,qmd_host
     mov rdi,rbx
-    mov edx,4096
+    mov edx,[k_prefetch]
     lea rcx,[rbx+0x100]
-    mov r8d,64
-    mov r9d,1024
+    mov r8d,[k_regs]
+    mov r9d,[k_shmem]
     call gpu_fill_qmd_base
+    ; Override smem_cfg if != 9 (e.g., 17 = 64KB SMEM for HMMA prefill)
+    mov eax,[k_smem_cfg]
+    cmp eax,9
+    je .cfg_ok
+    mov ecx,[rbx+17*4]
+    and ecx,~(0x3f<<18)
+    mov edx,eax
+    shl edx,18
+    or ecx,edx
+    mov [rbx+17*4],ecx
+    mov ecx,[rbx+20*4]
+    and ecx,~(0x3f<<17)
+    shl eax,17
+    or ecx,eax
+    mov [rbx+20*4],ecx
+.cfg_ok:
     mov rax,rbx
     sub rax,qmd_host
-    add rax,[qmd_pool]
+    add rax,[target_pool]
     cmp qword [pending],0
     je .root
     mov rdx,rax
@@ -209,7 +181,12 @@ launch:
     add rax,256
     mov [rbx+32*4],eax
     shr rax,32
-    or eax,(0x30<<19)|(1<<18)
+    or eax,(0x30<<19)
+    mov rdx,[target_pool]
+    cmp rdx,[dec_pool]
+    je .cbuf_noinv
+    or eax,(1<<18)
+.cbuf_noinv:
     mov [rbx+33*4],eax
     pop rax
     mov [rbx+48],eax
@@ -217,7 +194,8 @@ launch:
     mov [rbx+52],eax
     mov eax,[grid_z]
     mov [rbx+56],eax
-    mov word [rbx+74],32
+    mov ax,[k_block_x]
+    mov [rbx+74],ax
     lea rdi,[rbx+0x260]
     lea rsi,[args]
     mov ecx,32
@@ -226,8 +204,37 @@ launch:
     pop rbx
     ret
 
-; Submit a complete linked device graph. No expert IDs, weights or
-; intermediate activations are read by the CPU at a kernel boundary.
+section .bss
+target_pool: resq 1
+section .text
+
+; Submit pushbuffer pointing to RDI = root QMD VRAM VA and wait for [sequence].
+submit_and_wait:
+    push rbx
+    mov rbx,rdi
+    mov rdi,[ctrl]
+    add rdi,0x1000
+    mov dword [rdi],NVM_HDR(1,NVC7C0_INV_SHADER_CACHES_NO_WFI,1)
+    mov dword [rdi+4],NVC7C0_INV_ALL_CACHES_VAL
+    mov dword [rdi+8],NVM_HDR(1,NVC7C0_INVALIDATE_SKED_CACHES,1)
+    mov dword [rdi+12],0
+    mov dword [rdi+16],NVM_HDR(1,NVC7C0_SEND_PCAS_A,1)
+    mov rax,rbx
+    shr rax,8
+    mov [rdi+20],eax
+    mov dword [rdi+24],NVM_HDR(1,NVC7C0_SEND_SIGNALING_PCAS2_B,1)
+    mov dword [rdi+28],NVC7C0_PCAS_PREFETCH_SCHEDULE
+    sfence
+    mov esi,8
+    call gpu_submit_compute
+    mov rdi,[ctrl]
+    add rdi,0x2000
+    mov rsi,[sequence]
+    call gpu_wait_u64
+    pop rbx
+    ret
+
+; Submit a complete linked dynamic device graph from qmd_host -> qmd_pool.
 flush_graph:
     push rbx
     mov rbx,[pending]
@@ -251,14 +258,117 @@ flush_graph:
     mov rdi,[qmd_pool]
     mov esi,qmd_host
     call stream_to_gpu
+    mov qword [pending],0
+    mov rdi,[qmd_pool]
+    call submit_and_wait
+.done:
+    pop rbx
+    ret
+
+; Finalize & upload the pre-baked persistent decode QMD graph once into dec_pool.
+; Expects [pending] = dec_tot_cnt and [dec_fwd_cnt] already recorded.
+; Linked end-to-end by default (dec_linked = 1); slot (dec_fwd_cnt-1) has REL0_EN=0.
+bake_decode_pool:
+    push rbx
+    mov rax,[pending]
+    mov [dec_tot_cnt],rax
+    mov rbx,[dec_tot_cnt]
+    dec rbx
+    shl rbx,10
+    add rbx,qmd_host
+    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [rbx+96],eax
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [rbx+100],eax
+    mov qword [rbx+104],0
+    ; Upload entire decode graph to BAR-mapped VRAM ONCE!
+    mov rdx,[dec_tot_cnt]
+    shl rdx,10
+    mov rdi,[dec_pool]
+    mov esi,qmd_host
+    call stream_to_gpu
+    mov qword [pending],0
+    mov byte [dec_ready],1
+    mov byte [dec_linked],1
+    pop rbx
+    ret
+
+; Execute pre-baked persistent decode graph in ONE BAR0 doorbell ring!
+; EDI = run_head (1 = full forward+head+argmax, 0 = forward only).
+run_decode_pool:
+    push rbx
+    push r12
+    mov r12d,edi
+    inc qword [sequence]
+    mov rbx,[dec_fwd_cnt]
+    dec rbx
+    shl rbx,10
+    add rbx,[dec_pool]
+    test r12d,r12d
+    jz .fwd_only
+    ; Full forward + head + argmax
+    cmp byte [dec_linked],1
+    je .patch_tot_seq
+    ; Relink dec_fwd_cnt-1 -> dec_fwd_cnt and disable its release0 (DW25=0!)
+    mov dword [rbx+100],0
+    mov dword [rbx+44],QMD_DW11_FLAGS
+    mov eax,[rbx+QMD_DEP0_CTRL_OFF]
+    or eax,QMD_DEP0_LINK
+    mov [rbx+QMD_DEP0_CTRL_OFF],eax
+    mov byte [dec_linked],1
+.patch_tot_seq:
+    mov rbx,[dec_tot_cnt]
+    dec rbx
+    shl rbx,10
+    add rbx,[dec_pool]
+    mov rax,[sequence]
+    mov [rbx+104],rax
+    sfence
+    mov rdi,[dec_pool]
+    call submit_decode_and_wait
+    pop r12
+    pop rbx
+    ret
+.fwd_only:
+    ; Forward only: unlink dec_fwd_cnt-1 and enable its release0 (DW24..27!)
+    cmp byte [dec_linked],0
+    je .patch_fwd_seq
+    mov eax,[rbx+QMD_DEP0_CTRL_OFF]
+    and eax,~QMD_DEP0_LINK
+    mov [rbx+QMD_DEP0_CTRL_OFF],eax
+    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [rbx+96],eax
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [rbx+100],eax
+    mov byte [dec_linked],0
+.patch_fwd_seq:
+    mov rax,[sequence]
+    mov [rbx+104],rax
+    sfence
+    mov rdi,[dec_pool]
+    call submit_decode_and_wait
+    pop r12
+    pop rbx
+    ret
+
+; Fast pushbuffer submit for persistent decode pool (INV_GLOBAL_DATA + INV_SKED)
+submit_decode_and_wait:
+    push rbx
+    mov rbx,rdi
     mov rdi,[ctrl]
     add rdi,0x1000
     mov dword [rdi],NVM_HDR(1,NVC7C0_INV_SHADER_CACHES_NO_WFI,1)
-    mov dword [rdi+4],NVC7C0_INV_ALL_CACHES_VAL
+    mov dword [rdi+4],NVC7C0_INV_GLOBAL_DATA_VAL
     mov dword [rdi+8],NVM_HDR(1,NVC7C0_INVALIDATE_SKED_CACHES,1)
     mov dword [rdi+12],0
     mov dword [rdi+16],NVM_HDR(1,NVC7C0_SEND_PCAS_A,1)
-    mov rax,[qmd_pool]
+    mov rax,rbx
     shr rax,8
     mov [rdi+20],eax
     mov dword [rdi+24],NVM_HDR(1,NVC7C0_SEND_SIGNALING_PCAS2_B,1)
@@ -270,7 +380,5 @@ flush_graph:
     add rdi,0x2000
     mov rsi,[sequence]
     call gpu_wait_u64
-    mov qword [pending],0
-.done:
     pop rbx
     ret

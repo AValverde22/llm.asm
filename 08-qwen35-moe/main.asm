@@ -1,5 +1,6 @@
 bits 64
 default rel
+%define CHUNK 512
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
@@ -15,6 +16,15 @@ DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
 extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
+extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
+extern k_gemv_q4k_1w,k_moe_gate_up_swiglu_q4k,k_moe_down_q5k_accum,k_gemv_q6k_1w,k_gemv_f32_4w
+extern k_rmsnorm_256,k_conv4_l2_fused,k_delta128_fast,k_rmsnorm_swiglu_heads
+extern k_qk_norm_rope_kv,k_attn_gate_128,k_attn_gate_256
+extern k_argmax_fast_p1,k_argmax_fast_p2,k_vec_add_128,k_moe_router_topk_256
+extern k_gemm_q8_0_hmma_sm86,k_gemm_f32_hmma_sm86
+extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_scatter_add
+extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
+extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID] [-n COUNT] [--raw] [--no-think] [--tokens] [--max-seq N] [--inspect | --upload | --tokenize]',10,0
 m_opt: db '-m',0
@@ -130,7 +140,7 @@ _start:
     call number
     test eax,eax
     jz usage_error
-    cmp eax,16
+    cmp eax,CHUNK
     ja usage_error
     mov [prefill_limit],rax
     jmp .options
@@ -210,10 +220,8 @@ _start:
 .generate:
     test r15,r15
     jz success
-    lea rsi,[first_id]
-    mov edx,1
-    call forward
-    call greedy_head
+    mov edi,[first_id]
+    call decode_step_and_head
     mov [first_id],eax
     mov edi,eax
     call sys_print_u64

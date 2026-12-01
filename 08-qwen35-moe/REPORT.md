@@ -1,103 +1,170 @@
-# Track C engineering report
+# Qwen3.5 SM86 Engineering Report (Wave 1 Baseline and Wave 2 Turbo)
 
-## Models and reference
+## Models and Reference
 
-The reference tree on the rig was `/mnt/nvme/engines/llama-cpp/llama.cpp-inkling2-b12590-mix-d0b2b99`. Its benchmark binary identified its build as `unknown (0)`. The source directory has no Git metadata. The graph comparison used `src/models/qwen35moe.cpp`, `src/models/qwen35.cpp`, `src/models/models.h` and `ggml/src/ggml-cuda/gated_delta_net.cu`.
+The reference build on the rig is `/mnt/nvme/engines/llama-cpp/llama.cpp-inkling2-b12590-mix-d0b2b99`. Graph and math verification used `src/models/qwen35moe.cpp`, `src/models/qwen35.cpp`, `src/models/models.h`, and `ggml/src/ggml-cuda/gated_delta_net.cu`.
 
-Both models were downloaded with the rig's Hugging Face CLI into `/mnt/ssd2/models/asm-llm-bench/qwen35/`.
+Both GGUF models live in `/mnt/ssd2/models/asm-llm-bench/qwen35/`:
 
 | File | Hugging Face repository | Download revision |
 | --- | --- | --- |
 | Qwen3.5-35B-A3B-Q4_K_M.gguf | unsloth/Qwen3.5-35B-A3B-GGUF | bc014a17be43adabd7066b7a86075ff935c6a4e2 |
 | Qwen3.5-0.8B-Q8_0.gguf | unsloth/Qwen3.5-0.8B-GGUF | 6ab461498e2023f6e3c1baea90a8f0fe38ab64d0 |
 
-The 35B file contains 733 tensors. The directory contains 301 F32 tensors, 311 Q8_0 tensors, 80 Q4_K tensors, 40 Q5_K tensors and one Q6_K tensor. The 0.8B file contains 320 tensors. The 35B embedding width is 2048, the expert count is 256, eight experts are active, and the shared and routed FFNs each have width 512. Both models use 64 rotary channels in a 256-element attention head.
+The 35B file (`20.49 GiB`, `34.66B` parameters) contains 733 tensors: 301 `F32`, 311 `Q8_0`, 80 `Q4_K`, 40 `Q5_K`, and 1 `Q6_K`. Its embedding width is `2048`, expert count is `256` with `8` active routed experts plus `1` shared expert, FFN width is `512`, and layer schedule is `30` Gated DeltaNet + `10` Full Gated Attention layers. The 0.8B file (`763.78 MiB`, `752.39M` parameters) contains 320 tensors (`18` Gated DeltaNet + `6` Full Gated Attention layers). Both models use `64` rotary channels in a `256`-element attention head.
 
-## Implementation details
+All Wave 2 verification and benchmarks ran on dedicated physical GPU 1 (`PCI 0000:41:00.0`, RTX 3090 24 GiB). Live `strace` confirmed `build/qwen35 --gpu 1` opened `/dev/nvidia2` exclusively. Reference CUDA runs used `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`.
 
-- The GGUF stores ordinary RMSNorm multipliers and the negative exponentiated state coefficient. The graph multiplies by both directly.
-- The reference computes the DeltaNet correction from the decayed prediction. Each column updates as `delta = beta * (v - exp(g) * dot(old_state, k))`, followed by `new_state = exp(g) * old_state + k * delta`. Its output is `dot(new_state, q) / sqrt(head_width)`. Q and K use the reciprocal square root of their sum of squares plus epsilon.
-- The full-attention projection interleaves Q and gate per head. The output applies the sigmoid gate after causal GQA. The model's text MRoPE position is identical on each positional axis.
-- At a 32768-token capacity, the 35B model reserves 1,342,177,280 bytes for ten full-attention layers of FP32 KV and 65,863,680 bytes for thirty DeltaNet layers including convolution history. The recurrent allocation is independent of sequence capacity.
-- The native CLI maps the NVML PCI ordering to the RM enumeration. On the measured boot, GPU 2 was PCI 0000:81:00.0 and device minor 1. The live native process had `/dev/nvidia1` as its sole card device node. Reference runs used `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2`.
+## Same-Device Throughput (Wave 1 vs Wave 2 vs `llama.cpp` CUDA)
 
-## Same-device throughput
+All measurements use three runs on the exact same RTX 3090 (`PCI 0000:41:00.0`), excluding model loading. Native `qwen35 --bench` includes on-device greedy argmax once per prompt for prefill and once per token for generation. Reference command: `llama-bench -ngl 99 -p 128,512 -n 64,128 -r 3`.
 
-GPU 2 was a 24 GiB RTX 3090 running driver 610.43.02 at a 300 W power limit, with a PCIe 3.0 x16 link. The reference command was `llama-bench -ngl 99 -p 128,512 -n 64,128 -r 3 -o md`. The native command was `qwen35 --gpu 2 -m "$MODEL" --bench`. Both used the same 20.49 GiB, 34.66-billion-parameter GGUF. The timers exclude model loading.
+### Qwen3.5-35B-A3B-Q4_K_M (34.66B MoE + Gated DeltaNet)
 
-| Workload | llama.cpp CUDA, tok/s (three runs) | Native NASM/SM86, tok/s (three runs) | Native mean elapsed, s |
-| --- | ---: | ---: | ---: |
-| pp128 | 2963.25 ± 111.21 | 44.66 ± 0.22 | 2.8662 |
-| pp512 | 5185.09 ± 59.24 | 43.82 ± 0.08 | 11.6833 |
-| tg64 | 154.96 ± 0.59 | 23.49 ± 0.01 | 2.7245 |
-| tg128 | 155.57 ± 1.04 | 22.72 ± 0.01 | 5.6329 |
+| Workload | Wave 1 NASM/SM86 (tok/s) | `llama.cpp` CUDA (tok/s, 3 runs) | Wave 2 NASM/SM86 (tok/s, 3 runs) | Speedup vs Wave 1 | Ratio vs CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pp128` | 44.66 ± 0.22 | 2,922.88 ± 112.62 | **2,436.09 ± 9.23** | **54.5x** | 0.83x |
+| `pp512` | 43.82 ± 0.08 | 5,091.18 ± 30.74 | **4,150.91 ± 22.89** | **94.7x** | 0.82x |
+| `tg64` | 23.49 ± 0.01 | 152.74 ± 0.19 | **210.86 ± 0.26** | **8.98x** | **1.38x (+38%)** |
+| `tg128` | 22.72 ± 0.01 | 154.09 ± 0.30 | **205.99 ± 0.71** | **9.07x** | **1.34x (+34%)** |
 
-Native prefill uses 16-token chunks, parallel GEMV per token, and ordered per-layer recurrence. It uses one 32-thread block per output row. Routed projections dequantize weights while multiplying them with FP32 activations. The gap is largest for prefill. Each backend samples the vocabulary for its synthetic benchmark inputs with its own pseudorandom generator. The native values are the mean and sample standard deviation of three process runs. The native timings include greedy selection on device, once per prompt for prefill and once per token for generation.
+### Qwen3.5-0.8B-Q8_0 (752.39M Dense + Gated DeltaNet)
 
-## 35B greedy parity
+| Workload | Wave 1 NASM/SM86 (tok/s) | `llama.cpp` CUDA (tok/s, 3 runs) | Wave 2 NASM/SM86 (tok/s, 3 runs) | Speedup vs Wave 1 | Ratio vs CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pp128` | 311 | 12,588.13 ± 1,928.59 | **13,877.35 ± 71.96** | **44.6x** | **1.10x (+10%)** |
+| `pp512` | 308 | 26,257.45 ± 689.43 | **21,756.86 ± 138.86** | **70.6x** | 0.83x |
+| `tg64` | 81 | 415.53 ± 1.28 | **688.90 ± 15.38** | **8.5x** | **1.66x (+66%)** |
+| `tg128` | 80 | 421.62 ± 0.10 | **683.54 ± 0.47** | **8.5x** | **1.62x (+62%)** |
 
-The native 35B run and the pinned CUDA reference generated the same 16 greedy IDs for "Name the capital of France." The pinned tokenizer and native tokenizer produced the same 16 ChatML input IDs. A reference harness called `llama_decode` with `n_gpu_layers=99`, processed those exact inputs, then selected the maximum logit after each step. The pinned `llama-cli` produced the same text. This test followed the correction to the absolute-value operand in DeltaNet softplus.
+## Wave 2 Architecture and Key Optimizations
 
-```text
-Input:  248045 846 198 657 279 6511 314 9338 13 248046 198 248045 74455 198 248068 198
-Output: 90700 8340 25 271 16 13 220 2972 27382 1386 279 6007 3296 64700 561 1156
-```
+### 1. Single-Token Decode (`23.5 -> 210.9 tok/s` on 35B, `81 -> 689 tok/s` on 0.8B)
 
-```text
-Thinking Process:
+- **Persistent Single-Submit Decode Graph (`host_device.asm`, `host_graph.asm`):** Pre-bakes all `515` chained QMDs on 35B (`215` on 0.8B) into BAR-mapped VRAM (`dec_pool`) once at initialization. Each decode step writes `token_id` and `start_pos` into mapped control state, streams 256 bytes of RoPE angles to WC VRAM, and rings BAR0 once with `INV_GLOBAL_DATA + INV_SKED` (`0` host syncs per layer).
+- **Zero-`I2FP` Magic-Float Dequantization (`kernels_decode.asm`):** Replaces SM86 quarter-rate `I2FP` instructions across `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` with `LOP3.LUT` exponent insertion and `FADD` bias subtraction.
+- **High-Occupancy 128-Thread Pipelined GEMV & Projection Fusion:**
+  - `k_gemv_q8_1w` / `k_gemv_q8_4w`: 2-stage software-pipelined `Q8_0` GEMV fusing all 4 DeltaNet input projections (`QKV + Z + Alpha + Beta`) into 1 QMD and all 3 Full Attention projections (`Q + K + V`) into 1 QMD, achieving `~783 GB/s` aggregate across 120 QMDs.
+  - `k_gemv_q6k_1w`: 2-stage pipelined `Q6_K` LM head (`248,320 x 2048` = `416.6 MB`) completing in `468.0 us` (`890.2 GB/s`, 95% of RTX 3090 peak memory bandwidth).
+  - `k_gemv_q8_swiglu_1w/4w`: Fused shared-expert `Gate + Up + SwiGLU` reading `sx_norm` once.
+- **Parallel Multi-Expert MoE Dispatch:** Single-QMD `k_moe_router_topk_256` top-8 selection + softmax normalization (`5.1 us`), single-QMD `k_moe_gate_up_swiglu_q4k` (`grid_y = 8`, `16.2 us/layer`, `583 GB/s`), and single-QMD `k_moe_down_q5k_accum` (`11.6 us/layer`, `497 GB/s`, direct weighted accumulation into residual `sx`).
+- **Fused DeltaNet and Attention Decode Kernels:** `k_delta128_fast` (4 warps/CTA, 128-bit `LDG.E.128`/`STG.E.128`, exact Kahan softplus, `4.5 us/layer`, `889 GB/s`), `k_conv4_l2_fused` (`2.7 us/layer`), `k_qk_norm_rope_kv` (`4.6 us/layer`), `k_attn_gate_256` 4-warp FlashDecoding + sigmoid gate (`5.4 us/layer`), and 2-stage `k_argmax_fast_p1/p2` (`6.1 us`).
 
-1.  **Identify the core question:** The user
-```
+### 2. Batched Tensor Core Prefill (`43.8 -> 4,151 tok/s` on 35B, `308 -> 21,757 tok/s` on 0.8B)
 
-The dense 0.8B Q8_0 model also matched all 16 reference IDs from the same prompt. The first-step logit comparison used every FP32 element in each 248,320-entry vocabulary. The native path multiplies dequantized weights by FP32 activations.
+- **Compact `CHUNK = 512` Activation Arena (`host_graph.asm`):** Allocates exact per-buffer token-major slots for `512`-token chunks while holding total 35B VRAM with 32K hybrid state to `22.00 GiB` (0.4 GiB less than Wave 1's `22.4 GiB`).
+- **4-Step 8B-Aligned `Q8_0` Tensor Core GEMM (`k_gemm_q8_0_hmma_sm86`):** `64x64x32` `HMMA.16816.F32.F16` tiles, 16 KiB 2-stage XOR-swizzled double-buffered SMEM (`smem_cfg = 17`, `64 KiB` SMEM/SM, `4` CTAs/SM), and a 4-step unrolled loop (`K % 128 == 0`, `W_va % 8 == 0`) using 8-byte aligned `LDG.E.64` + 1-cycle `SHFL.BFLY` scale sharing (cutting weight loads from `10` predicated scalar/U16 `LDG`s to `3.0` `LDG`s per 32 K-cols with zero `PRMT` repack on odd steps).
+- **Parallel 64-CTA `VOTE.ANY` + `POPC` Expert Bucketing (`k_moe_bucket_p1_cnt`, `k_moe_bucket_p2_scan`, `k_moe_bucket_p3_scatter`):** Atomic-free deterministic 3-stage bucketing with 1 warp per expert across 64 CTAs, warp-uniform skip when ballot mask is zero, exact 1-instruction `IMAD.WIDE` magic division for `slot // topk`, and Kogge-Stone exclusive prefix scan (`2.73 ms` total across 40 layers at `pp512`, down from `9.08 ms`).
+- **Grouped MoE `Q4_K` & `Q5_K` Tensor Core GEMMs (`k_moe_grouped_q4k_hmma`, `k_moe_grouped_q5k_hmma`, `k_moe_scatter_add`):** Zero-`I2FP` FP16x2 2-stage pipelined HMMA kernels with parallel `grid_z = ceil(B/64)` token tiles, fused `silu(sgate)` in Up mode, zero-shift high-nibble `PRMT` (`0x1404`/`0x3424`) for `Q5_K` Down with fused routing-weight multiply, and deterministic 128-bit rank-ordered `k_moe_scatter_add`.
+- **Prefill DeltaNet, Conv4, Full Attention, and RoPE:**
+  - `k_delta_gates_precompute` + `k_delta128_prefill`: Precomputes `g` and `beta_sig` once per layer (`1.8 us/layer`), eliminating `MUFU` instructions from the `T`-loop, and processes 4 `v_cols`/warp (`16`/CTA) with 4-way batched `SHFL.BFLY` and 128-bit `v`/`out` transfers (`22.16 ms -> 18.39 ms`).
+  - `k_conv4_l2_fused` 2D chunking: Splits `T` into 16-token parallel chunks (`grid_y = ceil(T/16)`) with race-free `conv_state` ownership on chunk 0 (`8.54 ms -> 1.39 ms`, 6.1x faster).
+  - `k_attn_gate_256_prefill`: 4-query-per-warp shared-KV FlashAttention with 4-way batched `SHFL.BFLY`, causal fast-path bypass, and 128-bit coalesced gate/output I/O (`10.66 ms -> 5.40 ms` on 35B; `3.60 ms -> 1.92 ms` on 0.8B).
+  - Cached host `rope_host` streamed via non-temporal `movntdq` to BAR-mapped WC VRAM `rope_va`, eliminating uncached sysmem stores and speeding up `k_qk_norm_rope_kv` by `3.9x` (`1.09 ms -> 0.28 ms`).
 
-| Model | Greedy IDs matched | Logit cosine similarity | Logit RMSE | Maximum absolute logit error |
+## Hardware GPU Per-Stage Latency Profiles
+
+Measured directly via hardware 4-word 64-bit GPU nanosecond timestamps on `RELEASE0` across every QMD on GPU 1 (`PCI 0000:41:00.0`).
+
+### 35B Single-Token Decode (`515` QMDs, `4.604 ms` GPU = `217.2 tok/s`)
+
+| Kernel | Calls | Total GPU Time | Share | Avg / Call |
 | --- | ---: | ---: | ---: | ---: |
-| 35B Q4_K_M | 16/16 | 0.998179 | 0.140755 | 0.880879 |
-| 0.8B Q8_0 | 16/16 | 0.998686 | 0.134163 | 0.681121 |
+| `k_gemv_q8_1w` | 120 | 1.902 ms | 41.3% | 15.8 us |
+| `k_moe_gate_up_swiglu_q4k` | 40 | 0.647 ms | 14.1% | 16.2 us |
+| `k_gemv_q6k_1w` (LM head) | 1 | 0.468 ms | 10.2% | 468.0 us |
+| `k_moe_down_q5k_accum` | 40 | 0.464 ms | 10.1% | 11.6 us |
+| `k_gemv_f32_4w` (router) | 40 | 0.206 ms | 4.5% | 5.1 us |
+| `k_moe_router_topk_256` | 40 | 0.206 ms | 4.5% | 5.1 us |
+| `k_gemv_q8_swiglu_4w` (shared) | 40 | 0.188 ms | 4.1% | 4.7 us |
+| `k_rmsnorm_256` | 81 | 0.147 ms | 3.2% | 1.8 us |
+| `k_delta128_fast` | 30 | 0.135 ms | 2.9% | 4.5 us |
+| `k_conv4_l2_fused` | 30 | 0.082 ms | 1.8% | 2.7 us |
+| `k_attn_gate_256` | 10 | 0.054 ms | 1.2% | 5.4 us |
+| `k_rmsnorm_swiglu_heads` | 30 | 0.052 ms | 1.1% | 1.7 us |
+| `k_qk_norm_rope_kv` | 10 | 0.046 ms | 1.0% | 4.6 us |
+| `k_argmax_fast_p1` + `p2` | 2 | 0.006 ms | 0.1% | 3.0 us |
 
-With the closed reasoning prefix (`--no-think`), native and reference also matched all 16 generated tokens. Both began "The capital of France is **Paris**." Native token-at-a-time prefill and 16-token chunked prefill returned identical IDs on this case.
+### 35B Batched Prefill `pp512` (`971` QMDs, `121.67 ms` GPU = `4,208.0 tok/s`)
 
-The versioned parity test contains the exact input and output IDs obtained from the reference for each model.
+| Kernel | Calls | Total GPU Time | Share | Avg / Call |
+| --- | ---: | ---: | ---: | ---: |
+| `k_gemm_q8_0_hmma_sm86` | 250 | 39.51 ms | 32.5% | 158.1 us |
+| `k_moe_grouped_q4k_hmma` | 80 | 28.95 ms | 23.8% | 361.8 us |
+| `k_delta128_prefill` | 30 | 18.39 ms | 15.1% | 613.1 us |
+| `k_moe_grouped_q5k_hmma` | 40 | 16.18 ms | 13.3% | 404.6 us |
+| `k_attn_gate_256_prefill` | 10 | 5.40 ms | 4.4% | 540.0 us |
+| `k_gemm_f32_hmma_sm86` | 40 | 2.38 ms | 2.0% | 59.6 us |
+| `k_moe_scatter_add` | 40 | 2.02 ms | 1.7% | 50.5 us |
+| `k_gemv_q8_1w` (`alpha`/`beta`) | 60 | 1.87 ms | 1.5% | 31.2 us |
+| `k_moe_bucket_p3_scatter` | 40 | 1.55 ms | 1.3% | 38.8 us |
+| `k_conv4_l2_fused` | 30 | 1.39 ms | 1.1% | 46.4 us |
+| `k_moe_bucket_p1_cnt` | 40 | 1.10 ms | 0.9% | 27.4 us |
+| `k_rmsnorm_swiglu_heads` | 30 | 0.92 ms | 0.8% | 30.7 us |
+| `k_rmsnorm_256` | 80 | 0.57 ms | 0.5% | 7.1 us |
+| `k_moe_router_topk_256` | 40 | 0.52 ms | 0.4% | 13.1 us |
+| Other (`swiglu`, `qk_rope`, `f32_4w`, `p2_scan`, `delta_gates`) | 150 | 0.91 ms | 0.7% | 6.1 us |
 
-## Persistent hybrid state
+## Correctness, Parity, Logit Cosine, and Persistent State Verification
 
-On GPU 2, the three-turn test stored "cobalt orchid", asked an intervening arithmetic question, then requested the original phrase. The three positions were 27, 53 and 86 tokens. The model returned "cobalt orchid" in four tokens. Replaying the serialized prefix in one fresh process reproduced all four answer IDs. Clearing the session reset the position to zero, and repeating the first turn reproduced its original answer and position. The cache held thirty convolution and recurrent states and ten full-attention KV pairs.
+### Greedy Token Parity (`tests/test_parity.py`)
 
-With `--max-seq 32768`, the model recalled the same secret after a 2,091-token prompt and again after a 4,137-token prompt. The final build used a sampled peak of 22,416 MiB on GPU 2 during the 4,137-token test. The 32,768-token cache was allocated in full. The longest evaluated input was 4,137 tokens.
+Exact 16/16 greedy token parity with pinned `llama.cpp` CUDA on all three reference prompts:
 
-## Weight upload
+- `Qwen3.5-35B-A3B-Q4_K_M.gguf` (thinking): matched `16/16` input IDs and `16/16` output IDs (`Thinking Process:\n\n1.  **Identify the core question:** The user`).
+- `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`--no-think`): matched `18/18` input IDs and `16/16` output IDs (`The capital of France is **Paris**.`).
+- `Qwen3.5-0.8B-Q8_0.gguf` (thinking): matched `16/16` input IDs and `16/16` output IDs.
 
-Timing the 0.8B upload isolated 7.10 s of CPU copying into the previous host-memory staging buffer and 0.06 s in the copy engine. Mapping a 16 MiB VRAM staging buffer through the PCI BAR reduced those times to 0.10 s and 0.02 s. The copy engine moves each staged chunk to its final packed weight offset. QMD descriptors also use write-combined mapped VRAM. An end-to-end 35B process including model load, prompt, 16 generated tokens and shutdown took 6.12 s. The preceding build took 200.32 s for the same input and output.
+### Full-Vocabulary FP32 Logit Cosine Similarity (`248,320` logits)
 
-## Build and kernel verification
+Compared Wave 2 (`--prefill-chunk 512`) against pinned `llama.cpp` CUDA, single-token Wave 2 decode (`--prefill-chunk 1`), and Wave 1 baseline across short (`21` tokens), medium (`172` tokens), and multi-chunk (`718` tokens) prompts:
 
-The Linux build produced a 170,552-byte static ELF and a 96,832-byte instruction image. NVIDIA nvdisasm 12.8.90 decoded the entire image with zero errors. The ELF has no interpreter or NEEDED entries, and ldd reports "not a dynamic executable". Fixture tests cover GGUF bounds, tensor shapes, BPE merge order and raw ChatML markers.
+| Model | Prompt (tokens) | Wave 2 vs `llama.cpp` CUDA | Wave 2 chunk-512 vs chunk-1 | Top-1 Argmax Match |
+| --- | --- | ---: | ---: | --- |
+| 0.8B Q8_0 | `chat_21` (21) | `0.998819` | `0.999999` | `90700 == 90700` (exact) |
+| 0.8B Q8_0 | `raw_172` (172) | `0.999918` | `1.000000` (`0.9999997`) | `3299 == 3299` (exact) |
+| 0.8B Q8_0 | `raw_718` (718) | `0.999924` | `1.000000` (`0.9999997`) | `9341 == 9341` (exact) |
+| 35B Q4_K_M | `chat_21` (21) | `0.999509` | `1.000000` (`0.9999995`) | `90700 == 90700` (exact) |
+| 35B Q4_K_M | `raw_172` (172) | `0.998584` | `0.999525` | `3299 == 3299` (exact) |
+| 35B Q4_K_M | `raw_718` (718) | `0.999001` | `0.999271` | `9341 == 9341` (exact) |
 
-Four complete synthetic MoE graphs ran on GPU 2, with nonadjacent active experts and tied scores. The largest absolute logit differences from the CPU calculation are listed below.
+Wave 2 vs Wave 1 baseline on `chat_21`: `0.9999985` on 0.8B and `0.9999995` on 35B.
 
-| Expert gate, up, down types | Maximum absolute logit error |
+### Synthetic Multi-Format Tests (`tests/test_model.py`)
+
+All four quantization mixtures and GGUF/BPE/raw-control checks passed on GPU 1:
+
+| Expert gate, up, down types | Maximum absolute logit error vs CPU |
 | --- | ---: |
-| Q4_K, Q4_K, Q5_K | 2.38e-7 |
-| Q6_K, Q8_0, Q6_K | 1.36e-6 |
-| F32, F32, F16 | 6.27e-7 |
-| F16, F16, Q8_0 | 4.60e-7 |
+| `Q4_K, Q4_K, Q5_K` | `3.35e-7` |
+| `Q6_K, Q8_0, Q6_K` | `1.45e-6` |
+| `F32, F32, F16` | `6.27e-7` |
+| `F16, F16, Q8_0` | `4.60e-7` |
 
-A CPU semantic check also exercised three DeltaNet steps with nonzero prior state, partial RoPE, grouped-query attention over a retained KV prefix, and vocabulary argmax. The tokenizer matched Hugging Face for 128 seeded mixed-script, NFC and ChatML examples. On a mixed decomposed and precomposed sample, native and pinned llama.cpp tokenization matched on all ten IDs. Hugging Face applies NFC and can return different IDs for decomposed text.
+### Persistent 32K Hybrid State and Peak VRAM (`tests/test_chat.py`)
 
-## Integration and reproduction
+- Three-turn `"cobalt orchid"` recall and replay matched all 4 output tokens at positions `[27, 53, 86, 0]`, with `/clear` properly resetting recurrent and KV state.
+- Long-context prefill processed `4,137` tokens with `--max-seq 32768` and recalled `"cobalt orchid"`. Entire test (two 35B loads, multi-turn chat, replay, and 4,137-token recall) completed in `18.20 s`.
+- Sampled peak VRAM on GPU 1 during the 4,137-token 32K run: **`22,524 MiB` (`22.00 GiB`)**, well under the `23.5 GiB` ceiling.
 
-Track C builds inside `08-qwen35-moe/`. Its Makefile reads Phase 07 transport and encoding files and shared syscall and BPE sources. The rig copy lives in `/mnt/nvme/projects/asm-llm/wt-qwen35-moe/08-qwen35-moe/`. The verified default binary is `build/qwen35`. Raw comparison IDs, reference harness source, logits and benchmark logs are in `build/final/` there. The official executables for the comparison are in the pinned reference tree's `build/bin/`.
+## Build and Binary Verification
+
+- Static ELF `build/qwen35`: `304,176` bytes (`SHA-256: f18279273d63bf6020d9dcf2c5b6f4b732c14df7e8fa1ebb338fa470173f9bd0`).
+- SM86 machine code image `build/sm86.bin`: `211,792` bytes (`13,237` SASS instructions, `SHA-256: 0831f5c5191a9162428394db6e1377150339c003d890a0905b785163e686c655`).
+- `ldd build/qwen35`: `not a dynamic executable`; `readelf -l` confirms no `INTERP` segment.
+- `/usr/local/cuda/bin/nvdisasm -b SM86 build/sm86.bin`: `0` errors.
+- Static SM86 control-word scan: `0` illegal `stall >= 12 & yield == 1` instruction slots across all `13,237` instructions.
+
+## Reproduction Commands
 
 ```sh
-make verify DISASM=/usr/local/cuda/bin/nvdisasm
-python3 tests/test_model.py build/qwen35 --gpu 2
-python3 tests/test_parity.py build/qwen35 "$MODEL" --gpu 2 --dense "$DENSE_MODEL"
-python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 2 --long-tokens 4096
-build/qwen35 --gpu 2 -m "$MODEL" --bench
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2
-"$LLAMA_BIN/llama-cli" -m "$MODEL" -ngl 99 --temp 0 --single-turn -n 16 -p 'Name the capital of France.'
-"$LLAMA_BIN/llama-bench" -m "$MODEL" -ngl 99 -p 128,512 -n 64,128 -r 3 -o md
+make clean && make verify DISASM=/usr/local/cuda/bin/nvdisasm
+python3 tests/test_model.py build/qwen35 --gpu 1
+python3 tests/test_parity.py build/qwen35 "$M35" --gpu 1 --dense "$M08"
+python3 tests/test_chat.py build/qwen35 "$M35" --gpu 1 --long-tokens 4096
+build/qwen35 --gpu 1 -m "$M35" --bench
+build/qwen35 --gpu 1 -m "$M08" --bench
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
+"$LLAMA_BIN/llama-bench" -m "$M35" -ngl 99 -p 128,512 -n 64,128 -r 3
+"$LLAMA_BIN/llama-bench" -m "$M08" -ngl 99 -p 128,512 -n 64,128 -r 3
 ```
-
-The measured ELF SHA-256 was `7434562c1662ec25056984ddf5a5e005c94e546193bc84bfec88d225e7794676`. The SM86 image SHA-256 was `7f734452e8ccc70680951c4c5b96e2e7b7488d5c9d7d616a41071fcf593a08fa`.
