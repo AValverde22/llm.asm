@@ -1,0 +1,71 @@
+idt: resb 4096
+tss: resb 104
+handle: resq 1
+system_table: resq 1
+bs: resq 1
+protocol: resq 1
+volume: resq 1
+file_handle: resq 1
+io_len: resq 1
+requested: resq 1
+fb: resq 1
+fb_size: resq 1
+rsdp: resq 1
+xsdt: resq 1
+mcfg: resq 1
+ivrs: resq 1
+dmar: resq 1
+map_ptr: resq 1
+map_len: resq 1
+map_capacity: resq 1
+map_key: resq 1
+desc_size: resq 1
+pt_base: resq 1
+pt_next: resq 1
+pt_limit: resq 1
+alloc_desc: resq 1
+alloc_end: resq 1
+alloc_next: resq 1
+alloc_limit: resq 1
+retry_seen: resq 1
+ga102_count: resq 1
+width: resd 1
+height: resd 1
+pixel_format: resd 1
+stride: resd 1
+desc_version: resd 1
+pci_count: resd 1
+cursor_x: resd 1
+cursor_y: resd 1
+foreground: resd 1
+masks: resd 4
+timer_port: resw 1
+pm1a: resw 1
+pm1b: resw 1
+slp_a: resb 1
+slp_b: resb 1
+have_s5: resb 1
+draw_enabled: resb 1
+probe_frame: resq 1
+fw_frame_count: resq 1
+fw_ranges: resq 6
+file_info: resb 512
+payloads: resq 4
+pci_list: resb 512*64
+bar_lengths: resb 512*64
+handle_count: resq 1
+pci_handles: resq 1
+resources: resq 1
+pci_location: resq 4
+gop_owner: resq 1
+high_assigned: resq 1
+cmdline: resb 64
+reserve_align 16
+resb 16384
+exception_top:
+resb 32768
+stack_top:
+reserve_align 4096
+guest_workspace: resb 32*4096
+fw_tables: resb 43*4096
+fw_frames: resq 20563
