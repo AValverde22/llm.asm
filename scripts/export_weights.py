@@ -704,6 +704,9 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
     rope_theta = float(rp["rope_theta"] if "rope_theta" in rp else tcfg["rope_theta"])
     rot_dim = int(head_dim * float(rp.get("partial_rotary_factor", 1.0)))
     tie_emb = bool(cfg.get("tie_word_embeddings", tcfg.get("tie_word_embeddings", True)))
+    if not tie_emb:
+        raise ExportError("tie_word_embeddings is false (untied lm_head); the .asmbin v3 layout has no "
+                          "separate lm_head slot, so this model is not supported")
     n_lk, n_lv = int(tcfg.get("linear_num_key_heads", 0)), int(tcfg.get("linear_num_value_heads", 0))
     lk_dim, lv_dim = int(tcfg.get("linear_key_head_dim", 0)), int(tcfg.get("linear_value_head_dim", 0))
     conv_k = int(tcfg.get("linear_conv_kernel_dim", 0))
