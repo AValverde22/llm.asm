@@ -55,6 +55,12 @@ endif
 else
 MATMUL_SRC := matmul
 endif
+# the qwen35 kernel's DeltaNet and attention paths are AVX2/FMA only
+ifeq ($(MODEL_ARCH),qwen35)
+ifneq ($(filter 1,$(SSE2) $(AVX1)),)
+$(error MODEL_ARCH=qwen35 needs AVX2: build it without SSE2=1 or AVX1=1)
+endif
+endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
