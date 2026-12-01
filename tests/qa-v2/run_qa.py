@@ -6,12 +6,12 @@ import sys
 import tempfile
 import time
 
-from boot import boot, boot_current
-from differential import PROMPTS, SAMPLES, boundary, chat, generation, needle, tokenizer, traced
-from rig import ENV, HERE, TARGETS, preflight, run
+from boot import ISOS, boot
+from differential import PROMPTS, SAMPLES, boundary, chat, generation, logit_cosine, needle, simulated, tokenizer, traced
+from rig import ENV, GPUInUse, HERE, HYBRID, TARGETS, preflight, run
 
 SECTIONS = ("static", "formats", "devices", "q4k", "tokenizer", "generation",
-            "boundary", "chat", "needle", "boot")
+            "boundary", "chat", "needle", "boot", "logits", "simulation")
 
 
 def cases(section):
@@ -22,8 +22,8 @@ def cases(section):
         from fuzz_gguf import formats
         yield from formats()
     elif section == "boot":
-        yield "qemu-ovmf", boot, ()
-        yield "qemu-ovmf-current", boot_current, ()
+        for model in ISOS:
+            yield model, boot, (model,)
     elif section == "devices":
         for mod, model in (("07", "0.6B"), ("08", "0.8B"), ("09", "asmbin")):
             yield mod, traced, (mod, model)
@@ -37,23 +37,38 @@ def cases(section):
             for policy in ("literal", "cli"):
                 yield f"{mod}/{policy}-in-user-turn", tokenizer, (mod, model, "special", policy)
     elif section == "generation":
-        for model in ("0.6B", "4B", "8B", "0.8B", "35B"):
-            mod = "08" if model in ("0.8B", "35B") else "07"
+        for model in ("0.6B", "4B", "8B", "14B", "32B", *HYBRID):
+            mod = "08" if model in HYBRID else "07"
             for key in PROMPTS:
                 if mod == "08" and key == "paragraphs":
                     continue
-                for precision in (("f16", "f32") if mod == "07" else ("f32",)):
-                    yield f"{model}/{key}/{precision}", generation, (mod, model, key, precision)
+                if mod == "08":
+                    for thinking in (False, True):
+                        mode = "think" if thinking else "no-think"
+                        yield f"{model}/{key}/{mode}", generation, (mod, model, key, "f32", thinking)
+                else:
+                    for precision in ("f16", "f32"):
+                        yield f"{model}/{key}/{precision}", generation, (mod, model, key, precision)
+    elif section == "logits":
+        for model in HYBRID:
+            for key in ("factual", "math", "code", "russian"):
+                for thinking in (False, True):
+                    mode = "think" if thinking else "no-think"
+                    yield f"{model}/{key}/{mode}", logit_cosine, (model, key, thinking)
+    elif section == "simulation":
+        for model in ("0.6B", "4B", "8B", "14B"):
+            yield model, simulated, (model,)
     elif section == "boundary":
         for mod, model in (("07", "0.6B"), ("08", "0.8B"), ("09", "asmbin")):
             for remaining in (-1, 0, 3):
-                name = "chat-reserve-16" if mod == "09" and remaining < 0 else f"space-{remaining}"
+                name = "chat-overlong" if mod == "09" and remaining < 0 else f"space-{remaining}"
                 yield f"{mod}/{name}", boundary, (mod, model, remaining)
     elif section == "chat":
-        for mod, model in (("07", "8B"), ("08", "35B"), ("09", "asmbin")):
-            yield mod, chat, (mod, model)
+        for mod, model in (("07", "8B"), ("07", "14B"), ("07", "32B"), ("08", "35B"), ("09", "asmbin")):
+            yield f"{mod}/{model}", chat, (mod, model)
     elif section == "needle":
-        for mod, model, lengths in (("07", "8B", (8192, 16384)), ("08", "35B", (8192,))):
+        for mod, model, lengths in (("07", "8B", (8192, 16384)), ("07", "14B", (8192,)),
+                                    ("07", "32B", (4096,)), ("08", "35B", (8192,))):
             for size in lengths:
                 for where in ("begin", "middle", "end"):
                     yield f"{model}/{size}/{where}", needle, (mod, model, size, where)
@@ -104,6 +119,8 @@ def execute(args, sections, parser):
             started = time.monotonic()
             try:
                 ok, evidence = fn(*params)
+            except GPUInUse:
+                raise
             except Exception as e:
                 ok, evidence = False, {"error": str(e)[:750]}
             failed += not ok
