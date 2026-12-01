@@ -205,7 +205,7 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 
 ## Qwen3.5-2B
 
-Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (29,768 bytes). The default build is unchanged: it produces the same 25,404-byte kernel as before, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions.
+Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (34,632 bytes with `FAST_Q8=1`, 33,992 with `FAST_Q8=0`). The default build is unchanged: it produces the same kernel as `main`, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions. At load it checks the v3 header, the layer descriptor table and every tensor extent against the module size, and stops with an `error: ...` line if the file is damaged or has a shape it cannot run.
 
 ```bash
 # Export (Qwen3.5 is detected from config.json and written as v3, about 2.0 GB)
@@ -220,7 +220,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 8 \
 # Makefile shortcuts (RAM defaults to 4G with MODEL_ARCH=qwen35)
 make os-run MODEL_ARCH=qwen35 SMP=8 CMDLINE='prompt="Say hi in 5 words." print_tokens=1 shutdown=1'
 make os-iso MODEL_ARCH=qwen35 MODEL=models/qwen35-2b-q8_0-v3.asmbin
-make os-iso-dual     # one ISO with a GRUB menu entry for each kernel/model pair
+make os-iso-dual     # one ISO, GRUB menu: MODEL on the default kernel, MODEL2 on the qwen35 kernel
 python3 scripts/verify_qwen35.py --smp 1,4,8,16
 ```
 
@@ -228,6 +228,7 @@ The module is about 2 GB, so the guest needs `-m 4G`. The chat template is the s
 
 Checks:
 - `scripts/verify_qwen35.py` boots the kernel on a fixed prompt and compares the prompt token ids and the generated ids with the Hugging Face float32 reference stored in `scripts/qwen35/golden_2b.json`. `scripts/qwen35/ref_numpy.py` is a small numpy implementation of the same model used to cross-check the layer math. Prompt `Say hi in 5 words.` gives the 19 reference prompt ids and `Hello there!` (ids 9419, 1017, 0) at 1, 4, 8 and 16 vCPUs.
+- `scripts/test_model_check_v3.py` boots damaged copies of the v3 file (truncated, descriptor table or a tensor past the end, unknown flag bits, unknown layer type, ...) and expects each one to stop with its own error line.
 - Greedy tokens are identical across vCPU counts on the prompts tried.
 - Against the Hugging Face float32 reference, three longer prompts (Italian, code with indentation, a 150-token paragraph; 32 generated tokens each) follow the reference until one position each (tokens 21, 31 and 5), where the reference's two best candidates were 0.004, 0.076 and 0.033 logit apart; the text stays coherent. On the code prompt the logit difference to the reference is about 0.085 rms, the same size as for an independent numpy int8 emulation of this kernel (0.079), so the flips look like W8A8 rounding noise. This was analysed in depth on that one prompt only.
 
@@ -238,7 +239,7 @@ Limits:
 - Needs 4 GiB of guest RAM.
 - Prefill is not batched.
 - Tested at positions up to about 190. Sampling with `temp` > 0 was not tested for this model.
-- `FAST_Q8=1` (the default) is the configuration that was tested. `FAST_Q8=0` builds and links but was not run on the model.
+- `FAST_Q8=1` (the default) is the configuration that was tested most. `FAST_Q8=0` passes `scripts/verify_qwen35.py` at 1 and 8 vCPUs.
 
 ---
 
