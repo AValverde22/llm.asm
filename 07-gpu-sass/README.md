@@ -7,6 +7,8 @@ make
 build/asm-llm-gpu -m Qwen3-8B-Q8_0.gguf --gpu 0 --chat --kv-fp16 --max-seq 16384
 ```
 
+The GPU index follows PCI domain, bus, slot and function order. For CUDA reference runs on this rig, use `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0` to select the same card as `--gpu 0`.
+
 Chat retains the KV cache across turns. Use `/stats` to inspect occupancy and the last turn's throughput, `/clear` to start an empty conversation, and `/quit`, `/exit`, or EOF to leave. FP32 KV remains the default for compatibility. FP16 KV halves cache storage. The verification commands, native tensor ABI, measured performance and model coverage are in [the engineering report](ENGINEERING.md).
 
 - **Zero `libcuda.so`** / zero `libcudart.so` / zero CUDA driver API
@@ -69,7 +71,7 @@ Verified 3-run bitwise determinism (`det=True`) and greedy token parity against 
 ## Architecture
 
 ### 1. Pure-NASM NVRM / UVM User-Space Driver (`nvrm.asm`, `nvrm_consts.inc`)
-- Opens `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm` directly via `SYS_openat` and `SYS_ioctl`.
+- Opens `/dev/nvidiactl`, the selected card’s `/dev/nvidia<minor>`, and `/dev/nvidia-uvm` directly via `SYS_openat` and `SYS_ioctl`.
 - Allocates `NV01_ROOT_CLIENT`, `NV01_DEVICE_0`, `NV20_SUBDEVICE_0`, `FERMI_VASPACE_A` (UVM), `KEPLER_CHANNEL_GROUP_A`, `FERMI_CONTEXT_SHARE_A`, `TURING_USERMODE_A` (BAR0 doorbell at `+0x90`), `AMPERE_CHANNEL_GPFIFO_A (0xC56F)`, `AMPERE_COMPUTE_B (0xC7C0)`, and `AMPERE_DMA_COPY_B (0xC7B5)`.
 - Maps GDDR6X VRAM and coherent low-VA sysmem directly into GPU + CPU address spaces via UVM external ranges (identity VA: CPU pointer == GPU VA).
 - Uploads `.asmbin` v2 weights over PCIe Gen4 ReBAR Write-Combining BAR1 (~300 ms), with automatic 16 MiB staging + Ampere Copy Engine (`0xC7B5`) DMA fallback for 256 MB BAR1 systems.

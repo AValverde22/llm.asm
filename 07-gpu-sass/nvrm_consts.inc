@@ -81,6 +81,8 @@
 ; nv_ioctl_card_info_t (72 bytes)
 %define CARDINFO_SIZE           72
 %define CARDINFO_VALID          0
+%define CARDINFO_PCI_DOMAIN     4
+%define CARDINFO_PCI_BUS        8       ; bus, slot, function, padding
 %define CARDINFO_GPU_ID         16
 %define CARDINFO_FB_SIZE        48
 %define CARDINFO_MINOR          56

@@ -126,6 +126,7 @@ extern k_copy_last_x
 %define GMOD_SIZE           416
 
 %define MAX_PREFILL_CHUNK   512
+%define BATCH_PREFETCH_BYTES 16384
 section .bss
 alignb 8
 bp_slot_base: resq 1
@@ -249,7 +250,7 @@ patch_qmd_kernel:
     mov     [rdi + 8*4], eax
     shr     rax, 32
     and     eax, 0x1ff
-    or      eax, ((16384 >> 8) << 9) | (QMD_SASS_SM86 << 24)
+    or      eax, ((BATCH_PREFETCH_BYTES >> 8) << 9) | (QMD_SASS_SM86 << 24)
     mov     [rdi + 51*4], eax
     mov     [rdi + 12*4], edx
     mov     [rdi + 13*4], ecx
@@ -755,10 +756,12 @@ gpu_model_init:
     mov     [rbp + GMOD_VRAM_FNORM], rcx
 
 .code:
-    ; 6. Allocate VRAM for hand-assembled SM86 SASS kernels (128 KiB) & upload!
+    ; A QMD prefetch starts at the selected kernel, even near the end of
+    ; the image. Cover the entire window across the following VRAM gap.
     lea     rdi,[rel sass_kernels_end]
     lea     rax,[rel sass_kernels_start]
     sub     rdi,rax
+    add     rdi,BATCH_PREFETCH_BYTES
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax

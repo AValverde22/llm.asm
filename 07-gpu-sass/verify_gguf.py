@@ -15,7 +15,7 @@ args.add_argument("--only", choices=("parity", "incremental", "long"),
                   help="run one check in isolation")
 args.add_argument("--asmbin", type=Path, help="matching legacy weights, if available")
 opts = args.parse_args()
-env = dict(os.environ, CUDA_VISIBLE_DEVICES="0")
+env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="0")
 
 
 def run(argv, stdin=None):

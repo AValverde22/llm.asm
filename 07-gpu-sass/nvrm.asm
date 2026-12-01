@@ -932,22 +932,37 @@ gpu_init:
     test    rax, rax
     js      .err6
 
-    ; Walk card_info array to find valid entry #r12d
-    lea     rsi, [rel g_card_info]
-    xor     ecx, ecx                    ; total scanned
-    xor     edx, edx                    ; valid count
+    ; Number valid devices by PCI domain, bus, slot and function. The RM
+    ; array uses device-minor order, which can change across driver loads.
+.select_card:
+    lea     rsi,[rel g_card_info]
+    mov     ecx,64
+    mov     r8,-1                       ; lowest remaining PCI address
+    xor     edi,edi                     ; selected record
 .scan_cards:
-    cmp     ecx, 64
-    jae     .err7
-    cmp     byte [rsi + CARDINFO_VALID], 0
+    cmp     byte [rsi+CARDINFO_VALID],0
     je      .next_card
-    cmp     edx, r12d
-    je      .found_card
-    inc     edx
+    mov     eax,[rsi+CARDINFO_PCI_DOMAIN]
+    shl     rax,24
+    mov     edx,[rsi+CARDINFO_PCI_BUS]
+    bswap   edx
+    shr     edx,8
+    or      rax,rdx
+    cmp     rax,r8
+    cmovb   rdi,rsi
+    cmovb   r8,rax
 .next_card:
-    add     rsi, CARDINFO_SIZE
-    inc     ecx
-    jmp     .scan_cards
+    add     rsi,CARDINFO_SIZE
+    dec     ecx
+    jnz     .scan_cards
+    test    rdi,rdi
+    jz      .err7
+    mov     rsi,rdi
+    test    r12d,r12d
+    jz      .found_card
+    mov     byte [rdi+CARDINFO_VALID],0
+    dec     r12d
+    jmp     .select_card
 
 .found_card:
     mov     eax, [rsi + CARDINFO_GPU_ID]
