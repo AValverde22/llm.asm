@@ -7,7 +7,9 @@ to_engine: resd 2
 from_engine: resd 2
 child_pid: resq 1
 parent_pid: resq 1
-child_argv: resq 4
+child_argv: resq 20
+engine_extra_args: resq 16
+engine_extra_count: resq 1
 child_env: resq 1
 engine_busy: resd 1
 outstanding: resd 1
@@ -124,6 +126,17 @@ engine_child:
     mov qword [child_argv+8], opt_model
     mov rax, [model]
     mov [child_argv+16], rax
+    xor ecx, ecx
+    mov r8, [engine_extra_count]
+.extra_lp:
+    cmp rcx, r8
+    jae .extra_done
+    mov rax, [engine_extra_args+rcx*8]
+    mov [child_argv+24+rcx*8], rax
+    inc rcx
+    jmp .extra_lp
+.extra_done:
+    mov qword [child_argv+24+rcx*8], 0
     mov esi, child_argv
     mov rdx, [child_env]
     mov eax, 59

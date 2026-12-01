@@ -261,7 +261,9 @@ class CliTests(unittest.TestCase):
                                text=True, env=self.env, timeout=3, check=True)
             args = json.loads(p.stdout)
             if mode == "serve":
-                self.assertEqual(args, ["--model", str(self.model), "--template", "llama3"])
+                self.assertEqual(args, ["--model", str(self.model), "--template", "llama3",
+                                        "--engine", str(self.root / "asm-llm-gpu"),
+                                        "--engine-arg", "--serve-abi"])
             else:
                 self.assertEqual(args[:2], ["-m", str(self.model)])
 
@@ -469,5 +471,5 @@ if __name__ == "__main__":
     EXE = opts.executable.resolve()
     REAL = opts.real
     SERVER = opts.server.resolve() if opts.server else None
-    DENSE_FIXTURE = Path(__file__).resolve().parents[2] / "07-gpu-sass/test_gguf_loader.py"
+    DENSE_FIXTURE = Path(__file__).resolve().parents[2] / "dense/test_gguf_loader.py"
     unittest.main(argv=["test_cli"], verbosity=2)

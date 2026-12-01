@@ -44,6 +44,10 @@ arg_raw: db '--raw',0
 arg_prompt: db '-p',0
 arg_temp: db '--temp',0
 arg_server_model: db '--model',0
+arg_server_engine: db '--engine',0
+arg_server_earg: db '--engine-arg',0
+arg_server_mock: db '--mock',0
+arg_serve_abi: db '--serve-abi',0
 arg_template: db '--template',0
 tmpl_llama: db 'llama3',0
 tmpl_chatml: db 'chatml',0
@@ -53,14 +57,18 @@ num128: db '128',0
 proc_exe: db '/proc/self/exe',0
 env_dense: db 'LLM_ASM_DENSE=',0
 env_hybrid: db 'LLM_ASM_HYBRID=',0
+env_multi: db 'LLM_ASM_MULTI=',0
 env_server: db 'LLM_ASM_SERVER=',0
 bin_dense: db 'asm-llm-gpu',0
 bin_hybrid: db 'qwen35',0
+bin_multi: db 'multi-arch',0
 bin_server: db 'asm-llm-server',0
-tree_dense: db '../../07-gpu-sass/build/asm-llm-gpu',0
-tree_hybrid: db '../../08-qwen35-moe/build/qwen35',0
-tree_server: db '../../12-http-server/build/asm-llm-server',0
+tree_dense: db '../../dense/build/asm-llm-gpu',0
+tree_hybrid: db '../../qwen35-moe/build/qwen35',0
+tree_multi: db '../../multi-arch/build/multi-arch',0
+tree_server: db '../../http-server/build/asm-llm-server',0
 name_qwen3: db 'qwen3',0
+name_qwen3moe: db 'qwen3moe',0
 name_qwen2: db 'qwen2',0
 name_llama: db 'llama',0
 name_qwen35: db 'qwen35',0
@@ -80,9 +88,12 @@ backend: resq 1
 environ: resq 1
 command: resd 1
 hybrid: resb 1
+multi_arch: resb 1
 known_arch: resb 1
 is_llama: resb 1
 custom_backend: resb 1
+serve_engine: resq 1
+serve_engine_path: resb 4352
 context: resq 1
 reserve: resq 1
 cards: resq MAX_CARDS
@@ -306,10 +317,15 @@ choose_arch:
 %endmacro
     ARCH_IS name_qwen35,.hybrid
     ARCH_IS name_moe,.hybrid
+    ARCH_IS name_qwen3moe,.qwen3moe
     ARCH_IS name_llama,.llama
     ARCH_IS name_qwen3,.qwen3
     ARCH_IS name_qwen2,.known
     ret
+.qwen3moe:
+    mov qword [server_template],name_qwen3
+    mov byte [multi_arch],1
+    jmp .known
 .llama:
     mov qword [server_template],tmpl_llama
     mov byte [is_llama],1
@@ -356,6 +372,13 @@ select_backend:
     mov r14,env_dense
     mov r15,bin_dense
     mov ebp,tree_dense
+    cmp byte [multi_arch],0
+    je .chk_hybrid
+    mov r14,env_multi
+    mov r15,bin_multi
+    mov ebp,tree_multi
+    jmp .env
+.chk_hybrid:
     cmp byte [hybrid],0
     je .env
     mov r14,env_hybrid
@@ -416,6 +439,71 @@ select_backend:
     test rax,rax
     jnz backend_error
 .done:
+    cmp dword [command],SERVE
+    je resolve_serve_engine
+    ret
+
+; In `llm-asm serve MODEL`, if the user did not specify --mock or --engine and
+; a sibling GPU engine executable exists next to llm-asm (e.g. 00-engine/bin/),
+; auto-wire `--engine <sibling> --engine-arg --serve-abi`.
+resolve_serve_engine:
+    cmp byte [known_arch],0
+    je .ret
+    ; Check if user already passed --mock or --engine in arg_tail
+    xor ebx,ebx
+.scan:
+    cmp rbx,[tail_count]
+    jae .find
+    mov rdi,[arg_tail+rbx*8]
+    mov rsi,arg_server_mock
+    call str_eq
+    test eax,eax
+    jnz .ret
+    mov rdi,[arg_tail+rbx*8]
+    mov rsi,arg_server_engine
+    call str_eq
+    test eax,eax
+    jnz .ret
+    inc rbx
+    jmp .scan
+.find:
+    mov r15,bin_dense
+    cmp byte [hybrid],0
+    je .chk_m
+    mov r15,bin_hybrid
+    jmp .try_sib
+.chk_m:
+    cmp byte [multi_arch],0
+    je .try_sib
+    mov r15,bin_multi
+.try_sib:
+    mov eax,89                      ; readlink(/proc/self/exe)
+    mov edi,proc_exe
+    mov esi,serve_engine_path
+    mov edx,4096
+    syscall
+    cmp rax,4096
+    jae .ret
+    lea r12,[serve_engine_path+rax]
+.sl:
+    cmp r12,serve_engine_path
+    jbe .ret
+    cmp byte [r12-1],'/'
+    je .copy
+    dec r12
+    jmp .sl
+.copy:
+    mov rdi,r12
+    mov rsi,r15
+    call copy_z
+    mov eax,21                      ; access(X_OK)
+    mov rdi,serve_engine_path
+    mov esi,1
+    syscall
+    test rax,rax
+    jnz .ret
+    mov qword [serve_engine],serve_engine_path
+.ret:
     ret
 executable:
     mov eax,21                      ; access(X_OK)
@@ -443,6 +531,16 @@ build_argv:
     mov eax,arg_template
     stosq
     mov rax,[server_template]
+    stosq
+    cmp qword [serve_engine],0
+    je .tail
+    mov eax,arg_server_engine
+    stosq
+    mov rax,[serve_engine]
+    stosq
+    mov eax,arg_server_earg
+    stosq
+    mov eax,arg_serve_abi
     stosq
     jmp .tail
 .model:

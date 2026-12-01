@@ -1,8 +1,8 @@
-DENSE := ../07-gpu-sass
-MOE := ../08-qwen35-moe
-SHARED := ../shared
+DENSE := ../dense
+MOE := ../qwen35-moe
+SHARED := ../../shared
 vpath %.asm ./base_kernels:$(DENSE):$(SHARED)
-ASM := nasm -Werror -f elf64 -I./ -I./base_kernels/ -I$(DENSE)/ -I$(SHARED)/ -I$(MOE)/
+ASM := nasm -Werror -f elf64 -I./ -I./base_kernels/ -I../http-server/ -I$(DENSE)/ -I$(SHARED)/ -I$(MOE)/
 OBJS := $(addprefix build/,main.o gpu_model.o gguf_loader.o tokenizer_gguf.o nvrm.o kernels_sm86.o kernels_moe.o syscalls.o tokenizer.o math.o)
 .PHONY: all clean audit
 all: build/multi-arch

@@ -1,8 +1,8 @@
 NASM ?= nasm
 LD ?= ld
 BUILD := build
-BASE := ../07-gpu-sass
-SHARED := ../shared
+BASE := ../dense
+SHARED := ../../shared
 ASMFLAGS := -Werror -f elf64 -I$(SHARED)/ -I$(BASE)/
 
 .PHONY: all test

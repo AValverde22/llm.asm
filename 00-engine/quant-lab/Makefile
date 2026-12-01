@@ -15,8 +15,8 @@ build/dequant.o: dequant.asm | build
 build/dequant.so: build/dequant.o
 	$(CC) -shared -nostdlib -Wl,-z,noexecstack -o $@ $<
 
-build/kernels.o: kernels.asm quant_sm86.inc attention_sm86.inc ../07-gpu-sass/sass_sm86.inc ../07-gpu-sass/q4k/sass_q4k_ext.inc | build
-	$(NASM) -Wall -Werror -I../07-gpu-sass/ -f elf64 $< -o $@
+build/kernels.o: kernels.asm quant_sm86.inc attention_sm86.inc ../dense/sass_sm86.inc ../dense/q4k/sass_q4k_ext.inc | build
+	$(NASM) -Wall -Werror -I../dense/ -f elf64 $< -o $@
 
 check: check-cpu check-sass check-model
 

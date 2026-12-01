@@ -3,9 +3,9 @@
 
 NASM      := nasm
 LD        := ld
-SHARED    := ../shared
+SHARED    := ../../shared
 BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I. -I$(SHARED)
+NASMFLAGS := -Werror -f elf64 -I. -I../http-server -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \

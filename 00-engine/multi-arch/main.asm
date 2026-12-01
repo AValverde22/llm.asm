@@ -42,6 +42,8 @@ opt_topp: db "--top-p",0
 opt_seed: db "--seed",0
 opt_tokonly: db "--tokenize-only",0
 opt_chat: db "--chat",0
+opt_serve_abi: db "--serve-abi",0
+opt_model_long: db "--model",0
 opt_tg: db "--bench-tg",0
 cmd_clear: db "/clear",0
 cmd_stats: db "/stats",0
@@ -106,6 +108,9 @@ input_pos: resq 1
 input_end: resq 1
 tokenize_only: resq 1
 cfg_chat: resq 1
+cfg_serve_abi: resq 1
+cfg_gpu_set: resq 1
+cfg_kv_set: resq 1
 cfg_bench_tg: resq 1
 kv_pos: resq 1
 turn_limit: resq 1
@@ -188,8 +193,16 @@ _start:
     lea     rsi,[opt_chat]
     call    str_eq
     test    eax,eax
-    jz      .try_bench
+    jz      .try_serve_abi
     mov     qword [cfg_chat],1
+    jmp     .advance
+.try_serve_abi:
+    mov     rdi,r14
+    lea     rsi,[opt_serve_abi]
+    call    str_eq
+    test    eax,eax
+    jz      .try_bench
+    mov     qword [cfg_serve_abi],1
     jmp     .advance
 .try_bench:
     mov     rdi,r14
@@ -213,6 +226,7 @@ _start:
     test    eax,eax
     jz      .try_full
     mov     dword [kv_fp16],1
+    mov     qword [cfg_kv_set],1
     jmp     .advance
 .try_full:
     mov     rdi,r14
@@ -221,10 +235,17 @@ _start:
     test    eax,eax
     jz      .try_model
     mov     dword [kv_fp16],0
+    mov     qword [cfg_kv_set],1
     jmp     .advance
 .try_model:
     mov     rdi, r14
     lea     rsi, [rel opt_m]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_m
+
+    mov     rdi, r14
+    lea     rsi, [rel opt_model_long]
     call    str_eq
     test    eax, eax
     jnz     .set_m
@@ -340,6 +361,7 @@ _start:
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel cfg_gpu_idx], rax
+    mov     qword [rel cfg_gpu_set], 1
     inc     rbx
     jmp     .arg_lp
 
@@ -399,6 +421,17 @@ _start:
     ja .show_usage
     cmp     qword [rel cfg_model], 0
     je      .show_usage
+
+    cmp     qword [rel cfg_serve_abi], 0
+    je      .serve_defaults_done
+    cmp     qword [rel cfg_gpu_set], 0
+    jne     .serve_kv_chk
+    mov     qword [rel cfg_gpu_idx], 0
+.serve_kv_chk:
+    cmp     qword [rel cfg_kv_set], 0
+    jne     .serve_defaults_done
+    mov     dword [rel kv_fp16], 1
+.serve_defaults_done:
 
     mov     edi, 2
     lea     rsi, [rel msg_banner]
@@ -464,6 +497,8 @@ _start:
     add     rsp, 16
 
 .begin_prompts:
+    cmp     qword [rel cfg_serve_abi], 0
+    jne     serve_abi_loop
     ; 2. Tokenize prompt (or synthesize N tokens when --bench-pp N is set)
     lea     rbx, [rel g_ctx]
     mov     rax,[rbx+CTX_MAX_SEQ]
@@ -904,3 +939,4 @@ _start:
 %include "chat_io.inc"
 
 %include "sampling.inc"
+%include "serve_abi.inc"

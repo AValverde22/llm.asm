@@ -438,7 +438,7 @@ encode_text:
     mov rdi,[out_end]
     ret
 ; Decode one token to stdout. Vocabulary symbols use the GPT byte mapping.
-write_token:
+decode_token_piece:
     mov rax,[vstrings+rdi*8]
     lea rsi,[rax+8]
     mov rdx,[rax]
@@ -448,7 +448,7 @@ write_token:
     xor ebx,ebx
 .loop:
     cmp rsi,rdx
-    jae .write
+    jae .done
     call utf8
     cmp eax,511
     ja bad_vocab
@@ -456,10 +456,13 @@ write_token:
     mov [merge_buf+rbx],al
     inc ebx
     jmp .loop
-.write:
-    mov edi,1
+.done:
     lea rsi,[merge_buf]
     mov rdx,rbx
+    ret
+write_token:
+    call decode_token_piece
+    mov edi,1
     jmp sys_write_all
 
 section .bss

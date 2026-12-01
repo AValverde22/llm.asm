@@ -3,8 +3,8 @@
 
 NASM      := nasm
 LD        := ld
-SHARED    := ../shared
-GPU_SASS  := ../07-gpu-sass
+SHARED    := ../../shared
+GPU_SASS  := ../dense
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack

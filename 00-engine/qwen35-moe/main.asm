@@ -55,6 +55,8 @@ repeat_opt: db '--repeat-penalty',0
 half_opt: db '--kv-fp16',0
 single_opt: db '--kv-fp32',0
 m_opt: db '-m',0
+model_opt: db '--model',0
+serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
 inspect_opt: db '--inspect',0
 upload_opt: db '--upload',0
@@ -83,6 +85,7 @@ kv_half: resb 1
 use_imma: resb 1
 first_id: resd 1
 token_mode: resb 1
+serve_abi_mode: resb 1
 gen_count: resq 1
 section .text
 global _start
@@ -119,6 +122,8 @@ _start:
     OPTION half_opt,.half
     OPTION single_opt,.single
     OPTION m_opt,.model
+    OPTION model_opt,.model
+    OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
     OPTION inspect_opt,.inspect
     OPTION upload_opt,.upload
@@ -239,6 +244,9 @@ _start:
     call next_option
     mov [model_path],rdi
     jmp .options
+.serve_abi:
+    mov byte [serve_abi_mode],1
+    jmp .options
 .gpu:
     call next_option
     call number
@@ -276,6 +284,13 @@ _start:
     call graph_init
     call tokenizer_init
     mov edi,[device]
+    cmp edi,-1
+    jne .dev_ok
+    cmp byte [serve_abi_mode],0
+    je usage_error
+    xor edi,edi
+    mov [device],edi
+.dev_ok:
     cmp edi,64
     jae usage_error
     call device_init
@@ -291,6 +306,8 @@ _start:
     je dump_logits
     cmp byte [bench_mode],1
     je benchmark
+    cmp byte [serve_abi_mode],1
+    je serve_abi_loop
     cmp byte [chat_mode],1
     je chat_loop
     cmp byte [token_mode],1
@@ -358,3 +375,4 @@ fatal:
 %include "host_tokenizer.asm"
 %include "host_chat.asm"
 %include "host_sampling.asm"
+%include "serve_abi.inc"

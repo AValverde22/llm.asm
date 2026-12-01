@@ -66,6 +66,7 @@ fail_len equ $-fail_text
 default_model: db 'mock',0
 opt_mock: db '--mock',0
 opt_engine: db '--engine',0
+opt_engine_arg: db '--engine-arg',0
 opt_model: db '--model',0
 opt_template: db '--template',0
 opt_host: db '--host',0
@@ -130,6 +131,7 @@ _start:
     jz %2
 %endmacro
     option opt_engine,.engine
+    option opt_engine_arg,.engine_arg
     option opt_model,.model
     option opt_template,.template
     option opt_host,.host
@@ -142,6 +144,13 @@ _start:
     jmp .args
 .engine:
     mov [engine_path], rbp
+    jmp .pair
+.engine_arg:
+    mov rax, [engine_extra_count]
+    cmp rax, 16
+    jae bad_cli
+    mov [engine_extra_args+rax*8], rbp
+    inc qword [engine_extra_count]
     jmp .pair
 .model:
     mov rdi, rbp
