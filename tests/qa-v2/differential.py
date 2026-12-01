@@ -2,8 +2,10 @@
 from functools import lru_cache
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 
-from rig import LLAMA, MODELS, guarded, id_line, native, run, tokens
+from rig import ENV, HERE, HYBRID, LLAMA, MODELS, PINNED, preflight, telemetry, guarded, id_line, native, run, tokens
 
 PROMPTS = {
     "factual": "Which ocean borders the west coast of Chile? Give its name.",
@@ -27,7 +29,9 @@ SAMPLES = {
 }
 
 
-def chatml(text):
+def chatml(text, thinking=False):
+    if thinking:
+        return "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n"
     return "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
@@ -60,12 +64,10 @@ def tokenizer(module, model, sample, policy=None):
 
 
 @lru_cache(maxsize=32)
-def reference(model, prompt, precision):
-    exe = LLAMA / "llama-cli"
-    if model in ("0.8B", "35B"):
-        exe = Path("/mnt/nvme/engines/llama-cpp/llama.cpp-inkling2-b12590-mix-d0b2b99/build/bin/llama-cli")
+def reference(model, prompt, precision, thinking=False):
+    exe = (PINNED if model in HYBRID else LLAMA) / "llama-cli"
     args = [exe, "-m", MODELS[model], "-ngl", "99", "-c", "2048", "-p", prompt,
-            "-st", "-rea", "off", "--temp", "0", "--seed", "42", "-n", "32",
+            "-st", "-rea", "on" if thinking else "off", "--temp", "0", "--seed", "42", "-n", "32",
             "--simple-io", "--color", "off", "--no-show-timings", "--no-warmup",
             "--offline", "--no-escape", "-lv", "5", "-ctk", precision, "-ctv", precision]
     result = run(args)
@@ -83,9 +85,9 @@ def reference(model, prompt, precision):
     return ids, int(count[1])
 
 
-def generation(module, model, key, precision):
-    expected, length = reference(model, PROMPTS[key], precision)
-    flags = ["--no-think"] if module == "08" else ["--kv-fp" + precision[1:]]
+def generation(module, model, key, precision, thinking=False):
+    expected, length = reference(model, PROMPTS[key], precision, thinking)
+    flags = ([] if thinking else ["--no-think"]) if module == "08" else ["--kv-fp" + precision[1:]]
     result = native(module, model, *flags, "-p", PROMPTS[key], "--tokens", "-n", "32", check=False)
     if result.returncode:
         return False, dict(rc=result.returncode, diagnostic=(result.stdout + result.stderr)[-300:],
@@ -97,7 +99,7 @@ def generation(module, model, key, precision):
     else:
         actual = id_line(result.stderr, "Gen token IDs")
         input_ids = id_line(result.stderr, "Prompt token IDs")
-    template_ids = tokens(model, chatml(PROMPTS[key]))
+    template_ids = tokens(model, chatml(PROMPTS[key], thinking))
     same_input = input_ids == template_ids and len(input_ids) == length
     def prefix(ids):
         return next((i for i, (a, b) in enumerate(zip(ids, expected)) if a != b),
@@ -109,6 +111,10 @@ def generation(module, model, key, precision):
     if module == "07" and same_input and actual != expected:
         serial = native(module, model, *flags, "--pp-serial", "-p", PROMPTS[key], "--tokens", "-n", "32")
         ids = id_line(serial.stderr, "Gen token IDs")
+        evidence.update(serial_ids=ids, serial_equal_prefix=prefix(ids))
+    if module == "08" and same_input and actual != expected:
+        serial = native(module, model, *flags, "--prefill-chunk", "1", "-p", PROMPTS[key], "--tokens", "-n", "32")
+        ids = list(map(int, serial.stdout.split()))
         evidence.update(serial_ids=ids, serial_equal_prefix=prefix(ids))
     return actual == expected and same_input, evidence
 
@@ -132,14 +138,15 @@ def needle(module, model, target, where):
         flags = ["--no-think"]
     else:
         flags = ["--kv-fp16"]
-    result = native(module, model, *flags, "-p", text, "--max-seq", str(target + 64),
-                    "-n", "32", timeout=1500)
+    with telemetry() as board:
+        result = native(module, model, *flags, "-p", text, "--max-seq", str(target + 64),
+                        "-n", "32", timeout=1500)
     if module != "08":
         native_length = int(re.search(r"Prompt tokens: (\d+)", result.stderr)[1])
     answer = result.stdout.strip()
-    return native_length == target and bool(re.search(r"\b7349\b", answer)), dict(
+    return native_length == target and answer == "7349", dict(
         prompt_tokens=native_length, needle_prefix_tokens=len(tokens(model, "<|im_start|>user\n" + phrase * split)),
-        answer=answer, timing=result.stderr[-170:])
+        answer=answer, board=board, timing=result.stderr[-170:])
 
 
 def boundary(module, model, remaining):
@@ -148,10 +155,6 @@ def boundary(module, model, remaining):
     cap = n_input + remaining
     flags = {"07": ["--kv-fp16"], "08": ["--no-think"], "09": []}[module]
     if remaining < 0:
-        # 09's interactive path reports capacity and keeps its console alive.
-        # Its admission check reserves more than 16 tokens for a reply.
-        if module == "09":
-            cap = n_input + 16
         extra = [] if module == "09" else ["-p", text]
         result = native(module, model, *flags, "--tokens", "--max-seq", str(cap), "-n", "32",
                         *extra, stdin=text + "\n/quit\n" if module == "09" else "", check=False)
@@ -195,8 +198,9 @@ def chat(module, model):
             positions = parts[1::2]
             answers = [part.strip() for part in parts[::2] if part.strip()]
         else:
-            positions = re.findall(r"KV-cache:\s+(\d+)/", output)
-            answers = re.findall(r"Assistant> (.*?)\r?\n\[pp:", output, re.S)
+            output = re.sub(r"\x1b\[[\d;]*m", "", output)
+            positions = re.findall(r"KV-cache:\s+(?:FP16 )?(\d+)/", output)
+            answers = re.findall(r"Assistant> (.*?)\r?\n\[(?:pp|prefill):", output, re.S)
         return list(map(int, positions)), answers
 
     # Module 08's /clear itself prints stats.
@@ -225,15 +229,81 @@ def traced(module, model):
     idx = cmd.index(next(x for x in cmd if isinstance(x, Path)))
     result = run(cmd[:idx] + ["strace", "-qq", "-e", "open,openat", *cmd[idx:]],
                  check=False, timeout=360)
-    matches = re.findall(r'open(?:at)?\([^"\n]*"(/dev/nvidia\d+)",\s*O_RDWR[^\n]*?= (-?\d+)', result.stderr)
+    matches = re.findall(r'open(?:at)?\([^"\n]*"(/dev/nvidia\d+)",\s*O_[^\n]*?= (-?\d+)', result.stderr)
     opened = sorted({d for d, rc in matches if int(rc) >= 0})
     denied = sorted({d for d, rc in matches if int(rc) < 0})
     out = result.stdout
     ok = result.returncode == 0 and opened == ["/dev/nvidia0"] and not denied
+    if module == "09":
+        ok &= (len(matches) >= 2 and "24576 MiB" in out and "Prompt tokens:" in out and "Decode:" in out)
     if module == "q4k":
         ok &= (bool(re.search(r"\b31 passed, 0 failed", out)) and "[FAIL]" not in out
                and all(f"Found real {kind} tensor:" in out for kind in ("Q4_K", "Q6_K")))
         out = "\n".join(line for line in out.splitlines() if "GGUF real" in line or
                         "Found real " in line or "PARITY SUMMARY" in line or "[FAIL]" in line)
-    return bool(ok), dict(opened=opened, denied=denied, rc=result.returncode,
+    return bool(ok), dict(opened=opened, open_calls=matches, denied=denied, rc=result.returncode,
                           output=out[-2000:] or result.stderr.splitlines()[-1:])
+
+
+@lru_cache(maxsize=1)
+def logit_helper(directory):
+    root = PINNED.parents[1]
+    exe = Path(directory).resolve() / "reference-logits"
+    run(["c++", "-O2", "-std=c++17", "-I" + str(root / "include"),
+         "-I" + str(root / "ggml/include"), HERE / "reference_logits.cpp",
+         "-L" + str(PINNED), "-Wl,-rpath," + str(PINNED),
+         "-lllama", "-lggml", "-lggml-base", "-o", exe])
+    return exe
+
+
+def logit_cosine(model, key, thinking):
+    import numpy as np
+    text = PROMPTS[key]
+    ids = tokens(model, chatml(text, thinking))
+    with tempfile.NamedTemporaryFile(dir=ENV["TMPDIR"]) as fixture:
+        fixture.write(np.asarray(ids, dtype="<u4").tobytes())
+        fixture.flush()
+        args = guarded("08", "-m", MODELS[model], "--input-ids", fixture.name,
+                       "--max-seq", "2048", "--dump-logits")
+        preflight()
+        native_out = subprocess.run(args, env=ENV, capture_output=True, check=True, timeout=300)
+    preflight()
+    ref = subprocess.run([logit_helper(ENV["TMPDIR"]), MODELS[model]], env=ENV,
+                         input=" ".join(map(str, ids)).encode(), capture_output=True, check=True, timeout=300)
+    log = ref.stderr.decode(errors="replace").lower()
+    if "0000:c5:00.0" not in log or not re.search(r"offloaded [1-9]\d*/\d+ layers to gpu", log):
+        raise ValueError("full-logit reference did not confirm the assigned GPU")
+    a, b = [np.frombuffer(x.stdout, dtype="<f4").astype(np.float64) for x in (native_out, ref)]
+    if a.shape != b.shape or len(a) != 248320 or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("invalid full-vocabulary logit vectors")
+    cosine = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+    top = [int(np.argmax(v)) for v in (a, b)]
+    return cosine >= 0.99, dict(cosine=cosine, logits=len(a), native_reference_top1=top,
+                                prompt_tokens=len(ids))
+
+
+def simulated(model):
+    flags = ["--sim-vram-mb", "12288"]
+    commands = "Reply OK.\n/stats\n/clear\n/stats\n/bench\n/stats\n/quit\n"
+    with telemetry() as board:
+        out = native("09", model, *flags, "-n", "4", stdin=commands, merged=True).stdout
+    out = re.sub(r"\x1b\[[\d;]*m", "", out)
+    budget = re.search(r"Smart KV budget: max_seq=(\d+) \(KV=FP16, eff_vram=12288 MiB", out)
+    if not budget:
+        return False, dict(log=out[-1200:], board=board)
+    cap = int(budget[1])
+    expected_cap = {"0.6B": 16384, "4B": 8192, "8B": 4096, "14B": 2048}[model]
+    # Use the actual automatically selected capacity for the one-shot admission test.
+    prompt = " x" * (cap + 1)
+    ids = tokens(model, prompt)
+    over = native("09", model, *flags, "--raw", "-p", prompt, "-n", "1", check=False, merged=True)
+    rejected = ("Prompt exceeds context limit" in over.stdout and over.returncode == 1
+                and "--- Output ---" not in over.stdout and len(ids) == cap + 1)
+    positions = [int(p) for p in re.findall(r"KV-cache:\s+FP16 (\d+)/", out)]
+    rates = re.findall(r"\((\d+\.\d+) tok/s\)", out.split("--- Live GPU Benchmark")[-1].split("[OK] Benchmark")[0])
+    ok = (len(positions) == 3 and positions[0] > 0 and positions[1:] == [0, 0]
+          and "Benchmark complete" in out and len(rates) == 2 and min(map(float, rates)) > 0
+          and cap == expected_cap and rejected and board["peak_mib"] <= 12288)
+    return ok, dict(cap=cap, expected_cap=expected_cap, board=board, positions=positions, bench_rates=rates,
+                    overlong_tokens=len(ids), rejection_rc=over.returncode, rejected=rejected,
+                    diagnostic=over.stdout.splitlines()[-1:])
