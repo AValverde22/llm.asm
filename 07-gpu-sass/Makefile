@@ -6,7 +6,7 @@ LD        := ld
 SHARED    := ../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(SHARED)
-LDFLAGS   := -static -nostdlib --gc-sections -s
+LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
 	$(BUILD)/nvrm.o \
@@ -28,7 +28,7 @@ $(BUILD):
 $(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)

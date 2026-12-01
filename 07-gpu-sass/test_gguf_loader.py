@@ -110,7 +110,53 @@ def fixture(version, arch):
     return header + bytes(-len(header)%64) + data, expected
 
 
-def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied):
+def fixture_kquant():
+    md = metadata("qwen3", 256, 512, 2, 2, 1)
+    md["qwen3.attention.key_length"] = u32(4) + u32(128)
+    tensors, expected = [], bytearray()
+
+    def vec(name, k):
+        f = [((i % 17) - 8) / 8 for i in range(k)]
+        raw = struct.pack("<" + "f" * k, *f)
+        tensors.append((name, [k], 0, raw))
+        expected.extend(raw)
+
+    def kmat(name, k, n, typ):
+        blk_bytes = 144 if typ == 12 else 210
+        row_bytes = (k // 256) * blk_bytes
+        raw = bytearray()
+        for row in range(n):
+            raw.extend(bytes(((row * 31 + b * 7 + typ) & 0xff) for b in range(row_bytes)))
+        tensors.append((name, [k, n], typ, raw))
+        expected.extend(raw)
+
+    kmat("token_embd.weight", 256, 256, 12)
+    for layer in range(2):
+        vec(f"blk.{layer}.attn_norm.weight", 256)
+        vec(f"blk.{layer}.attn_q_norm.weight", 128)
+        vec(f"blk.{layer}.attn_k_norm.weight", 128)
+        vec(f"blk.{layer}.ffn_norm.weight", 256)
+        v_typ = 14 if layer == 0 else 12
+        d_typ = 14 if layer == 0 else 12
+        for suffix, k, n, typ in [("attn_q", 256, 256, 12), ("attn_k", 256, 128, 12),
+                                  ("attn_v", 256, 128, v_typ), ("attn_output", 256, 256, 12),
+                                  ("ffn_gate", 256, 512, 12), ("ffn_up", 256, 512, 12),
+                                  ("ffn_down", 512, 256, d_typ)]:
+            kmat(f"blk.{layer}.{suffix}.weight", k, n, typ)
+    vec("output_norm.weight", 256)
+    kmat("output.weight", 256, 256, 14)
+    header = b"GGUF" + u32(3) + u64(len(tensors)) + u64(len(md))
+    header += b"".join(string(k) + v for k, v in reversed(md.items()))
+    data = bytearray()
+    for name, shape, typ, raw in reversed(tensors):
+        data.extend(bytes(-len(data) % 64))
+        header += (string(name) + u32(len(shape)) + b"".join(map(u64, shape))
+                   + u32(typ) + u64(len(data)))
+        data.extend(raw)
+    return header + bytes(-len(header) % 64) + data, expected
+
+
+def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied, kquant=False):
     md = metadata("qwen3", dim, hidden, layers, heads, kv_heads)
     md["qwen3.attention.key_length"] = u32(4) + u32(128)
     qdim, kdim = heads*128, kv_heads*128
@@ -129,10 +175,21 @@ def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied):
     data_bytes = packed = 0
     for name, shape in reversed(tensors):
         data_bytes += -data_bytes % 64
-        typ = 8 if len(shape) == 2 else 0
+        if len(shape) == 1:
+            typ = 0
+            size = shape[0] * 4
+        elif not kquant:
+            typ = 8
+            size = shape[0] // 32 * 34 * shape[1]
+        elif name == "output.weight" or ((".attn_v." in name or ".ffn_down." in name)
+                                         and int(name.split(".")[1]) % 2 == 0):
+            typ = 14
+            size = shape[0] // 256 * 210 * shape[1]
+        else:
+            typ = 12
+            size = shape[0] // 256 * 144 * shape[1]
         header += (string(name) + u32(len(shape)) + b"".join(map(u64, shape))
                    + u32(typ) + u64(data_bytes))
-        size = shape[0]*4 if typ == 0 else shape[0]//32 * 34 * shape[1]
         data_bytes += size
         packed += size
     with path.open("wb") as f:
@@ -153,6 +210,11 @@ def main(exe):
                     assert actual == expected, (version, arch, direct, len(actual),
                                                 next((i for i,(a,b) in enumerate(zip(actual,expected))
                                                       if a != b), None))
+        kblob, kexpected = fixture_kquant()
+        path.write_bytes(kblob)
+        for direct in ("0", "1"):
+            actual = subprocess.check_output([exe, path, direct])
+            assert actual == kexpected, ("kquant", direct, len(actual), len(kexpected))
         rope = subprocess.check_output([exe, path, "r"])
         worst = 0.0
         for index, pos in enumerate((4095, 8191, 16383, 32767)):
@@ -164,15 +226,16 @@ def main(exe):
         for blob in (blob[:17],blob[:-1],blob[:24]+u64(2**64-1)+blob[32:]):
             path.write_bytes(blob)
             assert subprocess.run([exe,path,"1"],capture_output=True).returncode == 1
-        configs = [(1024, 3072, 28, 16, 8, False), (2048, 6144, 28, 16, 8, False),
-                   (2560, 9728, 36, 32, 8, False), (4096, 12288, 36, 32, 8, True),
-                   (5120, 17408, 40, 40, 8, True), (5120, 25600, 64, 64, 8, True)]
+        configs = [(1024, 3072, 28, 16, 8, False, False), (2048, 6144, 28, 16, 8, False, False),
+                   (2560, 9728, 36, 32, 8, False, False), (4096, 12288, 36, 32, 8, True, False),
+                   (5120, 17408, 40, 40, 8, True, False), (5120, 25600, 64, 64, 8, True, False),
+                   (5120, 17408, 40, 40, 8, True, True),  (5120, 25600, 64, 64, 8, True, True)]
         for config in configs:
             packed = sparse_family(path, *config)
             assert subprocess.check_output([exe, path, "s"]) == u64(packed), config
-    print("Six sparse family layouts matched, including 40 and 64 layers")
+    print("Eight sparse family layouts matched (Q8_0 + mixed Q4_K/Q6_K, 40 and 64 layers)")
     print(f"RoPE through position 32767: maximum error {worst:.3g}")
-    print("12 byte-exact native staging comparisons and 3 malformed-input checks passed")
+    print("14 byte-exact native staging comparisons (Q8_0/Q4_K/Q6_K) and 3 malformed-input checks passed")
 
 
 if __name__ == "__main__":

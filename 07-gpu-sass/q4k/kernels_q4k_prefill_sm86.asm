@@ -159,12 +159,17 @@
     S_MOV_C0            R4,  0x178, CTRL_ALU(1)             ; state_va
     S_MOV_C0            R5,  0x17c, CTRL_ALU(1)
     S_MOV_C0            R15, 0x184, CTRL_ALU(1)             ; K
-    S_MOV_C0            R16, 0x188, CTRL_ALU(6)             ; W_row_stride
+    S_MOV_C0            R16, 0x188, CTRL_ALU(1)             ; W_row_stride
+    S_MOV_C0            R12, 0x194, CTRL_ALU(6)             ; optional swizzle_xy (1 -> ctaid.x=bn, ctaid.y=bm)
     S_LDG_E             R6,  R4, 16, CTRL_WR(4, 1)          ; batch_B (bar 4)
     S_MOV_I             R112, 1, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P1, R12, 0, CTRL_YLD(13)
 
-    ; Wait bar 0..3 (mask=15): cooperative row_ld = tid >> 1 (0..63), half = tid & 1 (0..1)
-    S_SHF_R_U32_I       R13, R0, 1, CTRL_WAIT(15, 1)        ; row_ld (0..63)
+    ; Wait bar 0..3 (mask=15): optional CTA swizzle + cooperative row_ld/half
+    S_MOV_R             R12, R1, CTRL_WAIT(15, 6)
+    S_SEL_R             R1, R2, R12, P1, CTRL_ALU(1)        ; bm_idx
+    S_SEL_R             R2, R12, R2, P1, CTRL_ALU(4)        ; bn_idx
+    S_SHF_R_U32_I       R13, R0, 1, CTRL_ALU(1)             ; row_ld (0..63)
     S_LOP3_I            R14, R0, 1, LOP3_AND, CTRL_ALU(6)   ; half   (0..1)
 
     ; Global row coords: m_row = bm_idx*64 + row_ld, b_row = bn_idx*64 + row_ld
@@ -307,22 +312,31 @@
     S_STS               R15, 6400, R95, CTRL_ALU(6)
     S_BAR_SYNC          CTRL_ALU(6)
 
-    ; Load Y_va, state_va -> batch_B, M, add_res
+    ; Load Y_va, state_va -> batch_B, M (or optional ldY at 0x190), add_res
     S_MOV_C0            R12, 0x160, CTRL_ALU(1)             ; Y_va
     S_MOV_C0            R13, 0x164, CTRL_ALU(1)
     S_MOV_C0            R14, 0x178, CTRL_ALU(1)             ; state_va
     S_MOV_C0            R15, 0x17c, CTRL_ALU(1)
     S_MOV_C0            R16, 0x180, CTRL_ALU(1)             ; M
-    S_MOV_C0            R17, 0x18c, CTRL_ALU(6)             ; add_res
+    S_MOV_C0            R17, 0x18c, CTRL_ALU(1)             ; add_res
+    S_MOV_C0            R23, 0x190, CTRL_ALU(1)             ; optional ldY (0 -> M)
+    S_MOV_C0            R24, 0x194, CTRL_ALU(6)             ; optional swizzle_xy
     S_LDG_E             R18, R14, 16, CTRL_WR(4, 1)         ; batch_B (bar 4)
 
-    S_ISETP_U32_I       CMP_NE, P5, R17, 0, CTRL_ALU(2)     ; P5 = (add_res != 0)
+    S_ISETP_U32_I       CMP_NE, P4, R23, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P5, R17, 0, CTRL_ALU(1)     ; P5 = (add_res != 0)
+    S_ISETP_U32_I       CMP_NE, P1, R24, 0, CTRL_YLD(13)    ; P1 = swizzle_xy
+    S_SEL_R             R16, R23, R16, P4, CTRL_ALU(2)      ; R16 = ldY ? ldY : M
+
     ; 128-bit vectorized epilogue: 16 threads/row x 4 floats (STG.E.128), 8 rows/iter x 8 iters!
     S_LOP3_I            R19, R0, 15, LOP3_AND, CTRL_ALU(1)  ; m4_idx (0..15)
     S_SHF_R_U32_I       R20, R0, 4, CTRL_ALU(6)             ; b_loc  (0..7)
     S_SHL_I             R19, R19, 2, CTRL_ALU(6)            ; m_loc = m4_idx * 4 (0,4,..,60)
-    ; Wait bar 1+2 (mask=6): m_glob = ctaid_x*64 + m_loc, b_base = ctaid_y*64
-    S_IMAD_I            R21, R1, 64, R19, CTRL_WAIT(6, 6)   ; m_glob (4-float aligned!)
+    ; Wait bar 1+2 (mask=6): optional CTA swizzle, then m_glob = bm*64 + m_loc, b_base = bn*64
+    S_MOV_R             R23, R1, CTRL_WAIT(6, 6)
+    S_SEL_R             R1, R2, R23, P1, CTRL_ALU(1)
+    S_SEL_R             R2, R23, R2, P1, CTRL_ALU(4)
+    S_IMAD_I            R21, R1, 64, R19, CTRL_ALU(6)       ; m_glob (4-float aligned!)
     S_SHL_I             R22, R2, 6, CTRL_ALU(6)             ; b_base
     S_IMAD_WIDE_U32_I   R12, R21, 4, R12, CTRL_ALU(6)       ; &Y[0, m_glob] (16B aligned!)
     S_MOV_I             R25, 0, CTRL_WAIT(16, 4)            ; iter = 0..7 (wait bar 4 = B!)

@@ -9,8 +9,17 @@ default rel
 %include "gguf_consts.inc"
 extern gg_parse, gg_upload, gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
 extern gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
+extern gg_emb, gg_out, gg_tied_embeddings
 extern k_matvec_128, k_swiglu_128
 extern k_matvec_swiglu_q8_0
+extern k_swiglu_vec
+extern k_embed_q4_k, k_embed_q6_k
+extern k_matvec_q4_k, k_matvec_q4_k_4w, k_matvec_swiglu_q4_k
+extern k_matvec_q6_k, k_matvec_q6_k_4w
+extern k_gemm_q4_k_hmma_sm86, k_gemm_q6_k_hmma_sm86
+extern k_quant_q8_1_vec, k_rmsnorm_q8_1
+extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
+extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %include "nvrm_consts.inc"
 
 %define GPU_ALLOC_SYSMEM    1
@@ -57,11 +66,16 @@ extern k_rmsnorm_quant_q8_batch
 extern k_quant_q8_batch
 extern k_swiglu_quant_q8_batch
 extern k_gemm_imma_q8_0
+extern k_gemm_imma_64x128_q8_0
 extern k_gemm_imma_16x16_sk4_q8_0
 extern k_qk_norm_rope_kv_batch_bias, k_qk_norm_rope_kv_batch_bias_f16
 extern k_qk_norm_rope_kv_batch, k_qk_norm_rope_kv_batch_f16
 extern k_causal_gqa_batch, k_causal_gqa_batch_f16
 extern k_causal_gqa_hmma_batch, k_causal_gqa_hmma_batch_f16
+extern k_causal_gqa_batch_outf32, k_causal_gqa_batch_f16_outf32
+extern k_causal_gqa_hmma_batch_outf32, k_causal_gqa_hmma_batch_f16_outf32
+extern k_embed_batch_q4_k, k_embed_batch_q6_k
+extern k_rmsnorm_batch_f32, k_swiglu_batch_f32
 extern k_copy_last_x
 
 ; --- GPU Model State (g_gmod) ---
@@ -127,6 +141,27 @@ extern k_copy_last_x
 
 %define MAX_PREFILL_CHUNK   512
 %define BATCH_PREFETCH_BYTES 16384
+%define QCLASS_Q8           0
+%define QCLASS_Q4K          1
+%define QCLASS_Q6K          2
+
+%define BP_PATCH_GY_B        1
+%define BP_PATCH_GX_BPAD     2
+%define BP_PATCH_GX_B        3
+%define BP_PATCH_GEMM_Q8     4
+%define BP_PATCH_GEMM_KQUANT 5
+%define BP_PATCH_GQA_Q8      6
+%define BP_PATCH_GQA_F32     7
+%define MAX_BP_PATCHES       2048
+
+struc bp_patch
+    .qmd_idx: resd 1
+    .kind:    resw 1
+    .flags:   resw 1
+    .m_dim:   resd 1
+    .k_dim:   resd 1
+endstruc
+
 section .bss
 alignb 8
 bp_slot_base: resq 1
@@ -136,6 +171,43 @@ gqa_group: resd 1
 gqa_pair: resd 1
 global kv_fp16
 kv_fp16: resd 1
+emb_qc: resd 1
+emb_stride: resd 1
+out_qc: resd 1
+out_stride: resd 1
+arg_stride: resd 1
+arg_add: resd 1
+arg_ldy: resd 1
+arg_qc: resd 1
+alignb 8
+li_in_norm: resq 1
+li_q_norm: resq 1
+li_k_norm: resq 1
+li_post_norm: resq 1
+li_w_q: resq 1
+li_w_k: resq 1
+li_w_v: resq 1
+li_w_o: resq 1
+li_w_gate: resq 1
+li_w_up: resq 1
+li_w_down: resq 1
+li_str_q: resd 1
+li_str_k: resd 1
+li_str_v: resd 1
+li_str_o: resd 1
+li_str_gate: resd 1
+li_str_up: resd 1
+li_str_down: resd 1
+li_qc_q: resd 1
+li_qc_k: resd 1
+li_qc_v: resd 1
+li_qc_o: resd 1
+li_qc_gate: resd 1
+li_qc_up: resd 1
+li_qc_down: resd 1
+bp_patch_count: resd 1
+alignb 16
+bp_patches: resb MAX_BP_PATCHES * bp_patch_size
 %define QMD_SLOT_BYTES      1024    ; 256B QMD + 768B cbuf0 (aligned 256B)
 %define STAGE_CHUNK_BYTES   (16 << 20)
 
@@ -288,12 +360,13 @@ alloc_qmd_slot:
     mov     rsi, rax                    ; prog_va
 
     ; Call gpu_fill_qmd_base(qmd_ptr, prog_va, prog_sz, cbuf0_va=qmd+256, regs, shmem)
-    ; Decode prefetches 4096 bytes. Batched kernels prefetch 8192 bytes.
-    mov     rdx, 4096
+    ; Decode prefetches 8192 bytes (covers Q4_K/Q6_K/SwiGLU kernels).
+    ; Batched prefill prefetches BATCH_PREFETCH_BYTES (16384 bytes for IMMA/HMMA GEMMs).
+    mov     rdx, 8192
     mov     rax, [rsp]
     cmp     rax, [bp_slot_base]
     jb      .slot_psz_ok
-    mov     rdx, 8192
+    mov     rdx, BATCH_PREFETCH_BYTES
 .slot_psz_ok:
     mov     rdi, rbx
     lea     rcx, [rbx + 256]
@@ -422,6 +495,500 @@ build_pushbuf_sked:
     mov     dword [r8 + rcx*4], NVC7C0_PCAS_PREFETCH_SCHEDULE
     inc     ecx
     mov     eax, ecx                    ; 8 dwords (32 bytes!)
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: quant_class(edi = ggml_type) -> eax (0=Q8, 1=Q4K, 2=Q6K)
+; ----------------------------------------------------------------------------
+quant_class:
+    xor     eax, eax
+    cmp     edi, GGML_Q4_K
+    je      .q4k
+    cmp     edi, GGML_Q6_K
+    je      .q6k
+    ret
+.q4k:
+    mov     eax, QCLASS_Q4K
+    ret
+.q6k:
+    mov     eax, QCLASS_Q6K
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: load_layer_info(rdi = layer_idx)
+; Populates li_* VRAM VAs, row strides, and quant classes for layer rdi.
+; Preserves rbx, rbp, r12, r13, r14, r15.
+; ----------------------------------------------------------------------------
+load_layer_info:
+    push    rbx
+    push    rbp
+    lea     rbx, [rel g_ctx]
+    lea     rbp, [rel g_gmod]
+    cmp     qword [rel gg_arch], 0
+    je      .legacy
+
+    imul    rsi, rdi, GG_LAYER_SLOTS * gt_size
+    lea     rax, [rel gg_layer_tensors]
+    add     rsi, rax
+    mov     r8, [rbp + GMOD_VRAM_WEIGHTS]
+
+%macro LI_LOAD_VEC 2
+    mov     rax, [rsi + (%1)*gt_size + gt.dst]
+    add     rax, r8
+    mov     [rel %2], rax
+%endmacro
+%macro LI_LOAD_MAT 4
+    mov     rax, [rsi + (%1)*gt_size + gt.dst]
+    add     rax, r8
+    mov     [rel %2], rax
+    mov     eax, [rsi + (%1)*gt_size + gt.dst_stride]
+    mov     [rel %3], eax
+    mov     edi, [rsi + (%1)*gt_size + gt.type]
+    call    quant_class
+    mov     [rel %4], eax
+%endmacro
+    LI_LOAD_VEC GG_IN,   li_in_norm
+    LI_LOAD_VEC GG_QN,   li_q_norm
+    LI_LOAD_VEC GG_KN,   li_k_norm
+    LI_LOAD_VEC GG_POST, li_post_norm
+    LI_LOAD_MAT GG_Q,    li_w_q,    li_str_q,    li_qc_q
+    LI_LOAD_MAT GG_K,    li_w_k,    li_str_k,    li_qc_k
+    LI_LOAD_MAT GG_V,    li_w_v,    li_str_v,    li_qc_v
+    LI_LOAD_MAT GG_O,    li_w_o,    li_str_o,    li_qc_o
+    LI_LOAD_MAT GG_GATE, li_w_gate, li_str_gate, li_qc_gate
+    LI_LOAD_MAT GG_UP,   li_w_up,   li_str_up,   li_qc_up
+    LI_LOAD_MAT GG_DOWN, li_w_down, li_str_down, li_qc_down
+    pop     rbp
+    pop     rbx
+    ret
+
+.legacy:
+    mov     rax, rdi
+    imul    rax, [rbx + CTX_LAYER_STRIDE]
+    add     rax, [rbp + GMOD_VRAM_LAYERS]
+
+    mov     [rel li_in_norm], rax
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rel li_q_norm], rax
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rel li_k_norm], rax
+    add     rax, rcx
+    mov     [rel li_post_norm], rax
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+
+    ; r8 = dim_stride = dim + (dim >> 4)
+    mov     r8, [rbx + CTX_DIM]
+    mov     rcx, r8
+    shr     rcx, 4
+    add     r8, rcx
+
+    ALIGN64 rax
+    mov     [rel li_w_q], rax
+    mov     rcx, [rbx + CTX_Q_DIM]
+    imul    rcx, r8
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rel li_w_k], rax
+    mov     rcx, [rbx + CTX_KV_DIM]
+    imul    rcx, r8
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rel li_w_v], rax
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rel li_w_o], rax
+    mov     r9, [rbx + CTX_Q_DIM]
+    mov     rcx, r9
+    shr     rcx, 4
+    add     r9, rcx                     ; q_dim_stride
+    mov     rcx, [rbx + CTX_DIM]
+    imul    rcx, r9
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rel li_w_gate], rax
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    imul    rcx, r8
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rel li_w_up], rax
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rel li_w_down], rax
+
+    mov     [rel li_str_q], r8d
+    mov     [rel li_str_k], r8d
+    mov     [rel li_str_v], r8d
+    mov     [rel li_str_o], r9d
+    mov     [rel li_str_gate], r8d
+    mov     [rel li_str_up], r8d
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    mov     rax, rcx
+    shr     rax, 4
+    add     rcx, rax
+    mov     [rel li_str_down], ecx
+
+    xor     eax, eax
+    mov     [rel li_qc_q], eax
+    mov     [rel li_qc_k], eax
+    mov     [rel li_qc_v], eax
+    mov     [rel li_qc_o], eax
+    mov     [rel li_qc_gate], eax
+    mov     [rel li_qc_up], eax
+    mov     [rel li_qc_down], eax
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: record_bp_patch(edi=qmd_idx, esi=kind, edx=flags, ecx=m_dim, r8d=k_dim)
+; Appends a patch descriptor for gpu_prefill_batch. Preserves callee-saved regs.
+; ----------------------------------------------------------------------------
+record_bp_patch:
+    mov     eax, [rel bp_patch_count]
+    cmp     eax, MAX_BP_PATCHES
+    jae     .full
+    mov     r9d, eax
+    inc     eax
+    mov     [rel bp_patch_count], eax
+    shl     r9, 4                       ; * bp_patch_size (16)
+    lea     rax, [rel bp_patches]
+    add     rax, r9
+    mov     [rax + bp_patch.qmd_idx], edi
+    mov     [rax + bp_patch.kind], si
+    mov     [rax + bp_patch.flags], dx
+    mov     [rax + bp_patch.m_dim], ecx
+    mov     [rax + bp_patch.k_dim], r8d
+.full:
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: bake_decode_matvec(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
+; Uses globals: arg_stride, arg_add, arg_qc.
+; Dispatches native Q8_0 / Q4_K / Q6_K decode GEMV with optimal 4w vs 1w heuristic.
+; ----------------------------------------------------------------------------
+bake_decode_matvec:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                    ; slot
+    mov     r12, rsi                    ; y_va
+    mov     r13, rdx                    ; w_va
+    mov     r14, rcx                    ; x_va
+    mov     r15d, r8d                   ; M
+    push    r9                          ; [rsp] = K (16B aligned: 5+1 pushes + ret = 56? wait: 6*8+8=56 -> sub 8!)
+    sub     rsp, 8
+
+    mov     eax, [rel arg_qc]
+    cmp     eax, QCLASS_Q4K
+    je      .sel_q4k
+    cmp     eax, QCLASS_Q6K
+    je      .sel_q6k
+
+    ; Q8_0 selection: use _4w when add_res!=0 and K % 1024 == 0 (matches baseline O/Down)
+    cmp     dword [rel arg_add], 0
+    je      .q8_1w
+    test    r9d, 1023
+    jnz     .q8_1w
+    lea     rsi, [rel k_matvec_q8_0_4w]
+    mov     edx, r15d                   ; grid_x = M
+    mov     r8d, 40
+    jmp     .do_alloc
+.q8_1w:
+    lea     rsi, [rel k_matvec_q8_0]
+    lea     rax, [rel k_matvec_128]
+    test    r9d, 128
+    cmovnz  rsi, rax
+    lea     edx, [r15d + 3]
+    shr     edx, 2                      ; grid_x = (M+3)/4
+    mov     r8d, 40
+    jmp     .do_alloc
+
+.sel_q4k:
+    ; Q4_K dp4a (Q8_1) heuristic: _4w for M <= 5120 && K < 25600, else 1w
+    cmp     r15d, 5120
+    ja      .q4k_1w
+    cmp     r9d, 25600
+    jae     .q4k_1w
+    lea     rsi, [rel k_matvec_q4_k_q8_1_4w]
+    mov     edx, r15d
+    mov     r8d, 48
+    jmp     .do_alloc_kq
+.q4k_1w:
+    lea     rsi, [rel k_matvec_q4_k_q8_1]
+    lea     edx, [r15d + 3]
+    shr     edx, 2
+    mov     r8d, 48
+    jmp     .do_alloc_kq
+
+.sel_q6k:
+    cmp     r15d, 5120
+    ja      .q6k_1w
+    cmp     r9d, 25600
+    jae     .q6k_1w
+    lea     rsi, [rel k_matvec_q6_k_q8_1_4w]
+    mov     edx, r15d
+    mov     r8d, 48
+    jmp     .do_alloc_kq
+.q6k_1w:
+    lea     rsi, [rel k_matvec_q6_k_q8_1]
+    lea     edx, [r15d + 3]
+    shr     edx, 2
+    mov     r8d, 48
+
+.do_alloc_kq:
+    mov     rdi, rbx
+    mov     rcx, 128
+    mov     r9d, 0x400
+    call    alloc_qmd_slot              ; rdx = cbuf0
+    mov     [rdx + 0x160], r12          ; y_va
+    mov     [rdx + 0x168], r13          ; w_va
+    lea     rax, [rel g_gmod]
+    mov     rcx, [rax + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x170], rcx          ; xq_va
+    mov     [rdx + 0x178], r15d         ; M
+    mov     ecx, [rsp + 8]              ; K
+    mov     [rdx + 0x17c], ecx
+    mov     ecx, [rel arg_stride]
+    mov     [rdx + 0x180], ecx
+    mov     ecx, [rel arg_add]
+    mov     [rdx + 0x184], ecx
+    mov     rcx, [rax + GMOD_VA_PX_SC]
+    mov     [rdx + 0x188], rcx          ; xds_va
+    jmp     .done_alloc
+
+.do_alloc:
+    mov     rdi, rbx
+    mov     rcx, 128
+    mov     r9d, 0x400
+    call    alloc_qmd_slot              ; rdx = cbuf0
+    mov     [rdx + 0x160], r12          ; y_va
+    mov     [rdx + 0x168], r13          ; w_va
+    mov     [rdx + 0x170], r14          ; x_va
+    mov     [rdx + 0x178], r15d         ; M
+    mov     eax, [rsp + 8]              ; K
+    mov     [rdx + 0x17c], eax
+    mov     eax, [rel arg_stride]
+    mov     [rdx + 0x180], eax
+    mov     eax, [rel arg_add]
+    mov     [rdx + 0x184], eax
+
+.done_alloc:
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: bake_bp_gemm(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
+; Uses globals: arg_stride, arg_add, arg_ldy, arg_qc.
+; Bakes either Q8_0 IMMA GEMM or Q4_K/Q6_K HMMA GEMM and records dynamic patch!
+; ----------------------------------------------------------------------------
+bake_bp_gemm:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                     ; [rsp]=K, [rsp+8]=bp_qmd_idx (6+3 pushes+ret=80 -> 16B aligned)
+    lea     rbp, [rel g_gmod]
+    mov     rbx, rdi                    ; slot
+    mov     r12, rsi                    ; y_va
+    mov     r13, rdx                    ; w_va
+    mov     r14, rcx                    ; x_va (used for Q4K/Q6K)
+    mov     r15d, r8d                   ; M
+    mov     [rsp], r9d                  ; K
+    mov     rax, rbx
+    sub     rax, [rel bp_slot_base]
+    mov     [rsp + 8], rax              ; bp_qmd_idx
+
+    mov     eax, [rel arg_qc]
+    test    eax, eax
+    jnz     .kquant
+
+    ; Q8_0 IMMA GEMM (placeholder 64x64; dynamically switched in gpu_prefill_batch)
+    mov     rdi, rbx
+    lea     rsi, [rel k_gemm_imma_q8_0]
+    mov     edx, 1
+    mov     rcx, 256
+    mov     r8d, 80
+    mov     r9d, 0x4800
+    call    alloc_qmd_slot
+    mov     [rdx + 0x160], r12
+    mov     [rdx + 0x168], r13
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x170], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x178], rax
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x180], rax
+    mov     [rdx + 0x188], r15d         ; M
+    mov     eax, [rsp]
+    mov     [rdx + 0x18c], eax          ; K
+    mov     eax, [rel arg_stride]
+    mov     [rdx + 0x190], eax
+    mov     eax, [rel arg_add]
+    mov     [rdx + 0x194], eax
+
+    mov     edi, [rsp + 8]
+    mov     esi, BP_PATCH_GEMM_Q8
+    xor     edx, edx
+    mov     ecx, r15d
+    mov     r8d, [rsp]
+    call    record_bp_patch
+    jmp     .done
+
+.kquant:
+    lea     rsi, [rel k_gemm_q4_k_hmma_sm86]
+    lea     rcx, [rel k_gemm_q6_k_hmma_sm86]
+    cmp     eax, QCLASS_Q6K
+    cmove   rsi, rcx
+    mov     rdi, rbx
+    mov     edx, 1                      ; grid_x patched to (B+63)>>6
+    mov     rcx, 128
+    mov     r8d, 128
+    mov     r9d, 0x4000
+    call    alloc_qmd_slot              ; rax = qmd, rdx = cbuf0
+    mov     ecx, r15d
+    shr     ecx, 6                      ; static grid_y = M / 64 (swizzled!)
+    mov     [rax + 13*4], ecx
+    mov     [rdx + 0x160], r12          ; Y_va
+    mov     [rdx + 0x168], r13          ; W_va
+    mov     [rdx + 0x170], r14          ; X_va (FP32)
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x178], rax          ; state_va
+    mov     [rdx + 0x180], r15d         ; M
+    mov     eax, [rsp]
+    mov     [rdx + 0x184], eax          ; K
+    mov     eax, [rel arg_stride]
+    mov     [rdx + 0x188], eax          ; W_row_stride
+    mov     eax, [rel arg_add]
+    mov     [rdx + 0x18c], eax          ; add_res
+    mov     eax, [rel arg_ldy]
+    mov     [rdx + 0x190], eax          ; ldY (0 -> M)
+    mov     dword [rdx + 0x194], 1      ; swizzle_xy = 1 (ctaid.x=bn, ctaid.y=bm!)
+
+    mov     edi, [rsp + 8]
+    mov     esi, BP_PATCH_GEMM_KQUANT
+    mov     edx, [rel arg_qc]
+    mov     ecx, r15d
+    mov     r8d, [rsp]
+    call    record_bp_patch
+
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helpers: bake_bp_rmsnorm_q8(rdi=slot, rsi=norm_w_va)
+;                   bake_bp_rmsnorm_f32(rdi=slot, rsi=norm_w_va)
+; ----------------------------------------------------------------------------
+bake_bp_rmsnorm_q8:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, 8                      ; 4 pushes + 8 + ret = 48 (16B aligned)
+    lea     rbx, [rel g_ctx]
+    lea     rbp, [rel g_gmod]
+    mov     r12, rdi
+    mov     r13, rsi
+    lea     rsi, [rel k_rmsnorm_quant_q8_batch]
+    mov     rdx, 64
+    mov     rcx, 256
+    mov     r8d, 40
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_VA_PX]
+    mov     [rdx + 0x170], rax
+    mov     [rdx + 0x178], r13
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x180], rax
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rdx + 0x188], eax
+    mov     eax, [rbx + CTX_RMS_EPS]
+    mov     [rdx + 0x18c], eax
+    mov     eax, [rbp + GMOD_INV_DIM]
+    mov     [rdx + 0x190], eax
+    mov     rdi, r12
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GX_BPAD
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+bake_bp_rmsnorm_f32:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, 8
+    lea     rbx, [rel g_ctx]
+    lea     rbp, [rel g_gmod]
+    mov     r12, rdi
+    mov     r13, rsi
+    lea     rsi, [rel k_rmsnorm_batch_f32]
+    mov     rdx, 1
+    mov     rcx, 256
+    mov     r8d, 40
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_PATT]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_PX]
+    mov     [rdx + 0x168], rax
+    mov     [rdx + 0x170], r13
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x178], rax
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rdx + 0x180], eax
+    mov     eax, [rbx + CTX_RMS_EPS]
+    mov     [rdx + 0x184], eax
+    mov     eax, [rbp + GMOD_INV_DIM]
+    mov     [rdx + 0x188], eax
+    mov     rdi, r12
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GX_B
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 ; ============================================================================
@@ -928,8 +1495,10 @@ gpu_model_init:
     ALIGN256 rax
     add     r12, rax
     mov     rax, [rbx + CTX_Q_DIM]
+    cmp     rax, [rbx + CTX_DIM]
+    cmovb   rax, [rbx + CTX_DIM]
     shl     rax, 2
-    imul    rax, MAX_PREFILL_CHUNK      ; PATT bytes
+    imul    rax, MAX_PREFILL_CHUNK      ; PATT bytes (max(q_dim, dim))
     ALIGN256 rax
     add     r12, rax
     mov     rax, [rbx + CTX_HIDDEN_DIM]
@@ -982,6 +1551,8 @@ gpu_model_init:
 
     mov     [rbp + GMOD_VA_PATT], r12
     mov     rax, [rbx + CTX_Q_DIM]
+    cmp     rax, [rbx + CTX_DIM]
+    cmovb   rax, [rbx + CTX_DIM]
     shl     rax, 2
     imul    rax, MAX_PREFILL_CHUNK
     add     r12, rax
@@ -1002,12 +1573,13 @@ gpu_model_init:
 
     mov     [rbp + GMOD_VA_PX_SC], r12
 
-    ; Slot budgets include the optional two standalone RMSNorm launches.
-    imul    r12,[rbx+CTX_N_LAYERS],7
-    add     r12,5
-    mov     [bp_slot_base],r12
-    imul    r13,[rbx+CTX_N_LAYERS],9
-    add     r13,6
+    ; Slot budgets handle up to 13 decode QMDs/layer (split Q/K/V + Q8_1 quant + mixed Gate/Up)
+    ; and up to 14 batched-prefill QMDs/layer across 64+ layers (Qwen3-32B).
+    imul    r12, [rbx + CTX_N_LAYERS], 14
+    add     r12, 8
+    mov     [bp_slot_base], r12
+    imul    r13, [rbx + CTX_N_LAYERS], 14
+    add     r13, 8
     lea     rdi,[r12+r13]
     imul    rdi,1536                    ; slot plus two packed chain copies
     add     rdi,8192
@@ -1050,18 +1622,66 @@ gpu_model_init:
     mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
 
     ; ========================================================================
+    ; Resolve embedding & LM-head quant classes and row strides
+    ; ========================================================================
+    cmp     qword [rel gg_arch], 0
+    jne     .init_gg_eo
+    xor     eax, eax
+    mov     [rel emb_qc], eax
+    mov     [rel out_qc], eax
+    mov     eax, [rbx + CTX_DIM]
+    mov     ecx, eax
+    shr     ecx, 4
+    add     eax, ecx
+    mov     [rel emb_stride], eax
+    mov     [rel out_stride], eax
+    jmp     .eo_ready
+.init_gg_eo:
+    mov     edi, [rel gg_emb + gt.type]
+    call    quant_class
+    mov     [rel emb_qc], eax
+    mov     eax, [rel gg_emb + gt.dst_stride]
+    mov     [rel emb_stride], eax
+    cmp     dword [rel gg_tied_embeddings], 0
+    jne     .eo_tied
+    mov     edi, [rel gg_out + gt.type]
+    call    quant_class
+    mov     [rel out_qc], eax
+    mov     eax, [rel gg_out + gt.dst_stride]
+    mov     [rel out_stride], eax
+    jmp     .eo_ready
+.eo_tied:
+    mov     eax, [rel emb_qc]
+    mov     [rel out_qc], eax
+    mov     eax, [rel emb_stride]
+    mov     [rel out_stride], eax
+.eo_ready:
+
+    ; ========================================================================
     ; Bake the per-layer decode graph and its optional logits suffix.
     ; ========================================================================
     mov     qword [rsp + 168], 0        ; slot = 0
 
-    ; --- Slot 0: k_embed_dequant ---
+    ; --- Slot 0: k_embed_dequant / k_embed_q4_k / k_embed_q6_k ---
     mov     rdi, 0
     lea     rsi, [rel k_embed_dequant]
+    mov     r8d, 24
+    mov     eax, [rel emb_qc]
+    cmp     eax, QCLASS_Q4K
+    jne     .dec_emb_chk_q6
+    lea     rsi, [rel k_embed_q4_k]
+    mov     r8d, 32
+    jmp     .dec_emb_alloc
+.dec_emb_chk_q6:
+    cmp     eax, QCLASS_Q6K
+    jne     .dec_emb_alloc
+    lea     rsi, [rel k_embed_q6_k]
+    mov     r8d, 32
+.dec_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
     shr     rdx, 8                      ; grid_x = dim / 256
     mov     rcx, 256                    ; block_x
-    mov     r8d, 24                     ; regs (uses R0..R15 + HW margin)
     mov     r9d, 0x400                  ; shmem
     call    alloc_qmd_slot              ; rdx = cbuf0
     mov     rax, [rbp + GMOD_VRAM_EMB]
@@ -1072,105 +1692,20 @@ gpu_model_init:
     mov     [rdx + 0x170], rax
     mov     eax, [rbx + CTX_DIM]
     mov     [rdx + 0x178], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; dim_stride = dim + dim/16
+    mov     eax, [rel emb_stride]
     mov     [rdx + 0x17c], eax
     inc     qword [rsp + 168]
 
-    ; --- Layer Loop: bake 9 QMD slots per layer (l = 0 .. n_layers-1) ---
+    ; --- Layer Loop: bake native Q8_0 / Q4_K / Q6_K decode slots per layer ---
     mov     qword [rsp + 160], 0
 .bake_layer_lp:
     mov     r12, [rsp + 160]
     cmp     r12, [rbx + CTX_N_LAYERS]
     jae     .bake_layers_done
 
-%macro WEIGHT_VA 2
-    mov     rax,[rdi+%1*gt_size+gt.dst]
-    add     rax,[rbp+GMOD_VRAM_WEIGHTS]
-    mov     [rsp+%2],rax
-%endmacro
-%macro LAYER_WEIGHTS 0
-    cmp     qword [gg_arch],0
-    je      %%legacy
-    imul    rdi,r12,GG_LAYER_SLOTS*gt_size
-    lea     rax,[gg_layer_tensors]
-    add     rdi,rax
-    WEIGHT_VA GG_IN,176
-    WEIGHT_VA GG_QN,184
-    WEIGHT_VA GG_KN,192
-    WEIGHT_VA GG_POST,200
-    WEIGHT_VA GG_Q,208
-    WEIGHT_VA GG_O,216
-    WEIGHT_VA GG_GATE,224
-    WEIGHT_VA GG_DOWN,232
-    WEIGHT_VA GG_UP,256
-    mov     rax,[rdi+GG_Q*gt_size+gt.dst_stride]
-    mov     r13,rax
-    jmp     %%done
-%%legacy:
-    ; Compute all VRAM tensor VAs for layer l
-    mov     rax, r12
-    imul    rax, [rbx + CTX_LAYER_STRIDE]
-    add     rax, [rbp + GMOD_VRAM_LAYERS]
+    mov     rdi, r12
+    call    load_layer_info
 
-    mov     [rsp + 176], rax            ; p_in_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 184], rax            ; p_q_norm
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 192], rax            ; p_k_norm
-    add     rax, rcx
-    mov     [rsp + 200], rax            ; p_post_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-
-    ; dim_stride = dim + (dim >> 4) -> r13
-    mov     r13, [rbx + CTX_DIM]
-    mov     rcx, r13
-    shr     rcx, 4
-    add     r13, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 208], rax            ; p_qkv_proj (q, k, v contiguous!)
-    mov     rcx, [rbx + CTX_Q_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax                         ; k_proj
-    mov     rcx, [rbx + CTX_KV_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax                         ; v_proj
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 216], rax            ; p_o_proj [dim, q_dim]
-    mov     r14, [rbx + CTX_Q_DIM]
-    mov     rcx, r14
-    shr     rcx, 4
-    add     r14, rcx                    ; q_dim_stride
-    imul    r14, [rbx + CTX_DIM]
-    add     rax, r14
-
-    ALIGN64 rax
-    mov     [rsp + 224], rax            ; p_gate_proj
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    imul    rcx, r13
-    add     rax, rcx
-    ALIGN64 rax                         ; p_up_proj
-    mov     [rsp + 256], rax
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 232], rax            ; p_down_proj [dim, hidden_dim]
-
-%%done:
-%endmacro
-    LAYER_WEIGHTS
     ; Layer K/V cache base VAs
     mov     rax, r12
     imul    rax, [rbp + GMOD_LAYER_KV_BYTES]
@@ -1202,67 +1737,222 @@ gpu_model_init:
     mov     eax, [rbp + GMOD_INV_DIM]
     mov     [rdx + 0x180], eax
     inc     qword [rsp + 168]
-
 %endmacro
-    cmp     qword [rbx+CTX_DIM],1024
-    je      .qkv_slot
-    BAKE_LAYER_NORM [rsp+176]
-.qkv_slot:
-    ; [L+0] FUSED k_rmsnorm_matvec_q8_0 (in_norm + QKV in ONE kernel! 6 QMDs/layer!)
+
+%macro BAKE_LAYER_NORM_Q8_1 1
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_rmsnorm_q8_1]
+    mov     rdx, 1
+    mov     rcx, 1024
+    mov     r8d, 40
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_XB]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_X]
+    mov     [rdx + 0x168], rax
+    mov     rax, %1
+    mov     [rdx + 0x170], rax
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rdx + 0x178], eax
+    mov     eax, [rbx + CTX_RMS_EPS]
+    mov     [rdx + 0x17c], eax
+    mov     eax, [rbp + GMOD_INV_DIM]
+    mov     [rdx + 0x180], eax
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x188], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x190], rax
+    inc     qword [rsp + 168]
+%endmacro
+
+%macro BAKE_QUANT_Q8_1 2
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_quant_q8_1_vec]
+    mov     rdx, %2
+    add     rdx, 255
+    shr     rdx, 8
+    mov     rcx, 256
+    mov     r8d, 32
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x168], rax
+    mov     rax, %1
+    mov     [rdx + 0x170], rax
+    mov     rax, %2
+    mov     [rdx + 0x178], eax
+    inc     qword [rsp + 168]
+%endmacro
+
+    ; Fast path for dim=1024 pure Q8_0: fused in_norm + QKV in 1 QMD
+    cmp     qword [rbx + CTX_DIM], 1024
+    jne     .dec_qkv_general
+    mov     eax, [rel li_qc_q]
+    or      eax, [rel li_qc_k]
+    or      eax, [rel li_qc_v]
+    jnz     .dec_qkv_general
+
     mov     r14, [rbx + CTX_Q_DIM]
     add     r14, [rbx + CTX_KV_DIM]
-    add     r14, [rbx + CTX_KV_DIM]     ; M_qkv (4096)
+    add     r14, [rbx + CTX_KV_DIM]
     mov     rdi, [rsp + 168]
-    lea     rsi,[rel k_rmsnorm_matvec_q8_0]
-    lea     rax,[rel k_matvec_q8_0]
-    cmp     qword [rbx+CTX_DIM],1024
-    cmovne  rsi,rax
-    lea     rax,[rel k_matvec_128]
-    test    qword [rbx+CTX_DIM],128
-    cmovnz  rsi,rax
+    lea     rsi, [rel k_rmsnorm_matvec_q8_0]
     lea     rdx, [r14 + 3]
-    shr     rdx, 2                      ; grid_x = (M+3)/4
+    shr     rdx, 2
     mov     rcx, 128
     mov     r8d, 40
-    mov     r9d, 0x1200                 ; 4608B shmem (4KB xb + 20B reduce)
+    mov     r9d, 0x1200
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_Q]
     mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 208]            ; p_qkv_proj
+    mov     rax, [rel li_w_q]
     mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_X]      ; raw buf_x (fused in_norm!)
-    cmp     qword [rbx+CTX_DIM],1024
-    cmovne  rax,[rbp+GMOD_VA_XB]
+    mov     rax, [rbp + GMOD_VA_X]
     mov     [rdx + 0x170], rax
-    mov     [rdx + 0x178], r14d         ; M
+    mov     [rdx + 0x178], r14d
     mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x17c], eax          ; K
-    mov     [rdx + 0x180], r13d         ; dim_stride
-    mov     rax, [rsp + 176]            ; in_norm
+    mov     [rdx + 0x17c], eax
+    mov     eax, [rel li_str_q]
+    mov     [rdx + 0x180], eax
+    mov     rax, [rel li_in_norm]
     mov     [rdx + 0x190], rax
     mov     eax, [rbx + CTX_RMS_EPS]
     mov     [rdx + 0x198], eax
     mov     eax, [rbp + GMOD_INV_DIM]
     mov     [rdx + 0x19c], eax
     inc     qword [rsp + 168]
+    jmp     .dec_qkv_done
 
-    ; [L+1] MEGA-FUSED k_fused_qk_rope_gqa (QK-Norm + RoPE + KV Store + 16-Warp GQA! 5 QMDs/layer!)
+.dec_qkv_general:
+    mov     eax, [rel li_qc_q]
+    or      eax, [rel li_qc_k]
+    or      eax, [rel li_qc_v]
+    jnz     .dec_in_norm_q8_1
+    BAKE_LAYER_NORM [rel li_in_norm]
+    jmp     .dec_qkv_disp
+.dec_in_norm_q8_1:
+    BAKE_LAYER_NORM_Q8_1 [rel li_in_norm]
+.dec_qkv_disp:
+    mov     eax, [rel li_qc_q]
+    cmp     eax, [rel li_qc_k]
+    jne     .dec_qkv_split3
+    cmp     eax, [rel li_qc_v]
+    jne     .dec_qkv_split2
+
+    ; All Q, K, V share quant class -> fused QKV matvec
+    mov     r8, [rbx + CTX_Q_DIM]
+    add     r8, [rbx + CTX_KV_DIM]
+    add     r8, [rbx + CTX_KV_DIM]
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_Q]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+    jmp     .dec_qkv_done
+
+.dec_qkv_split2:
+    ; Q and K share quant class (e.g. Q4_K), V differs (e.g. Q6_K) -> fused Q+K, then V
+    mov     r8, [rbx + CTX_Q_DIM]
+    add     r8, [rbx + CTX_KV_DIM]
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_Q]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    mov     eax, [rel li_str_v]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_v]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_V]
+    mov     rdx, [rel li_w_v]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+    jmp     .dec_qkv_done
+
+.dec_qkv_split3:
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_Q]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_Q_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    mov     eax, [rel li_str_k]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_k]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_K]
+    mov     rdx, [rel li_w_k]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    mov     eax, [rel li_str_v]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_v]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_V]
+    mov     rdx, [rel li_w_v]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+.dec_qkv_done:
+    ; MEGA-FUSED k_fused_qk_rope_gqa (QK-Norm + RoPE + KV Store + 16-Warp GQA)
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_fused_qk_rope_gqa]
-    lea     rax,[rel k_fused_qk_rope_gqa_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rsi,rax
-    cmp     dword [gg_has_bias],0
+    lea     rax, [rel k_fused_qk_rope_gqa_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rsi, rax
+    cmp     dword [gg_has_bias], 0
     je      .k_fused_qk_rope_gqa_selected
-    lea     rsi,[rel k_fused_qk_rope_gqa_bias]
-    lea     rax,[rel k_fused_qk_rope_gqa_bias_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rsi,rax
+    lea     rsi, [rel k_fused_qk_rope_gqa_bias]
+    lea     rax, [rel k_fused_qk_rope_gqa_bias_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rsi, rax
 .k_fused_qk_rope_gqa_selected:
     mov     rdx, [rbx + CTX_N_HEADS]
     mov     rcx, 512
     mov     r8d, 48
-    mov     r9d, 0x2800                 ; 10240B shmem (o/m/l + smem_q/k_cur/v_cur)
+    mov     r9d, 0x2800
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_ATT_OUT]
     mov     [rdx + 0x160], rax
@@ -1272,9 +1962,9 @@ gpu_model_init:
     mov     [rdx + 0x170], rax
     mov     rax, [rbp + GMOD_VA_V]
     mov     [rdx + 0x178], rax
-    mov     rax, [rsp + 184]            ; q_norm
+    mov     rax, [rel li_q_norm]
     mov     [rdx + 0x180], rax
-    mov     rax, [rsp + 192]            ; k_norm
+    mov     rax, [rel li_k_norm]
     mov     [rdx + 0x188], rax
     mov     rax, [rsp + 240]            ; k_cache_l
     mov     [rdx + 0x190], rax
@@ -1296,134 +1986,226 @@ gpu_model_init:
     mov     [rdx + 0x1c4], eax
     mov     eax, [rbp + GMOD_INV_HDIM]
     mov     [rdx + 0x1c8], eax
-    mov     eax,[gqa_group]
-    mov     [rdx+0x1cc],eax
-    mov     eax,[gg_has_norm]
-    mov     [rdx+0x1d0],eax
+    mov     eax, [gqa_group]
+    mov     [rdx + 0x1cc], eax
+    mov     eax, [gg_has_norm]
+    mov     [rdx + 0x1d0], eax
 %macro BIAS_POINTERS 1
-    cmp     dword [gg_has_bias],0
+    cmp     dword [gg_has_bias], 0
     je      %%done
-    imul    rax,[rsp+160],GG_LAYER_SLOTS*gt_size
-    lea     rcx,[gg_layer_tensors+GG_QBIAS*gt_size]
-    add     rcx,rax
+    imul    rax, [rsp + 160], GG_LAYER_SLOTS * gt_size
+    lea     rcx, [gg_layer_tensors + GG_QBIAS * gt_size]
+    add     rcx, rax
     %assign bias_i 0
     %rep 3
-        mov rax,[rcx+bias_i*gt_size+gt.dst]
-        add rax,[rbp+GMOD_VRAM_WEIGHTS]
-        mov [rdx+%1+8*bias_i],rax
-        %assign bias_i bias_i+1
+        mov rax, [rcx + bias_i * gt_size + gt.dst]
+        add rax, [rbp + GMOD_VRAM_WEIGHTS]
+        mov [rdx + %1 + 8 * bias_i], rax
+        %assign bias_i bias_i + 1
     %endrep
 %%done:
 %endmacro
     BIAS_POINTERS 0x1d8
     inc     qword [rsp + 168]
 
-    ; [L+4] k_matvec_q8_0_4w(buf_x, W_o, buf_att_out, M=dim, K=q_dim, add_res=1)
+    ; O-proj: buf_x += W_o @ buf_att_out (M=dim, K=q_dim, add_res=1)
+    cmp     dword [rel li_qc_o], 0
+    je      .dec_o_matvec
+    BAKE_QUANT_Q8_1 [rbp + GMOD_VA_ATT_OUT], [rbx + CTX_Q_DIM]
+.dec_o_matvec:
+    mov     eax, [rel li_str_o]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 1
+    mov     eax, [rel li_qc_o]
+    mov     [rel arg_qc], eax
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_matvec_q8_0_4w]
-    mov     rdx, [rbx + CTX_DIM]        ; 1 block (4 warps) per output row -> 100% occupancy!
-    test    qword [rbx+CTX_Q_DIM],1023
-    jz      .o_profile
-    lea     rsi,[rel k_matvec_q8_0]
-    lea     rax,[rel k_matvec_128]
-    test    qword [rbx+CTX_Q_DIM],128
-    cmovnz  rsi,rax
-    shr     rdx,2
-.o_profile:
-    mov     rcx, 128
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 216]            ; p_o_proj
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_ATT_OUT]
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_Q_DIM]
-    mov     [rdx + 0x17c], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; q_dim_stride
-    mov     [rdx + 0x180], eax
-    mov     dword [rdx + 0x184], 1      ; add_res = 1 (fused residual!)
+    mov     rsi, [rbp + GMOD_VA_X]
+    mov     rdx, [rel li_w_o]
+    mov     rcx, [rbp + GMOD_VA_ATT_OUT]
+    mov     r8d, [rbx + CTX_DIM]
+    mov     r9d, [rbx + CTX_Q_DIM]
+    call    bake_decode_matvec
     inc     qword [rsp + 168]
 
-    cmp     qword [rbx+CTX_DIM],1024
-    je      .gate_slot
-    BAKE_LAYER_NORM [rsp+200]
-.gate_slot:
-    ; [L+4] TRIPLE-FUSED k_rmsnorm_matvec_swiglu_q8_0 (post_norm + Gate+Up + SwiGLU!)
+    ; Post-norm + Gate/Up/SwiGLU
+    cmp     qword [rbx + CTX_DIM], 1024
+    jne     .dec_ffn_general
+    mov     eax, [rel li_qc_gate]
+    or      eax, [rel li_qc_up]
+    jnz     .dec_ffn_general
+
+    ; Triple-fused post_norm + Gate+Up + SwiGLU for dim=1024 Q8_0
     mov     r14, [rbx + CTX_HIDDEN_DIM]
     mov     rdi, [rsp + 168]
-    lea     rsi,[rel k_rmsnorm_matvec_swiglu_q8_0]
-    lea     rax,[rel k_matvec_swiglu_q8_0]
-    cmp     qword [rbx+CTX_DIM],1024
-    cmovne  rsi,rax
-    lea     rax,[rel k_swiglu_128]
-    test    qword [rbx+CTX_DIM],128
-    cmovnz  rsi,rax
+    lea     rsi, [rel k_rmsnorm_matvec_swiglu_q8_0]
     lea     rdx, [r14 + 3]
     shr     rdx, 2
     mov     rcx, 128
     mov     r8d, 48
-    mov     r9d, 0x1200                 ; 4608B shmem
+    mov     r9d, 0x1200
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_GATE]
     mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 224]            ; p_gate_proj
+    mov     rax, [rel li_w_gate]
     mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_X]      ; raw buf_x (fused post_norm!)
-    cmp     qword [rbx+CTX_DIM],1024
-    cmovne  rax,[rbp+GMOD_VA_XB]
+    mov     rax, [rbp + GMOD_VA_X]
     mov     [rdx + 0x170], rax
     mov     [rdx + 0x178], r14d
     mov     eax, [rbx + CTX_DIM]
     mov     [rdx + 0x17c], eax
-    mov     [rdx + 0x180], r13d         ; dim_stride
-    mov     rax, [rsp + 256]            ; p_up_proj
+    mov     eax, [rel li_str_gate]
+    mov     [rdx + 0x180], eax
+    mov     rax, [rel li_w_up]
     mov     [rdx + 0x188], rax
-    mov     rax, [rsp + 200]            ; post_norm
+    mov     rax, [rel li_post_norm]
     mov     [rdx + 0x190], rax
     mov     eax, [rbx + CTX_RMS_EPS]
     mov     [rdx + 0x198], eax
     mov     eax, [rbp + GMOD_INV_DIM]
     mov     [rdx + 0x19c], eax
     inc     qword [rsp + 168]
+    jmp     .dec_ffn_done
 
-    ; [L+7] k_matvec_q8_0_4w(buf_x, W_down, buf_gate, M=dim, K=hidden_dim, add_res=1)
+.dec_ffn_general:
+    mov     eax, [rel li_qc_gate]
+    or      eax, [rel li_qc_up]
+    jnz     .dec_post_norm_q8_1
+    BAKE_LAYER_NORM [rel li_post_norm]
+    jmp     .dec_ffn_disp
+.dec_post_norm_q8_1:
+    BAKE_LAYER_NORM_Q8_1 [rel li_post_norm]
+.dec_ffn_disp:
+    mov     eax, [rel li_qc_gate]
+    cmp     eax, [rel li_qc_up]
+    jne     .dec_ffn_split
+    test    eax, eax
+    jz      .dec_ffn_q8
+    cmp     eax, QCLASS_Q4K
+    jne     .dec_ffn_split
+
+    ; Fused Q4_K dp4a (Q8_1) Gate + Up + SwiGLU (2-stage ping-pong, regs=48!)
+    mov     r14, [rbx + CTX_HIDDEN_DIM]
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_matvec_q8_0_4w]
-    mov     rdx, [rbx + CTX_DIM]        ; 1 block (4 warps) per output row -> 100% occupancy!
-    test    qword [rbx+CTX_HIDDEN_DIM],1023
-    jz      .down_profile
-    lea     rsi,[rel k_matvec_q8_0]
-    lea     rax,[rel k_matvec_128]
-    test    qword [rbx+CTX_HIDDEN_DIM],128
-    cmovnz  rsi,rax
-    shr     rdx,2
-.down_profile:
+    lea     rsi, [rel k_matvec_swiglu_q4_k_q8_1]
+    lea     rdx, [r14 + 3]
+    shr     rdx, 2
     mov     rcx, 128
-    mov     r8d, 40
+    mov     r8d, 48
     mov     r9d, 0x400
     call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 232]            ; p_down_proj
-    mov     [rdx + 0x168], rax
     mov     rax, [rbp + GMOD_VA_GATE]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rel li_w_gate]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
     mov     [rdx + 0x170], rax
+    mov     [rdx + 0x178], r14d
     mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_HIDDEN_DIM]
     mov     [rdx + 0x17c], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; hidden_stride
+    mov     eax, [rel li_str_gate]
     mov     [rdx + 0x180], eax
-    mov     dword [rdx + 0x184], 1      ; add_res = 1 (fused residual!)
+    mov     dword [rdx + 0x184], 0
+    mov     rax, [rel li_w_up]
+    mov     [rdx + 0x188], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x190], rax
+    inc     qword [rsp + 168]
+    jmp     .dec_ffn_done
+
+.dec_ffn_q8:
+    mov     r14, [rbx + CTX_HIDDEN_DIM]
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_matvec_swiglu_q8_0]
+    lea     rax, [rel k_swiglu_128]
+    test    qword [rbx + CTX_DIM], 128
+    cmovnz  rsi, rax
+    lea     rdx, [r14 + 3]
+    shr     rdx, 2
+    mov     rcx, 128
+    mov     r8d, 48
+    mov     r9d, 0x1200
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_GATE]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rel li_w_gate]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_VA_XB]
+    mov     [rdx + 0x170], rax
+    mov     [rdx + 0x178], r14d
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rdx + 0x17c], eax
+    mov     eax, [rel li_str_gate]
+    mov     [rdx + 0x180], eax
+    mov     rax, [rel li_w_up]
+    mov     [rdx + 0x188], rax
+    inc     qword [rsp + 168]
+    jmp     .dec_ffn_done
+
+.dec_ffn_split:
+    ; General fallback: separate Gate, Up, and standalone k_swiglu_vec
+    mov     eax, [rel li_str_gate]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_gate]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_GATE]
+    mov     rdx, [rel li_w_gate]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_HIDDEN_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    mov     eax, [rel li_str_up]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel li_qc_up]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_UP]
+    mov     rdx, [rel li_w_up]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_HIDDEN_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_swiglu_vec]
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    add     rdx, 255
+    shr     rdx, 8
+    mov     rcx, 256
+    mov     r8d, 24
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_GATE]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_UP]
+    mov     [rdx + 0x168], rax
+    mov     eax, [rbx + CTX_HIDDEN_DIM]
+    mov     [rdx + 0x170], eax
+    inc     qword [rsp + 168]
+
+.dec_ffn_done:
+    ; Down-proj: buf_x += W_down @ buf_gate (M=dim, K=hidden_dim, add_res=1)
+    cmp     dword [rel li_qc_down], 0
+    je      .dec_down_matvec
+    BAKE_QUANT_Q8_1 [rbp + GMOD_VA_GATE], [rbx + CTX_HIDDEN_DIM]
+.dec_down_matvec:
+    mov     eax, [rel li_str_down]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 1
+    mov     eax, [rel li_qc_down]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_X]
+    mov     rdx, [rel li_w_down]
+    mov     rcx, [rbp + GMOD_VA_GATE]
+    mov     r8d, [rbx + CTX_DIM]
+    mov     r9d, [rbx + CTX_HIDDEN_DIM]
+    call    bake_decode_matvec
     inc     qword [rsp + 168]
 
     inc     qword [rsp + 160]
@@ -1434,56 +2216,28 @@ gpu_model_init:
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_PREF], eax
 
-    ; --- Final RMSNorm ---
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm]
-    mov     rdx, 1
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VRAM_FNORM]
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x17c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x180], eax
-    inc     qword [rsp + 168]
+    ; --- Final RMSNorm (fused Q8_1 when LM head is Q4_K / Q6_K) ---
+    cmp     dword [rel out_qc], 0
+    jne     .dec_fnorm_q8_1
+    BAKE_LAYER_NORM [rbp + GMOD_VRAM_FNORM]
+    jmp     .dec_lm_head
+.dec_fnorm_q8_1:
+    BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
+.dec_lm_head:
 
-    ; --- Tied LM Head: k_matvec_q8_0(buf_logits, W_emb, buf_xb, M=vocab, K=dim, add_res=0) ---
+    ; --- LM Head (native Q8_0 / Q4_K / Q6_K, tied or untied) ---
+    mov     eax, [rel out_stride]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel out_qc]
+    mov     [rel arg_qc], eax
     mov     rdi, [rsp + 168]
-    lea     rsi,[rel k_matvec_q8_0]
-    lea     rax,[rel k_matvec_128]
-    test    qword [rbx+CTX_DIM],128
-    cmovnz  rsi,rax
-    mov     rdx, [rbx + CTX_VOCAB_SIZE]
-    add     rdx, 3
-    shr     rdx, 2
-    mov     rcx, 128
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax, [output_va]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x17c], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; dim_stride
-    mov     [rdx + 0x180], eax
-    mov     dword [rdx + 0x184], 0
+    mov     rsi, [rbp + GMOD_VA_LOGITS]
+    mov     rdx, [rel output_va]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_VOCAB_SIZE]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
     inc     qword [rsp + 168]
 
     ; --- GPU Argmax Stage 1: k_argmax_p1 (64 blocks x 256 threads, LDG.E.128) ---
@@ -1522,19 +2276,32 @@ gpu_model_init:
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
 
     ; ========================================================================
-    ; 10b. BAKE BATCHED TENSOR CORE (IMMA.16832) PREFILL QMD GRAPH
+    ; 10b. BAKE BATCHED TENSOR CORE (IMMA/HMMA) PREFILL QMD GRAPH
     ; ========================================================================
-    mov     rax,[bp_slot_base]
-    mov     [rsp+168],rax
+    mov     rax, [bp_slot_base]
+    mov     [rsp + 168], rax
+    mov     dword [rel bp_patch_count], 0
 
-    ; --- BP+0: k_embed_batch (grid_x = dim/256, grid_y = B [patched]) ---
+    ; --- BP+0: k_embed_batch / k_embed_batch_q4_k / k_embed_batch_q6_k ---
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_embed_batch]
+    mov     r8d, 24
+    mov     eax, [rel emb_qc]
+    cmp     eax, QCLASS_Q4K
+    jne     .bp_emb_chk_q6
+    lea     rsi, [rel k_embed_batch_q4_k]
+    mov     r8d, 32
+    jmp     .bp_emb_alloc
+.bp_emb_chk_q6:
+    cmp     eax, QCLASS_Q6K
+    jne     .bp_emb_alloc
+    lea     rsi, [rel k_embed_batch_q6_k]
+    mov     r8d, 32
+.bp_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
     shr     rdx, 8
     mov     rcx, 256
-    mov     r8d, 24
     mov     r9d, 0x400
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VRAM_EMB]
@@ -1545,20 +2312,26 @@ gpu_model_init:
     mov     [rdx + 0x170], rax
     mov     eax, [rbx + CTX_DIM]
     mov     [rdx + 0x178], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; dim_stride
+    mov     eax, [rel emb_stride]
     mov     [rdx + 0x17c], eax
+    mov     rdi, [rsp + 168]
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GY_B
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
     inc     qword [rsp + 168]
 
-    ; --- Batched Prefill Layer Loop: 10 QMDs per layer ---
+    ; --- Batched Prefill Layer Loop (native Q8_0 / Q4_K / Q6_K mixed-quant) ---
     mov     qword [rsp + 160], 0
 .bake_bp_layer_lp:
     mov     r12, [rsp + 160]
     cmp     r12, [rbx + CTX_N_LAYERS]
     jae     .bake_bp_layers_done
 
-    LAYER_WEIGHTS
+    mov     rdi, r12
+    call    load_layer_info
 
     mov     rax, r12
     imul    rax, [rbp + GMOD_LAYER_KV_BYTES]
@@ -1569,73 +2342,157 @@ gpu_model_init:
     add     rcx, rax
     mov     [rsp + 248], rcx            ; v_cache_l
 
-    ; [BP+0] k_rmsnorm_quant_q8_batch (in_norm: PX -> PX_Q8, PX_SC)
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm_quant_q8_batch]
-    mov     rdx, 64                     ; grid_x patched to B_pad
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rsp + 176]            ; in_norm
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x188], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x18c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x190], eax
-    inc     qword [rsp + 168]
-
-    ; [BP+1] k_gemm_imma_q8_0 (QKV: W_qkv[4096, dim] @ PX_Q8 -> PQKV, add_res=0)
     mov     r14, [rbx + CTX_Q_DIM]
     add     r14, [rbx + CTX_KV_DIM]
-    add     r14, [rbx + CTX_KV_DIM]     ; M_qkv (4096)
+    add     r14, [rbx + CTX_KV_DIM]     ; r14 = qkv_dim
+
+    ; Input RMSNorm for Q/K/V: emit Q8 norm if any of Q,K,V is Q8; F32 norm if any is Q4K/Q6K
+    cmp     dword [rel li_qc_q], 0
+    je      .bp_need_in_q8
+    cmp     dword [rel li_qc_k], 0
+    je      .bp_need_in_q8
+    cmp     dword [rel li_qc_v], 0
+    jne     .bp_chk_in_f32
+.bp_need_in_q8:
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_gemm_imma_q8_0]
-    mov     rdx, r14
-    shr     rdx, 6                      ; grid_x = M / 64 (grid_y patched to B_pad/64)
-    mov     rcx, 256
-    mov     r8d, 80                     ; 2-stage pipelined (3 CTAs/SM @ 64KB SMEM!)
-    mov     r9d, 0x4800                 ; 18432B SMEM (2-stage 12.5KB + epilogue 17.4KB)
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PQKV]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 208]            ; p_qkv_proj
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     [rdx + 0x188], r14d         ; M
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x18c], eax          ; K
-    mov     [rdx + 0x190], r13d         ; W_row_stride
-    mov     dword [rdx + 0x194], 0      ; add_res = 0
+    mov     rsi, [rel li_in_norm]
+    call    bake_bp_rmsnorm_q8
+    inc     qword [rsp + 168]
+.bp_chk_in_f32:
+    mov     eax, [rel li_qc_q]
+    or      eax, [rel li_qc_k]
+    or      eax, [rel li_qc_v]
+    jz      .bp_qkv_gemm
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rel li_in_norm]
+    call    bake_bp_rmsnorm_f32
     inc     qword [rsp + 168]
 
-    ; [BP+2] k_qk_norm_rope_kv_batch (grid_x = nH + nKVH, grid_y = B [patched])
+.bp_qkv_gemm:
+    mov     eax, [rel li_qc_q]
+    cmp     eax, [rel li_qc_k]
+    jne     .bp_qkv_split3
+    cmp     eax, [rel li_qc_v]
+    jne     .bp_qkv_split2
+
+    ; Uniform Q, K, V -> single fused QKV GEMM
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PQKV]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, r14d
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+    jmp     .bp_qkv_done
+
+.bp_qkv_split2:
+    ; Q and K share quant class, V differs -> fused Q+K (ldY=qkv_dim) + separate V (ldY=qkv_dim)
+    mov     r8, [rbx + CTX_Q_DIM]
+    add     r8, [rbx + CTX_KV_DIM]
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PQKV]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+    mov     rsi, [rbx + CTX_Q_DIM]
+    add     rsi, [rbx + CTX_KV_DIM]
+    shl     rsi, 2
+    add     rsi, [rbp + GMOD_VA_PQKV]   ; PQKV + (q_dim + kv_dim) * 4
+    mov     eax, [rel li_str_v]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_v]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rdx, [rel li_w_v]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+    jmp     .bp_qkv_done
+
+.bp_qkv_split3:
+    mov     eax, [rel li_str_q]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_q]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PQKV]
+    mov     rdx, [rel li_w_q]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_Q_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+    mov     rsi, [rbx + CTX_Q_DIM]
+    shl     rsi, 2
+    add     rsi, [rbp + GMOD_VA_PQKV]
+    mov     eax, [rel li_str_k]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_k]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rdx, [rel li_w_k]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+    mov     rsi, [rbx + CTX_Q_DIM]
+    add     rsi, [rbx + CTX_KV_DIM]
+    shl     rsi, 2
+    add     rsi, [rbp + GMOD_VA_PQKV]
+    mov     eax, [rel li_str_v]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     [rel arg_ldy], r14d
+    mov     eax, [rel li_qc_v]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rdx, [rel li_w_v]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_KV_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+.bp_qkv_done:
+    ; k_qk_norm_rope_kv_batch (grid_x = nH + nKVH, grid_y = B [patched])
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_qk_norm_rope_kv_batch]
-    lea     rax,[rel k_qk_norm_rope_kv_batch_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rsi,rax
-    cmp     dword [gg_has_bias],0
+    lea     rax, [rel k_qk_norm_rope_kv_batch_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rsi, rax
+    cmp     dword [gg_has_bias], 0
     je      .k_qk_norm_rope_kv_batch_selected
-    lea     rsi,[rel k_qk_norm_rope_kv_batch_bias]
-    lea     rax,[rel k_qk_norm_rope_kv_batch_bias_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rsi,rax
+    lea     rsi, [rel k_qk_norm_rope_kv_batch_bias]
+    lea     rax, [rel k_qk_norm_rope_kv_batch_bias_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rsi, rax
 .k_qk_norm_rope_kv_batch_selected:
     mov     rdx, [rbx + CTX_N_HEADS]
     add     rdx, [rbx + CTX_N_KV_HEADS]
@@ -1645,9 +2502,9 @@ gpu_model_init:
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_PQKV]
     mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 184]            ; q_norm
+    mov     rax, [rel li_q_norm]
     mov     [rdx + 0x168], rax
-    mov     rax, [rsp + 192]            ; k_norm
+    mov     rax, [rel li_k_norm]
     mov     [rdx + 0x170], rax
     mov     rax, [rsp + 240]            ; k_cache_l
     mov     [rdx + 0x178], rax
@@ -1659,7 +2516,7 @@ gpu_model_init:
     mov     [rdx + 0x190], rax
     mov     rax, [rbp + GMOD_STATE_VA]
     mov     [rdx + 0x198], rax
-    mov     [rdx + 0x1a0], r14d         ; qkv_dim (4096)
+    mov     [rdx + 0x1a0], r14d         ; qkv_dim
     mov     eax, [rbx + CTX_N_HEADS]
     mov     [rdx + 0x1a4], eax
     mov     eax, [rbx + CTX_N_KV_HEADS]
@@ -1670,26 +2527,47 @@ gpu_model_init:
     mov     [rdx + 0x1b0], eax
     mov     eax, [rbp + GMOD_INV_HDIM]
     mov     [rdx + 0x1b4], eax
-    mov     eax,[gg_has_norm]
-    mov     [rdx+0x1b8],eax
+    mov     eax, [gg_has_norm]
+    mov     [rdx + 0x1b8], eax
     BIAS_POINTERS 0x1c0
+    mov     rdi, [rsp + 168]
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GY_B
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
     inc     qword [rsp + 168]
 
-    ; [BP+3] k_causal_gqa_batch V2 (8-warp 4x-unrolled FlashAttention-2 + fused Q8_0 quant!)
-    ;        grid_x = nH/2, grid_y = ceil(B/4), block_x = 256, regs = 64, shmem = 0x4000
-    ;        Writes PX_Q8 & PX_SC directly -> eliminates k_quant_q8_batch (9 QMDs/layer!)
+    ; Causal GQA: Q8_0 O-proj -> fused Q8_0 output (PX_Q8, PX_SC); Q4K/Q6K -> FP32 output (PATT)
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_causal_gqa_batch]
-    mov     rdx, [rbx + CTX_N_HEADS]
-    shr     rdx, 1
+    cmp     dword [rel li_qc_o], 0
+    je      .bp_gqa_alloc
+    lea     rsi, [rel k_causal_gqa_batch_outf32]
+.bp_gqa_alloc:
+    mov     eax, [rbx + CTX_N_HEADS]
+    xor     edx, edx
+    div     dword [rel gqa_pair]
+    mov     edx, eax
     mov     rcx, 256
     mov     r8d, 64
-    mov     r9d, 0x4000                 ; 16 KB SMEM (8KB K + 8KB V -> 4 CTAs/SM @ 64KB!)
+    mov     r9d, 0x4000
     call    alloc_qmd_slot
+    cmp     dword [rel li_qc_o], 0
+    jne     .bp_gqa_outf32
     mov     rax, [rbp + GMOD_VA_PX_Q8]
     mov     [rdx + 0x160], rax
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x168], rax
+    mov     esi, BP_PATCH_GQA_Q8
+    jmp     .bp_gqa_common
+.bp_gqa_outf32:
+    mov     rax, [rbp + GMOD_VA_PATT]
+    mov     [rdx + 0x160], rax
+    mov     qword [rdx + 0x168], 0
+    mov     esi, BP_PATCH_GQA_F32
+.bp_gqa_common:
     mov     rax, [rbp + GMOD_VA_PQKV]
     mov     [rdx + 0x170], rax
     mov     rax, [rsp + 240]            ; k_cache_l
@@ -1705,100 +2583,64 @@ gpu_model_init:
     mov     [rdx + 0x198], eax
     mov     eax, [rbp + GMOD_GQA_RECIP]
     mov     [rdx + 0x19c], eax
-    mov     eax,[gqa_pair]
-    mov     [rdx+0x1a4],eax
     mov     eax, [rbp + GMOD_ATT_SCALE]
     mov     [rdx + 0x1a0], eax
-    inc     qword [rsp + 168]
-
-    ; [BP+4] k_gemm_imma_16x16_sk4_q8_0 (O-proj: dynamically switched to 64x64 for B>=256)
+    mov     eax, [gqa_pair]
+    mov     [rdx + 0x1a4], eax
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_gemm_imma_16x16_sk4_q8_0]
-    mov     rdx, [rbx + CTX_DIM]
-    shr     rdx, 4                      ; grid_x = dim/16 = 64 CTAs
-    mov     rcx, 128
-    mov     r8d, 64
-    mov     r9d, 0x2400                 ; 9 KB SMEM (Split-K=4 2-stage -> 6 CTAs/SM!)
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 216]            ; p_o_proj
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x188], eax          ; M
-    mov     eax, [rbx + CTX_Q_DIM]
-    mov     [rdx + 0x18c], eax          ; K
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; q_dim_stride
-    mov     [rdx + 0x190], eax
-    mov     dword [rdx + 0x194], 1      ; add_res = 1
+    sub     rdi, [rel bp_slot_base]
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
     inc     qword [rsp + 168]
 
-    ; [BP+6] k_rmsnorm_quant_q8_batch (post_norm: PX -> PX_Q8, PX_SC)
+    ; O-proj GEMM: PX += W_o @ (PX_Q8 | PATT)
+    mov     eax, [rel li_str_o]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 1
+    mov     dword [rel arg_ldy], 0
+    mov     eax, [rel li_qc_o]
+    mov     [rel arg_qc], eax
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm_quant_q8_batch]
-    mov     rdx, 64                     ; grid_x patched to B_pad
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rsp + 200]            ; post_norm
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x188], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x18c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x190], eax
+    mov     rsi, [rbp + GMOD_VA_PX]
+    mov     rdx, [rel li_w_o]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_DIM]
+    mov     r9d, [rbx + CTX_Q_DIM]
+    call    bake_bp_gemm
     inc     qword [rsp + 168]
 
-    ; [BP+7] k_gemm_imma_q8_0 (Gate+Up: W_gate_up[2*H, dim] @ PX_Q8 -> PGU, add_res=0)
-    mov     r14, [rbx + CTX_HIDDEN_DIM]
-    shl     r14, 1                      ; 2 * hidden_dim (6144)
+    ; FFN: fast uniform Q8_0 path vs K-quant / mixed-quant path
+    mov     eax, [rel li_qc_gate]
+    or      eax, [rel li_qc_up]
+    or      eax, [rel li_qc_down]
+    jnz     .bp_ffn_kquant
+
+    ; Pure Q8_0 FFN (fused Gate+Up -> PGU[B, 2*H] -> k_swiglu_quant_q8_batch -> Down)
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_gemm_imma_q8_0]
-    mov     rdx, r14
-    shr     rdx, 6                      ; grid_x = 2*H/64 (grid_y patched to B_pad/64)
-    mov     rcx, 256
-    mov     r8d, 80
-    mov     r9d, 0x4800
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PGU]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 224]            ; p_gate_up_proj
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     [rdx + 0x188], r14d         ; M = 2*H
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x18c], eax          ; K = dim
-    mov     [rdx + 0x190], r13d         ; dim_stride
-    mov     dword [rdx + 0x194], 0      ; add_res = 0
+    mov     rsi, [rel li_post_norm]
+    call    bake_bp_rmsnorm_q8
     inc     qword [rsp + 168]
 
-    ; [BP+8] k_swiglu_quant_q8_batch (silu(gate)*up -> PX_Q8, PX_SC)
+    mov     r8, [rbx + CTX_HIDDEN_DIM]
+    shl     r8, 1                       ; 2 * H
+    mov     eax, [rel li_str_gate]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     dword [rel arg_ldy], 0
+    mov     dword [rel arg_qc], QCLASS_Q8
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PGU]
+    mov     rdx, [rel li_w_gate]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_swiglu_quant_q8_batch]
-    mov     rdx, 64                     ; grid_x patched to B_pad
+    mov     rdx, 64
     mov     rcx, 256
     mov     r8d, 32
     mov     r9d, 0x400
@@ -1813,44 +2655,168 @@ gpu_model_init:
     mov     [rdx + 0x178], rax
     mov     eax, [rbx + CTX_HIDDEN_DIM]
     mov     [rdx + 0x180], eax
-    inc     qword [rsp + 168]
-
-    ; [BP+9] k_gemm_imma_16x16_sk4_q8_0 (Down: dynamically switched to 64x64 for B>=256)
     mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_gemm_imma_16x16_sk4_q8_0]
-    mov     rdx, [rbx + CTX_DIM]
-    shr     rdx, 4                      ; grid_x = dim/16 = 64 CTAs
-    mov     rcx, 128
-    mov     r8d, 64
-    mov     r9d, 0x2400                 ; 9 KB SMEM -> 6 CTAs/SM!
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rsp + 232]            ; p_down_proj
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x170], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x178], rax
-    mov     rax, [rbp + GMOD_STATE_VA]
-    mov     [rdx + 0x180], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x188], eax          ; M = dim
-    mov     eax, [rbx + CTX_HIDDEN_DIM]
-    mov     [rdx + 0x18c], eax          ; K = hidden_dim
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx                    ; hidden_stride
-    mov     [rdx + 0x190], eax
-    mov     dword [rdx + 0x194], 1      ; add_res = 1
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GX_BPAD
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
     inc     qword [rsp + 168]
 
+    mov     eax, [rel li_str_down]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 1
+    mov     dword [rel arg_ldy], 0
+    mov     dword [rel arg_qc], QCLASS_Q8
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PX]
+    mov     rdx, [rel li_w_down]
+    mov     rcx, [rbp + GMOD_VA_PGU]
+    mov     r8d, [rbx + CTX_DIM]
+    mov     r9d, [rbx + CTX_HIDDEN_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+    jmp     .bp_ffn_done
+
+.bp_ffn_kquant:
+    ; K-quant / mixed FFN: post_norm -> Gate(PGU_0), Up(PGU_1) -> in-place SwiGLU(PGU_0) -> Down
+    cmp     dword [rel li_qc_gate], 0
+    je      .bp_need_post_q8
+    cmp     dword [rel li_qc_up], 0
+    jne     .bp_chk_post_f32
+.bp_need_post_q8:
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rel li_post_norm]
+    call    bake_bp_rmsnorm_q8
+    inc     qword [rsp + 168]
+.bp_chk_post_f32:
+    mov     eax, [rel li_qc_gate]
+    or      eax, [rel li_qc_up]
+    jz      .bp_ffn_gu_gemm
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rel li_post_norm]
+    call    bake_bp_rmsnorm_f32
+    inc     qword [rsp + 168]
+
+.bp_ffn_gu_gemm:
+    ; PGU_1 = PGU + MAX_PREFILL_CHUNK * H * 4 -> [rsp + 256]
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 2
+    imul    rax, MAX_PREFILL_CHUNK
+    add     rax, [rbp + GMOD_VA_PGU]
+    mov     [rsp + 256], rax
+
+    ; Gate -> PGU_0 [B, H]
+    mov     eax, [rel li_str_gate]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     dword [rel arg_ldy], 0
+    mov     eax, [rel li_qc_gate]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PGU]
+    mov     rdx, [rel li_w_gate]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_HIDDEN_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+    ; Up -> PGU_1 [B, H]
+    mov     eax, [rel li_str_up]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     dword [rel arg_ldy], 0
+    mov     eax, [rel li_qc_up]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rsp + 256]
+    mov     rdx, [rel li_w_up]
+    mov     rcx, [rbp + GMOD_VA_PATT]
+    mov     r8d, [rbx + CTX_HIDDEN_DIM]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+    ; In-place vectorized FP32 SwiGLU: PGU_0 = silu(PGU_0) * PGU_1
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_swiglu_batch_f32]
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    add     rdx, 1023
+    shr     rdx, 10                     ; grid_x = (H + 1023) / 1024
+    mov     rcx, 256
+    mov     r8d, 32
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_PGU]
+    mov     [rdx + 0x160], rax
+    mov     [rdx + 0x168], rax
+    mov     rax, [rsp + 256]
+    mov     [rdx + 0x170], rax
+    mov     eax, [rbx + CTX_HIDDEN_DIM]
+    mov     [rdx + 0x178], eax
+    mov     rdi, [rsp + 168]
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GY_B
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
+    inc     qword [rsp + 168]
+
+    ; Hybrid fallback if Down is Q8_0 while Gate/Up were K-quant
+    cmp     dword [rel li_qc_down], 0
+    jne     .bp_down_gemm
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_quant_q8_batch]
+    mov     rdx, 64
+    mov     rcx, 256
+    mov     r8d, 32
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_VA_PGU]
+    mov     [rdx + 0x170], rax
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x178], rax
+    mov     eax, [rbx + CTX_HIDDEN_DIM]
+    mov     [rdx + 0x180], eax
+    mov     rdi, [rsp + 168]
+    sub     rdi, [rel bp_slot_base]
+    mov     esi, BP_PATCH_GX_BPAD
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
+    inc     qword [rsp + 168]
+
+.bp_down_gemm:
+    mov     eax, [rel li_str_down]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 1
+    mov     dword [rel arg_ldy], 0
+    mov     eax, [rel li_qc_down]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_PX]
+    mov     rdx, [rel li_w_down]
+    mov     rcx, [rbp + GMOD_VA_PGU]
+    mov     r8d, [rbx + CTX_DIM]
+    mov     r9d, [rbx + CTX_HIDDEN_DIM]
+    call    bake_bp_gemm
+    inc     qword [rsp + 168]
+
+.bp_ffn_done:
     inc     qword [rsp + 160]
     jmp     .bake_bp_layer_lp
 
 .bake_bp_layers_done:
     mov     eax, [rsp + 168]
-    sub     eax,[bp_slot_base]
+    sub     eax, [bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BP], eax
 
     ; --- Tail for compute_logits=1: k_copy_last_x + final_rmsnorm + lm_head + argmax1/2 ---
@@ -1873,54 +2839,27 @@ gpu_model_init:
     mov     [rdx + 0x178], eax
     inc     qword [rsp + 168]
 
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm]
-    mov     rdx, 1
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VRAM_FNORM]
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x17c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x180], eax
-    inc     qword [rsp + 168]
+    cmp     dword [rel out_qc], 0
+    jne     .bp_fnorm_q8_1
+    BAKE_LAYER_NORM [rbp + GMOD_VRAM_FNORM]
+    jmp     .bp_lm_head
+.bp_fnorm_q8_1:
+    BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
+.bp_lm_head:
 
+    ; LM head (native Q8_0 / Q4_K / Q6_K, tied or untied)
+    mov     eax, [rel out_stride]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel out_qc]
+    mov     [rel arg_qc], eax
     mov     rdi, [rsp + 168]
-    lea     rsi,[rel k_matvec_q8_0]
-    lea     rax,[rel k_matvec_128]
-    test    qword [rbx+CTX_DIM],128
-    cmovnz  rsi,rax
-    mov     rdx, [rbx + CTX_VOCAB_SIZE]
-    add     rdx, 3
-    shr     rdx, 2
-    mov     rcx, 128
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax, [output_va]
-    mov     [rdx + 0x168], rax
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x17c], eax
-    mov     ecx, eax
-    shr     ecx, 4
-    add     eax, ecx
-    mov     [rdx + 0x180], eax
-    mov     dword [rdx + 0x184], 0
+    mov     rsi, [rbp + GMOD_VA_LOGITS]
+    mov     rdx, [rel output_va]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_VOCAB_SIZE]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
     inc     qword [rsp + 168]
 
     mov     rdi, [rsp + 168]
@@ -2159,7 +3098,7 @@ gpu_prefill_batch:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 160                    ; local patch descriptors (16B-aligned!)
+    sub     rsp, 192                    ; local patch descriptors (16B-aligned!)
     lea     rbx, [rel g_gmod]
     lea     rbp, [rel g_ctx]
     mov     r12, rdi                    ; cur_ids_ptr
@@ -2194,18 +3133,38 @@ gpu_prefill_batch:
     lea     rdi, [rel k_gemm_imma_16x16_sk4_q8_0]
     call    get_kernel_va
     mov     [rsp + 8], rax              ; va_16sk4
+    lea     rdi, [rel k_gemm_imma_64x128_q8_0]
+    call    get_kernel_va
+    mov     [rsp + 16], rax             ; va_64x128
     lea     rdi, [rel k_causal_gqa_batch]
-    lea     rax,[rel k_causal_gqa_batch_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rdi,rax
+    lea     rax, [rel k_causal_gqa_batch_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rdi, rax
     call    get_kernel_va
-    mov     [rsp + 120], rax            ; va_gqa_fp32
+    mov     [rsp + 24], rax             ; va_gqa_q8_fp32
     lea     rdi, [rel k_causal_gqa_hmma_batch]
-    lea     rax,[rel k_causal_gqa_hmma_batch_f16]
-    cmp     dword [kv_fp16],0
-    cmovne  rdi,rax
+    lea     rax, [rel k_causal_gqa_hmma_batch_f16]
+    cmp     dword [kv_fp16], 0
+    cmovne  rdi, rax
     call    get_kernel_va
-    mov     [rsp + 128], rax            ; va_gqa_hmma
+    mov     [rsp + 32], rax             ; va_gqa_q8_hmma
+    lea     rdi, [rel k_causal_gqa_batch_outf32]
+    lea     rax, [rel k_causal_gqa_batch_f16_outf32]
+    cmp     dword [kv_fp16], 0
+    cmovne  rdi, rax
+    call    get_kernel_va
+    mov     [rsp + 40], rax             ; va_gqa_f32_fp32
+    lea     rdi, [rel k_causal_gqa_hmma_batch_outf32]
+    lea     rax, [rel k_causal_gqa_hmma_batch_f16_outf32]
+    cmp     dword [kv_fp16], 0
+    cmovne  rdi, rax
+    call    get_kernel_va
+    mov     [rsp + 48], rax             ; va_gqa_f32_hmma
+
+    mov     eax, [rbp + CTX_N_HEADS]
+    xor     edx, edx
+    div     dword [rel gqa_pair]
+    mov     [rsp + 100], eax            ; gx_gqa
 
 .chunk_lp:
     test    r13, r13
@@ -2217,7 +3176,7 @@ gpu_prefill_batch:
     jbe     .chunk_sz_ok
     mov     r8, MAX_PREFILL_CHUNK
 .chunk_sz_ok:
-    mov     [rsp + 16], r8              ; save B
+    mov     [rsp + 56], r8              ; save B
 
     ; Copy B u32 token IDs into sysmem prompt_ids_va
     mov     rdi, [rbx + GMOD_PROMPT_IDS_VA]
@@ -2226,27 +3185,32 @@ gpu_prefill_batch:
     rep     movsd
 
     ; Compute dynamic grid dims:
-    ;   B_pad  = (B <= 32) ? ((B + 15) & ~15) : ((B + 63) & ~63)
-    ;   gy_64  = B_pad >> 6
-    ;   gy_16  = (B + 15) >> 4
-    ;   gy_gqa = (B + 3) >> 2
-    lea     r9d, [r8d + 63]
-    and     r9d, -64
+    ;   B_pad  = (B <= 32) ? ((B + 15) & ~15) : ((B <= 64) ? 64 : ((B + 127) & ~127))
+    lea     r9d, [r8d + 127]
+    and     r9d, -128
+    cmp     r8, 64
+    ja      .bpad_ok
+    mov     r9d, 64
     cmp     r8, 32
     ja      .bpad_ok
     lea     r9d, [r8d + 15]
     and     r9d, -16
 .bpad_ok:
-    mov     [rsp + 24], r9d             ; B_pad
+    mov     [rsp + 64], r9d             ; B_pad
     mov     eax, r9d
     shr     eax, 6
-    mov     [rsp + 28], eax             ; gy_64
+    mov     [rsp + 68], eax             ; bn_64 (B_pad / 64)
+    shr     eax, 1
+    mov     [rsp + 72], eax             ; bn_128 (B_pad / 128)
     lea     eax, [r8d + 15]
     shr     eax, 4
-    mov     [rsp + 32], eax             ; gy_16
+    mov     [rsp + 76], eax             ; gy_16 = (B+15)>>4
     lea     eax, [r8d + 3]
     shr     eax, 2
-    mov     [rsp + 36], eax             ; gy_gqa
+    mov     [rsp + 80], eax             ; gy_gqa = (B+3)>>2
+    lea     eax, [r8d + 63]
+    shr     eax, 6
+    mov     [rsp + 84], eax             ; bn_kq = (B+63)>>6
 
     ; Write batch metadata to gpu_state and clear tail_flag
     mov     rax, [rbx + GMOD_STATE_VA]
@@ -2264,172 +3228,178 @@ gpu_prefill_batch:
     mov     rdi, [rbx + GMOD_CHAIN_BPL_VA]
     mov     rdx, [rbx + GMOD_PB_BPL_VA]
     mov     ecx, [rbx + GMOD_PB_BPL_DW]
-    jmp     .sel_profiles
+    jmp     .do_patch
 .use_bp:
     mov     rdi, [rbx + GMOD_CHAIN_BP_VA]
     mov     rdx, [rbx + GMOD_PB_BP_VA]
     mov     ecx, [rbx + GMOD_PB_BP_DW]
 
-.sel_profiles:
-    mov     [rsp + 40], rdx             ; pb_va
-    mov     [rsp + 48], ecx             ; pb_dw
+.do_patch:
+    mov     [rsp + 88], rdx             ; pb_va
+    mov     [rsp + 96], ecx             ; pb_dw
+    mov     [rsp + 104], rdi            ; cur_chain_va
 
-    ; Precompute M_qkv, M_gu, M_dim
-    mov     rax, [rbp + CTX_Q_DIM]
-    add     rax, [rbp + CTX_KV_DIM]
-    add     rax, [rbp + CTX_KV_DIM]     ; M_qkv (4096)
-    mov     rdx, [rbp + CTX_HIDDEN_DIM]
-    shl     rdx, 1                      ; M_gu  (6144)
-    mov     rcx, [rbp + CTX_DIM]        ; M_dim (1024)
+    ; Iterate recorded patch table (supports arbitrary mixed Q8_0/Q4_K/Q6_K layers!)
+    lea     r11, [rel bp_patches]
+    mov     ecx, [rel bp_patch_count]
+    mov     [rsp + 112], rcx            ; rem_patches
+.patch_lp:
+    cmp     qword [rsp + 112], 0
+    je      .patch_done
 
-    ; Profile for wide GEMMs (QKV, Gate+Up): 16x16_sk4 for B <= 32, 64x64 for B > 32
-    cmp     r8, 32
-    ja      .wide_64
-    mov     rsi, [rsp + 8]              ; va_16sk4
-    mov     [rsp + 56], rsi             ; wide_va
-    shr     eax, 4
-    mov     [rsp + 64], eax             ; gx_qkv
-    shr     edx, 4
-    mov     [rsp + 68], edx             ; gx_gu
-    mov     eax, [rsp + 32]             ; gy_16
-    mov     [rsp + 72], eax             ; gy_wide
-    mov     dword [rsp + 76], 0x34442400 ; dw17 (shmem=0x2400, cfg=17)
-    mov     dword [rsp + 80], 0x00800030 ; dw18 (blk=128)
-    mov     dword [rsp + 84], 0x00224001 ; dw20 (regs=64, cfg=17)
-    jmp     .sel_nar
-.wide_64:
+    mov     eax, [r11 + bp_patch.qmd_idx]
+    shl     rax, 8                      ; * QMD_SIZE (256)
+    mov     rdi, [rsp + 104]
+    add     rdi, rax                    ; qmd_ptr
+    movzx   eax, word [r11 + bp_patch.kind]
+
+    cmp     eax, BP_PATCH_GY_B
+    je      .p_gy_b
+    cmp     eax, BP_PATCH_GX_BPAD
+    je      .p_gx_bpad
+    cmp     eax, BP_PATCH_GX_B
+    je      .p_gx_b
+    cmp     eax, BP_PATCH_GEMM_KQUANT
+    je      .p_gemm_kq
+    cmp     eax, BP_PATCH_GEMM_Q8
+    je      .p_gemm_q8
+    cmp     eax, BP_PATCH_GQA_Q8
+    je      .p_gqa_q8
+    cmp     eax, BP_PATCH_GQA_F32
+    je      .p_gqa_f32
+    jmp     .p_next
+
+.p_gy_b:
+    mov     eax, [rsp + 56]             ; B
+    mov     [rdi + 13*4], eax
+    jmp     .p_next
+
+.p_gx_bpad:
+    mov     eax, [rsp + 64]             ; B_pad
+    mov     [rdi + 12*4], eax
+    jmp     .p_next
+
+.p_gx_b:
+    mov     eax, [rsp + 56]             ; B
+    mov     [rdi + 12*4], eax
+    jmp     .p_next
+
+.p_gemm_kq:
+    mov     eax, [rsp + 84]             ; (B + 63) >> 6 (swizzled gx; gy=M/64 is static)
+    mov     [rdi + 12*4], eax
+    jmp     .p_next
+
+.p_gemm_q8:
+    ; Unified Q8_0 IMMA tile selector:
+    ;   B <= 32, or (M <= 1024 && B <= 192): 16x16_sk4
+    ;   B > 64 && (M/64)*(B_pad/128) >= 40: 64x128
+    ;   otherwise: 64x64
+    mov     eax, [r11 + bp_patch.m_dim]
+    mov     rdx, [rsp + 56]             ; B
+    cmp     rdx, 32
+    jbe     .pg8_16
+    cmp     eax, 1024
+    ja      .pg8_chk128
+    cmp     rdx, 192
+    jbe     .pg8_16
+.pg8_chk128:
+    cmp     rdx, 64
+    jbe     .pg8_64
+    mov     ecx, eax
+    shr     ecx, 6                      ; M / 64
+    imul    ecx, [rsp + 72]             ; * bn_128
+    cmp     ecx, 40
+    jae     .pg8_128
+.pg8_64:
     mov     rsi, [rsp + 0]              ; va_64
-    mov     [rsp + 56], rsi             ; wide_va
-    shr     eax, 6
-    mov     [rsp + 64], eax             ; gx_qkv
-    shr     edx, 6
-    mov     [rsp + 68], edx             ; gx_gu
-    mov     eax, [rsp + 28]             ; gy_64
-    mov     [rsp + 72], eax             ; gy_wide
-    mov     dword [rsp + 76], 0x34444800 ; dw17 (shmem=0x4800, cfg=17)
-    mov     dword [rsp + 80], 0x01000030 ; dw18 (blk=256)
-    mov     dword [rsp + 84], 0x00225001 ; dw20 (regs=80, cfg=17)
-
-.sel_nar:
-    ; Profile for narrow-M GEMMs (O, Down): 16x16_sk4 for B <= 192, 64x64 for B > 192
-    cmp     r8, 192
-    ja      .nar_64
+    mov     edx, [rsp + 68]             ; gx = bn_64
+    mov     ecx, eax
+    shr     ecx, 6                      ; gy = M / 64
+    mov     r8d, 0x34444800
+    mov     r9d, 0x01000030
+    mov     r10d, 0x00225001
+    call    patch_qmd_kernel
+    jmp     .p_next
+.pg8_128:
+    mov     rsi, [rsp + 16]             ; va_64x128
+    mov     edx, [rsp + 72]             ; gx = bn_128
+    mov     ecx, eax
+    shr     ecx, 6                      ; gy = M / 64
+    mov     r8d, 0x34447800
+    mov     r9d, 0x01000030
+    mov     r10d, 0x00228001
+    call    patch_qmd_kernel
+    jmp     .p_next
+.pg8_16:
     mov     rsi, [rsp + 8]              ; va_16sk4
-    mov     [rsp + 88], rsi             ; nar_va
-    shr     ecx, 4
-    mov     [rsp + 96], ecx             ; gx_nar
-    mov     eax, [rsp + 32]             ; gy_16
-    mov     [rsp + 100], eax            ; gy_nar
-    mov     dword [rsp + 104], 0x34442400
-    mov     dword [rsp + 108], 0x00800030
-    mov     dword [rsp + 112], 0x00224001
-    jmp     .sel_gqa
-.nar_64:
-    mov     rsi, [rsp + 0]              ; va_64
-    mov     [rsp + 88], rsi             ; nar_va
-    shr     ecx, 6
-    mov     [rsp + 96], ecx             ; gx_nar
-    mov     eax, [rsp + 28]             ; gy_64
-    mov     [rsp + 100], eax            ; gy_nar
-    mov     dword [rsp + 104], 0x34444800
-    mov     dword [rsp + 108], 0x01000030
-    mov     dword [rsp + 112], 0x00225001
-
-.sel_gqa:
-    ; Profile for GQA (+3): FP32 V2 for B <= 32, HMMA.16816.F32.F16 Tensor Core FlashAttention-2 for B > 32!
-    mov     eax, [rbp + CTX_N_HEADS]
-    xor     edx,edx
-    div     dword [gqa_pair]
-    mov     [rsp + 144], eax            ; gx_gqa = nH / 2 (8)
-    cmp     r8, 32
-    ja      .gqa_hmma
-    mov     rsi, [rsp + 120]            ; va_gqa_fp32
-    mov     [rsp + 136], rsi            ; gqa_va
-    mov     eax, [rsp + 36]             ; gy_gqa = (B+3)>>2
-    mov     [rsp + 148], eax
-    mov     dword [rsp + 152], 0x01000030 ; dw18 (blk=256)
-    mov     dword [rsp + 156], 0x00224001 ; dw20 (regs=64, cfg=17)
-    jmp     .patch_chain
-.gqa_hmma:
-    mov     rsi, [rsp + 128]            ; va_gqa_hmma
-    mov     [rsp + 136], rsi            ; gqa_va
-    mov     eax, [rsp + 32]             ; gy_16 = (B+15)>>4
-    mov     [rsp + 148], eax
-    mov     dword [rsp + 152], 0x00400030 ; dw18 (blk=64)
-    mov     dword [rsp + 156], 0x00228001 ; dw20 (regs=128, cfg=17)
-
-.patch_chain:
-    ; Patch dynamic grid & kernel variants across packed chain (takes ~3 us!)
-    mov     [rdi + 13*4], r8d           ; QMD 0: k_embed_batch grid_y = B
-    add     rdi, QMD_SIZE
-    mov     r11, [rbp + CTX_N_LAYERS]
-.patch_layer_lp:
-    test    r11, r11
-    jz      .patch_done
-
-    mov     eax, [rsp + 24]             ; B_pad
-    mov     [rdi + 0*QMD_SIZE + 12*4], eax  ; +0 rmsnorm_quant(in)  grid_x = B_pad
-    mov     [rdi + 5*QMD_SIZE + 12*4], eax  ; +5 rmsnorm_quant(post)grid_x = B_pad
-    mov     [rdi + 7*QMD_SIZE + 12*4], eax  ; +7 swiglu_quant       grid_x = B_pad
-    mov     eax, [rsp + 16]             ; B
-    mov     [rdi + 2*QMD_SIZE + 13*4], eax  ; +2 qk_norm_rope_kv    grid_y = B
-
-    ; +1 QKV GEMM
-    push    rdi
-    add     rdi, 1 * QMD_SIZE
-    mov     rsi, [rsp + 8 + 56]         ; wide_va
-    mov     edx, [rsp + 8 + 64]         ; gx_qkv
-    mov     ecx, [rsp + 8 + 72]         ; gy_wide
-    mov     r8d, [rsp + 8 + 76]         ; dw17
-    mov     r9d, [rsp + 8 + 80]         ; dw18
-    mov     r10d, [rsp + 8 + 84]        ; dw20
+    mov     edx, eax
+    shr     edx, 4                      ; gx = M / 16
+    mov     ecx, [rsp + 76]             ; gy = gy_16
+    mov     r8d, 0x34442400
+    mov     r9d, 0x00800030
+    mov     r10d, 0x00224001
     call    patch_qmd_kernel
-    ; +6 Gate+Up GEMM (same wide_va/gy/dw17/18/20, only edx = gx_gu!)
-    add     rdi, 5 * QMD_SIZE
-    mov     edx, [rsp + 8 + 68]         ; gx_gu
+    jmp     .p_next
+
+.p_gqa_q8:
+    mov     rdx, [rsp + 56]
+    cmp     rdx, 32
+    ja      .pgqa_q8_hmma
+    mov     rsi, [rsp + 24]             ; va_gqa_q8_fp32
+    mov     edx, [rsp + 100]            ; gx_gqa
+    mov     ecx, [rsp + 80]             ; gy_gqa
+    mov     r8d, 0x34444000
+    mov     r9d, 0x01000030
+    mov     r10d, 0x00224001
+    call    patch_qmd_kernel
+    jmp     .p_next
+.pgqa_q8_hmma:
+    mov     rsi, [rsp + 32]             ; va_gqa_q8_hmma
+    mov     edx, [rsp + 100]
+    mov     ecx, [rsp + 76]             ; gy_16
+    mov     r8d, 0x34444000
+    mov     r9d, 0x00400030
+    mov     r10d, 0x00228001
+    call    patch_qmd_kernel
+    jmp     .p_next
+
+.p_gqa_f32:
+    mov     rdx, [rsp + 56]
+    cmp     rdx, 32
+    ja      .pgqa_f32_hmma
+    mov     rsi, [rsp + 40]             ; va_gqa_f32_fp32
+    mov     edx, [rsp + 100]
+    mov     ecx, [rsp + 80]             ; gy_gqa
+    mov     r8d, 0x34444000
+    mov     r9d, 0x01000030
+    mov     r10d, 0x00224001
+    call    patch_qmd_kernel
+    jmp     .p_next
+.pgqa_f32_hmma:
+    mov     rsi, [rsp + 48]             ; va_gqa_f32_hmma
+    mov     edx, [rsp + 100]
+    mov     ecx, [rsp + 76]             ; gy_16
+    mov     r8d, 0x34444000
+    mov     r9d, 0x00400030
+    mov     r10d, 0x00228001
     call    patch_qmd_kernel
 
-    ; +3 Causal GQA + Fused Q8_0 (FP32 V2 or HMMA.16816.F32.F16!)
-    mov     rdi, [rsp]
-    add     rdi, 3 * QMD_SIZE
-    mov     rsi, [rsp + 8 + 136]        ; gqa_va
-    mov     edx, [rsp + 8 + 144]        ; gx_gqa (8)
-    mov     ecx, [rsp + 8 + 148]        ; gy_gqa
-    mov     r8d, 0x34444000             ; dw17 (shmem=0x4000, cfg=17)
-    mov     r9d, [rsp + 8 + 152]        ; dw18
-    mov     r10d, [rsp + 8 + 156]       ; dw20
-    call    patch_qmd_kernel
-
-    ; +4 O-proj GEMM
-    mov     rdi, [rsp]
-    add     rdi, 4 * QMD_SIZE
-    mov     rsi, [rsp + 8 + 88]         ; nar_va
-    mov     edx, [rsp + 8 + 96]         ; gx_nar
-    mov     ecx, [rsp + 8 + 100]        ; gy_nar
-    mov     r8d, [rsp + 8 + 104]        ; dw17
-    mov     r9d, [rsp + 8 + 108]        ; dw18
-    mov     r10d, [rsp + 8 + 112]       ; dw20
-    call    patch_qmd_kernel
-    ; +8 Down-proj GEMM (identical params!)
-    add     rdi, 4 * QMD_SIZE
-    call    patch_qmd_kernel
-    pop     rdi
-
-    add     rdi, 9 * QMD_SIZE
-    dec     r11
-    jmp     .patch_layer_lp
+.p_next:
+    add     r11, bp_patch_size
+    dec     qword [rsp + 112]
+    jmp     .patch_lp
 
 .patch_done:
     sfence
-    mov     rdi, [rsp + 40]             ; pb_va
-    mov     esi, [rsp + 48]             ; pb_dw
+    mov     rdi, [rsp + 88]             ; pb_va
+    mov     esi, [rsp + 96]             ; pb_dw
     call    gpu_submit_compute
 
     mov     rdi, [rbx + GMOD_TAIL_FLAG_VA]
     mov     esi, 1
     call    gpu_wait_u64
 
-    mov     r8, [rsp + 16]              ; restore B
+    mov     r8, [rsp + 56]              ; restore B
     lea     r12, [r12 + r8*4]
     add     r14, r8
     sub     r13, r8
@@ -2438,7 +3408,7 @@ gpu_prefill_batch:
 .done:
     mov     rax, [rbx + GMOD_STATE_VA]
     mov     eax, [rax + 8]
-    add     rsp, 160
+    add     rsp, 192
     pop     r15
     pop     r14
     pop     r13
