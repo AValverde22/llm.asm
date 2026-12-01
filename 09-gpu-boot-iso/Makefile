@@ -7,7 +7,7 @@ SHARED    := ../shared
 GPU_SASS  := ../07-gpu-sass
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
-LDFLAGS   := -static -nostdlib --gc-sections -s
+LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
 	$(BUILD)/nvrm.o \
@@ -65,7 +65,9 @@ $(BUILD)/asm-llm-gpu-os: $(OBJS)
 verify-static: $(BUILD)/asm-llm-gpu-os
 	@file $(BUILD)/asm-llm-gpu-os
 	@ldd $(BUILD)/asm-llm-gpu-os 2>&1 || true
-	@! readelf -l $(BUILD)/asm-llm-gpu-os | grep -q INTERP
+	@! readelf -lW $(BUILD)/asm-llm-gpu-os | grep -q INTERP
+	@readelf -lW $(BUILD)/asm-llm-gpu-os | grep GNU_STACK
+	@! readelf -lW $(BUILD)/asm-llm-gpu-os | grep GNU_STACK | grep -q RWE
 
 verify-sass: $(BUILD)/kernels_sm86.o
 	objcopy -O binary -j .rodata $(BUILD)/kernels_sm86.o $(BUILD)/kernels_sm86.bin

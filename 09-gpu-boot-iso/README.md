@@ -3,7 +3,7 @@
 A bootable hybrid UEFI + USB ISO that turns a bare PC with an NVIDIA Ampere GA102 GPU (**RTX 3080 Ti 12 GB** or **RTX 3090 24 GB**) into an instant-boot fullscreen LLM chat appliance running native `.gguf` (v2/v3) or legacy `.asmbin` (v2) models directly on the attached monitor and USB keyboard, without touching the installed OS on disk.
 
 - **Zero general-purpose userspace:** No Ubuntu, no `systemd`, no `bash`, no `busybox`, no `udev`, no `modprobe`, no `libc`, no `libcuda.so`.
-- **Single static pure-NASM ELF as Linux `PID 1` (`/init`):** `172,240` bytes (`169 KB`) assembled strictly with `nasm` + `ld -static -nostdlib`.
+- **Single static pure-NASM ELF as Linux `PID 1` (`/init`):** `172,368` bytes (`169 KB`) assembled strictly with `nasm` + `ld -static -nostdlib -z noexecstack` (`PT_GNU_STACK` explicit `RW`).
 - **Native GGUF v2/v3 + legacy ASMBIN v2:** Loads stock `Qwen3-0.6B-Q8_0.gguf`, `Qwen3-4B-Q8_0.gguf` (`4.0 GiB`), `Qwen3-8B-Q8_0.gguf` (`8.2 GiB`), or `qwen3-0.6b-q8_0-fp16s.asmbin` directly using the unified GGUF BPE/pretokenizer and SM86 SASS engine from `07-gpu-sass/` (`108,288` bytes SASS payload, `nvdisasm -b SM86` 0 errors).
 - **Default FP16 KV-cache with RTX 3080 Ti 12 GB smart VRAM budgeting:** Automatically probes PCI-ordered GPU VRAM and model metadata before allocation, selecting `max_seq = 16384` (0.6B), `8192` (4B), or `4096` (8B) on 12 GB VRAM (`16384` across all three on 24 GB VRAM) with zero OOM.
 - **Demo-grade ANSI console + live `/bench`:** Colorized system summary card (binary size, GPU name + PCI BDF + VRAM + GSP version, model format/dimensions, KV precision/context), muted per-turn performance footer, and a built-in `pp128 + tg64` live GPU benchmark command.
@@ -15,7 +15,7 @@ A bootable hybrid UEFI + USB ISO that turns a bare PC with an NVIDIA Ampere GA10
 ### 1. Zero-Userspace Initramfs Layout (`initramfs.cpio.zst`, `99.3 MiB`)
 
 ```text
-/init                                          # 172,240 B static NASM ELF (ONLY executable in userspace)
+/init                                          # 172,368 B static NASM ELF (ONLY executable in userspace)
 /dev/  /proc/  /sys/  /mnt/                    # Empty mountpoints populated by PID 1
 /modules/base.list                             # Topologically sorted module manifest (resolved by modinfo)
 /modules/fbdev.list                            # Optional KMS fbdev manifest (loaded only with asmllm.fbdev=1)
@@ -107,11 +107,11 @@ All tests were executed on Linux `5.15.0-185-generic` with NVIDIA Open Kernel Mo
 
 | Artifact | Size | Model Payload | SHA-256 |
 |---|---|---|---|
-| Static PID 1 binary (`build/asm-llm-gpu-os`) | `172,240` B (`169 KB`) | `ldd` -> `not a dynamic executable`, `0` `PT_INTERP` | Built from source |
+| Static PID 1 binary (`build/asm-llm-gpu-os`) | `172,368` B (`169 KB`) | `ldd` -> `not a dynamic executable`, `0` `PT_INTERP`, `PT_GNU_STACK RW` | Built from source |
 | SM86 SASS kernel payload | `108,288` B | `nvdisasm -b SM86` -> `0` errors | Built from source |
-| Compressed initramfs (`initramfs.cpio.zst`) | `104,142,074` B (`99.3 MiB`) | `0` `.so` files, `1` executable (`/init`), `0` shells | Inside ISO |
-| `asm-llm-gpu-qwen3-0.6b-gguf.iso` | `773,812,224` B (`738.0 MiB`) | `/model.gguf` = `639,446,688` B (`Qwen3-0.6B-Q8_0.gguf`) | `b1e51beee67e8398573efc9dbcca615426f956b4cad77076d25be7aa881f1b29` |
-| `asm-llm-gpu-qwen3-4b-gguf.iso` | `4,414,771,200` B (`4.11 GiB`) | `/model.gguf` = `4,280,404,704` B (`Qwen3-4B-Q8_0.gguf`) | `4b8978cf461527b397da786891b0d0412dfb1e1cb927badf049d390b16d44e77` |
+| Compressed initramfs (`initramfs.cpio.zst`) | `104,145,780` B (`99.3 MiB`) | `0` `.so` files, `1` executable (`/init`), `0` shells | Inside ISO |
+| `asm-llm-gpu-qwen3-0.6b-gguf.iso` | `773,816,320` B (`738.0 MiB`) | `/model.gguf` = `639,446,688` B (`Qwen3-0.6B-Q8_0.gguf`) | `fc54ed3845be6ded954d06cf306e6de392f65e1073f933f6c30718c5cc08c67c` |
+| `asm-llm-gpu-qwen3-4b-gguf.iso` | `4,414,775,296` B (`4.11 GiB`) | `/model.gguf` = `4,280,404,704` B (`Qwen3-4B-Q8_0.gguf`) | `ef73d44a55f18a8c4f7670f282c14e8c570dc183b376d0285f1d5ac9f8d72eff` |
 | `asm-llm-gpu-qwen3-0.6b.iso` (v1 preserved) | `777,885,696` B (`741.8 MiB`) | `/model.asmbin` = `643,469,504` B (untouched) | Preserved v1 baseline |
 
 ISO GPT layout (`asm-llm-gpu-qwen3-4b-gguf.iso`): Part 1 `4.1 GiB` ISO9660 Level-3 (`Microsoft basic data`), Part 2 `12 MiB` EFI System Partition (`EF00`) + El Torito UEFI.

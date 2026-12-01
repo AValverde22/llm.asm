@@ -53,12 +53,12 @@ extern gg_encode_prompt
 extern gpu_model_init
 extern gpu_forward
 extern gpu_prefill_batch
-extern tok_encode_bpe
 extern tok_build_chat_prompt
 extern sys_openat_ro
 extern sys_close
 extern sys_fstat
 extern sys_mmap_file
+extern sys_mmap_anon
 extern sys_munmap
 extern sys_write_all
 extern sys_clock_ns
@@ -369,6 +369,8 @@ msg_cleared:        db "[OK] KV-cache cleared (kv_pos = 0).", 10, 0
 msg_think_on:       db "[OK] Qwen3 thinking mode: ON", 10, 0
 msg_think_off:      db "[OK] Qwen3 thinking mode: OFF", 10, 0
 msg_ctx_full:       db "[WARN] Context limit reached. Type /clear to reset KV-cache.", 10, 0
+msg_os_ctx_full:    db "[FAIL] Prompt exceeds context limit (--max-seq).", 10, 0
+msg_pref_err:       db "[FAIL] GPU prefill rejected (invalid token or sequence length).", 10, 0
 msg_no_exit_pid1:   db "[INFO] Cannot exit PID 1. Use /reboot or /poweroff.", 10, 0
 msg_not_pid1_reb:   db "[GUARD] Not running as PID 1; skipping host reboot/poweroff and exiting.", 10, 0
 msg_rebooting:      db "[..] Syncing filesystems and rebooting...", 10, 0
@@ -4059,6 +4061,8 @@ cmd_do_bench:
     xor     edx, edx                    ; start_pos = 0
     mov     ecx, 1                      ; compute_logits = 1
     call    gpu_prefill_batch
+    cmp     eax, -1
+    je      .bench_err
     mov     r15d, eax                   ; first generated token
     call    sys_clock_ns
     sub     rax, r14
@@ -4081,6 +4085,8 @@ cmd_do_bench:
     mov     rsi, r13
     mov     edx, 1
     call    gpu_forward
+    cmp     eax, -1
+    je      .bench_err
     mov     r15d, eax
     inc     r13
     inc     rbp
@@ -4112,6 +4118,13 @@ cmd_do_bench:
     call    print_rate_line
 
     lea     rdi, [rel msg_bench_done]
+    call    con_cstr
+    jmp     .done
+
+.bench_err:
+    mov     qword [rel g_kv_pos], 0
+    mov     qword [rel g_turns], 0
+    lea     rdi, [rel msg_pref_err]
     call    con_cstr
 
 .done:
@@ -4281,22 +4294,78 @@ print_rate_line:
 ; Unified Dual-Format Prompt Encoder (GGUF BPE+Pretokenizer vs ASMBIN BPE)
 ; encode_chat_prompt(rdi = text, rsi = out_toks, rdx = max_toks,
 ;                    rcx = raw_mode, r8 = think_mode, r9 = is_first_turn)
-; -> rax = n_toks (>= 0), or -1 on insufficient capacity
+; -> rax = n_toks (>= 0), or -1 on insufficient capacity (zero truncation!)
 ; ----------------------------------------------------------------------------
 encode_chat_prompt:
     cmp     qword [rel gg_arch], 0
     jne     gg_encode_prompt            ; exact GGUF pretokenizer + special tokens + BPE!
-    ; Legacy ASMBIN v2 tokenizer path
-    cmp     rdx, 32
-    jb      .overflow
-    push    rdx
+    ; Legacy ASMBIN v2 tokenizer path: encode into an untruncated temporary buffer
+    ; first (matching 07-gpu-sass/main.asm) so overlong prompts are strictly rejected
+    ; rather than silently truncated or overflowing CTX_BUF_PROMPT.
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6*8 + 8 + 8 = 64 (16B aligned)
+
+    mov     rbx, rdi                    ; text
+    mov     r12, rsi                    ; out_toks
+    mov     r13, rdx                    ; max_toks (caller's actual capacity)
+    mov     r14, rcx                    ; raw_mode
+    mov     r15, r8                     ; think_mode
+
+    mov     rdi, rbx
+    call    str_len
+    lea     rbp, [rax + 16]             ; tmp_cap >= len + 12 framing tokens
+    lea     rdi, [rbp * 4]
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .asm_overflow
+    push    rax                         ; [rsp] = tmp_buf (aligned after sub rsp, 8 below? keep balanced)
+    sub     rsp, 8                      ; restore 16B alignment before call
+
+    mov     rdi, rbx                    ; text
+    mov     rsi, rax                    ; tmp_buf
+    mov     rdx, rbp                    ; tmp_cap
+    mov     rcx, r14                    ; raw_mode
+    mov     r8,  r15                    ; think_mode
     call    tok_build_chat_prompt
-    pop     rdx
-    cmp     rax, rdx
-    ja      .overflow
-    ret
-.overflow:
+    mov     r14, rax                    ; r14 = exact encoded token count
+
+    add     rsp, 8
+    pop     r15                         ; r15 = tmp_buf
+
+    cmp     r14, r13                    ; exact n_toks > max_toks?
+    ja      .asm_unmap_overflow
+
+    ; Fits cleanly inside caller's allocated out_toks[0..max_toks-1]
+    mov     rdi, r12
+    mov     rsi, r15
+    mov     rcx, r14
+    rep     movsd
+
+    mov     rdi, r15
+    lea     rsi, [rbp * 4]
+    call    sys_munmap
+    mov     rax, r14
+    jmp     .asm_ret
+
+.asm_unmap_overflow:
+    mov     rdi, r15
+    lea     rsi, [rbp * 4]
+    call    sys_munmap
+.asm_overflow:
     mov     rax, -1
+.asm_ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -4619,16 +4688,14 @@ run_interactive_chat:
     jc      .ctx_full
     mov     [rsp + 0], rax              ; turn_limit
 
-    ; Remaining prompt token budget = turn_limit - kv_pos
+    ; Remaining prompt token budget = turn_limit - kv_pos (uses actual CTX_MAX_SEQ minus reserve)
     sub     rax, [rel g_kv_pos]
     jbe     .ctx_full
-    cmp     rax, 32
-    jb      .ctx_full
 
     ; Unified GGUF / ASMBIN ChatML encoder
     lea     rdi, [rel g_input_buf]
     mov     rsi, [rbx + CTX_BUF_PROMPT]
-    mov     rdx, rax                    ; remaining capacity (<= CTX_MAX_SEQ)
+    mov     rdx, rax                    ; remaining capacity (<= CTX_MAX_SEQ - reserve)
     xor     ecx, ecx                    ; raw = 0
     mov     r8,  [rel cfg_think]
     xor     r9d, r9d
@@ -4659,6 +4726,8 @@ run_interactive_chat:
     mov     rdx, [rel g_kv_pos]         ; start_pos = persistent kv_pos!
     mov     ecx, 1                      ; compute_logits = 1
     call    gpu_prefill_batch
+    cmp     eax, -1
+    je      .chat_pref_err
     mov     r15d, eax                   ; r15d = first generated token
 
     call    sys_clock_ns
@@ -4709,9 +4778,16 @@ run_interactive_chat:
     mov     rsi, r13
     mov     edx, 1
     call    gpu_forward
+    cmp     eax, -1
+    je      .dec_done
     mov     r15d, eax
     inc     r13
     jmp     .dec_lp
+
+.chat_pref_err:
+    lea     rdi, [rel msg_pref_err]
+    call    con_cstr
+    jmp     .chat_lp
 
 .hit_eos:
     mov     r12d, 1
@@ -5003,19 +5079,13 @@ run_oneshot_mode:
     mov     r9d, 1                      ; first turn (adds BOS if GGUF requires it)
     call    encode_chat_prompt
     test    rax, rax
-    jle     .os_done
+    js      .os_ctx_err
+    jz      .os_done_ok
     mov     r12, rax
 
 .os_ready:
     test    r12, r12
-    jz      .os_done
-
-    lea     rdi, [rel msg_prompt_tok]
-    call    con_cstr
-    mov     rdi, r12
-    call    con_u64
-    lea     rdi, [rel msg_sep]
-    call    con_cstr
+    jz      .os_done_ok
 
     call    sys_clock_ns
     mov     r14, rax
@@ -5037,6 +5107,8 @@ run_oneshot_mode:
     xor     ecx, ecx
 .os_do_bp:
     call    gpu_prefill_batch
+    cmp     eax, -1
+    je      .os_pref_err
     mov     r15d, eax
     mov     r13, r12
     jmp     .os_pref_done
@@ -5055,6 +5127,8 @@ run_oneshot_mode:
     mov     edx, 1
 .os_pf_call:
     call    gpu_forward
+    cmp     eax, -1
+    je      .os_pref_err
     mov     r15d, eax
     inc     r13
     jmp     .os_pref_ser
@@ -5064,6 +5138,14 @@ run_oneshot_mode:
     sub     rax, r14
     mov     [rsp + 0], rax              ; pref_ns
     mov     qword [rsp + 16], 0         ; hit_eos = 0
+
+    ; Prefill succeeded; now print prompt token count & output banner before decoding
+    lea     rdi, [rel msg_prompt_tok]
+    call    con_cstr
+    mov     rdi, r12
+    call    con_u64
+    lea     rdi, [rel msg_sep]
+    call    con_cstr
 
     call    sys_clock_ns
     mov     r14, rax
@@ -5098,6 +5180,8 @@ run_oneshot_mode:
     mov     rsi, r13
     mov     edx, 1
     call    gpu_forward
+    cmp     eax, -1
+    je      .os_dec_done
     mov     r15d, eax
     inc     r13
     jmp     .os_dec_lp
@@ -5155,7 +5239,22 @@ run_oneshot_mode:
     mov     rsi, [rsp + 8]
     call    print_rate_line
 
-.os_done:
+.os_done_ok:
+    xor     eax, eax
+    jmp     .os_ret
+
+.os_ctx_err:
+    lea     rdi, [rel msg_os_ctx_full]
+    call    con_cstr
+    mov     eax, -1
+    jmp     .os_ret
+
+.os_pref_err:
+    lea     rdi, [rel msg_pref_err]
+    call    con_cstr
+    mov     eax, -1
+
+.os_ret:
     add     rsp, 24
     pop     r15
     pop     r14
@@ -5516,6 +5615,8 @@ _start:
 
 .do_oneshot:
     call    run_oneshot_mode
+    test    eax, eax
+    js      .cli_fail
     xor     edi, edi
     call    sys_exit_group
 
