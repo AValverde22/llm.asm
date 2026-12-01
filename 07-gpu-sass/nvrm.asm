@@ -32,6 +32,7 @@ default rel
 %define GPU_ALLOC_CONTIG    4
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
+%define GPU_ALLOC_CACHED    32
 
 ; --- Global GPU Context Struct (g_gpu) ---
 %define GPU_FD_CTL          0       ; int32
@@ -432,6 +433,10 @@ gpu_alloc:
     mov     dword [rsp + NVMEMALLOC_TYPE], NVOS32_TYPE_NOTIFIER
     mov     dword [rsp + NVMEMALLOC_FLAGS], NVOS32_FL_SYSMEM
     mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_SYSMEM_4K
+    test    r13d, GPU_ALLOC_CACHED
+    jz      .sysmem_attr_ready
+    or      dword [rsp + NVMEMALLOC_ATTR], 1 << 29 ; NVOS32_ATTR_COHERENCY_CACHED
+.sysmem_attr_ready:
     mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K
     mov     edi, [rbx + GPU_HDEVICE]
     mov     esi, NV01_MEMORY_SYSTEM

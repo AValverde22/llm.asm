@@ -27,6 +27,7 @@ extern tok_write_stdout
 extern sys_clock_ns
 extern sys_exit_group
 extern str_eq
+extern sample_temp, sample_init, sample_clear, sample_remember, sample_next, sample_parse_arg
 extern parse_u64
 extern write_cstr
 extern write_u64
@@ -66,7 +67,8 @@ opt_help2:      db "--help", 0
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
 msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
-           db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10,0
+           db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
+           db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
 msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Ampere SM86 SASS ===", 10
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv03_00", 10, 0
 msg_load_ok:    db "[OK] Loaded model into VRAM + baked ", 0
@@ -242,6 +244,15 @@ _start:
     jnz     .set_bench_pp
 
     mov     rdi, r14
+    mov     rsi, [r13 + rbx*8 + 8]     ; argv[argc] is null
+    call    sample_parse_arg
+    test    eax, eax
+    js      .show_usage
+    jz      .try_help
+    inc     rbx
+    jmp     .advance
+.try_help:
+    mov     rdi, r14
     lea     rsi, [rel opt_help]
     call    str_eq
     test    eax, eax
@@ -407,6 +418,13 @@ _start:
     call    write_cstr
     add     rsp, 16
 
+    cmp     dword [sample_temp], 0
+    je      .sampler_ready
+    mov     rdi, [g_ctx + CTX_VOCAB_SIZE]
+    call    sample_init
+    test    rax, rax
+    js      .show_usage
+.sampler_ready:
     ; 2. Tokenize prompt (or synthesize N tokens when --bench-pp N is set)
     lea     rbx, [rel g_ctx]
     mov     rax,[rbx+CTX_MAX_SEQ]
@@ -452,6 +470,7 @@ _start:
     mov     [turn_limit],rax
     jmp     .do_tokenize
 .clear:
+    call    sample_clear
     mov     qword [kv_pos],0
     mov     qword [last_pp],0
     mov     qword [last_tg],0
@@ -581,6 +600,20 @@ _start:
     jb      .print_input
     status_text msg_nl
 .input_done:
+    cmp     dword [sample_temp], 0
+    je      .prompt_ready
+    mov     rbp, r12
+    sub     rbp, 64
+    jnc     .remember_prompt
+    xor     ebp, ebp
+.remember_prompt:
+    mov     rax, [rbx + CTX_BUF_PROMPT]
+    mov     edi, [rax + rbp*4]
+    call    sample_remember
+    inc     rbp
+    cmp     rbp, r12
+    jb      .remember_prompt
+.prompt_ready:
     mov     edi, 2
     lea     rsi, [rel msg_prompt_tok]
     call    write_cstr
@@ -648,38 +681,66 @@ _start:
 
     xor     ebp, ebp                    ; n_gen = 0
     ; First generated token is already in r15d (from last prefill step!)
-.decode_lp:
+    cmp     dword [sample_temp], 0
+    jne     .sampled_decode
+
+%macro DECODE_LOOP 1
+%%decode_lp:
     cmp     rbp, [rel cfg_max_gen]
     jae     .decode_done
     cmp     r13,[turn_limit]
     jae     .decode_done
 
+%if %1
+%ifdef PROFILE_QMD
+    call    sys_clock_ns
+    push    rax
+%endif
+    call    sample_next
+    mov     r15d, eax
+%ifdef PROFILE_QMD
+    ; Emit the host selection duration in nanoseconds to fd 4.
+    call    sys_clock_ns
+    sub     rax, [rsp]
+    mov     [rsp], rax
+    mov     eax, 1
+    mov     edi, 4
+    mov     rsi, rsp
+    mov     edx, 8
+    syscall
+    add     rsp, 8
+%endif
+%endif
     cmp     qword [cfg_bench_tg],0
-    jne     .record
+    jne     %%record
     ; Check EOS
     cmp     qword [gg_arch],0
-    je      .model_eos
+    je      %%model_eos
     cmp     r15d,[gg_im_end]
     je      .decode_done
-.model_eos:
+%%model_eos:
     cmp     r15, [rbx + CTX_EOS_1]
     je      .decode_done
     cmp     r15, [rbx + CTX_EOS_2]
     je      .decode_done
 
-.record:
+%%record:
+%if %1
+    mov     edi, r15d
+    call    sample_remember
+%endif
     ; Record token ID & stream decoded UTF-8 to stdout
     mov     rax, [rbx + CTX_BUF_GEN]
     mov     [rax + rbp*4], r15d
     inc     rbp
 
     cmp     qword [cfg_bench_tg],0
-    jne     .after_write
+    jne     %%after_write
     mov     edi, r15d
     call    tok_write_stdout
-.after_write:
+%%after_write:
     cmp     qword [cfg_chat],0
-    jne     .advance_kv
+    jne     %%advance_kv
 
     ; If we already hit max_gen or max_seq, skip trailing forward
     cmp     rbp, [rel cfg_max_gen]
@@ -687,7 +748,7 @@ _start:
     cmp     r13,[turn_limit]
     jae     .decode_done
 
-.advance_kv:
+%%advance_kv:
     ; Run next decode step on RTX 3090 (1 doorbell write -> 256 SM86 SASS kernels!)
     mov     edi, r15d
     mov     rsi, r13
@@ -695,7 +756,12 @@ _start:
     call    gpu_forward
     mov     r15d, eax
     inc     r13
-    jmp     .decode_lp
+    jmp     %%decode_lp
+
+%endmacro
+    DECODE_LOOP 0
+.sampled_decode:
+    DECODE_LOOP 1
 
 .decode_done:
     call    sys_clock_ns
@@ -710,6 +776,10 @@ _start:
     mov     edi,TOK_IM_END
     cmp     qword [gg_arch],0
     cmovne  edi,[gg_im_end]
+    cmp     dword [sample_temp], 0
+    je      .end_remembered
+    call    sample_remember
+.end_remembered:
     mov     rsi,r13
     xor     edx,edx
     call    gpu_forward
@@ -719,6 +789,10 @@ _start:
     mov     edi,TOK_NL
     cmp     qword [gg_arch],0
     cmovne  edi,[gg_newline]
+    cmp     dword [sample_temp], 0
+    je      .nl_remembered
+    call    sample_remember
+.nl_remembered:
     mov     rsi,r13
     xor     edx,edx
     call    gpu_forward

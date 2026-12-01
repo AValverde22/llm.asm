@@ -127,8 +127,26 @@ def fixture_kquant():
         raw = bytearray()
         for row in range(n):
             raw.extend(bytes(((row * 31 + b * 7 + typ) & 0xff) for b in range(row_bytes)))
+        if typ == 12:
+            for offset in range(0, len(raw), 144):
+                struct.pack_into("<ee", raw, offset, (1+offset%7)/128, (1+offset%11)/256)
         tensors.append((name, [k, n], typ, raw))
-        expected.extend(raw)
+        for row in range(n):
+            blocks = [raw[offset:offset+blk_bytes]
+                      for offset in range(row*row_bytes, (row+1)*row_bytes, blk_bytes)]
+            if typ == 12:
+                expected.extend(b"".join(block[16:] for block in blocks))
+                for block in blocks:
+                    h = block[4:16]
+                    sc = [(h[j] & 63 if j < 4 else (h[j+4] & 15) | ((h[j-4] >> 6) << 4)) for j in range(8)]
+                    mn = [(h[j+4] & 63 if j < 4 else (h[j+4] >> 4) | ((h[j] >> 6) << 4)) for j in range(8)]
+                    for j in range(0, 8, 2):
+                        expected.extend(block[:4] + bytes([sc[j], sc[j+1], mn[j], mn[j+1]]))
+            else:
+                expected.extend(b"".join(block[:192] for block in blocks))
+                expected.extend(b"".join(block[192:208] for block in blocks))
+                expected.extend(b"".join(block[208:] for block in blocks))
+                expected.extend(bytes(-row_bytes % 32))
 
     kmat("token_embd.weight", 256, 256, 12)
     for layer in range(2):
@@ -191,7 +209,13 @@ def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied, kquant=Fal
         header += (string(name) + u32(len(shape)) + b"".join(map(u64, shape))
                    + u32(typ) + u64(data_bytes))
         data_bytes += size
-        packed += size
+        if typ == 12:
+            packed += (shape[0] // 256) * 160 * shape[1]
+        elif typ == 14:
+            row = (shape[0] // 256) * 210
+            packed += (row + (-row % 32)) * shape[1]
+        else:
+            packed += size
     with path.open("wb") as f:
         f.write(header)
         f.truncate(len(header) + (-len(header) % 64) + data_bytes)

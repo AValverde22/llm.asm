@@ -63,6 +63,8 @@ extern k_matvec_q4_k_indexed
 extern k_matvec_q6_k_indexed
 extern k_gemm_q4_k_hmma_sm86
 extern k_gemm_q6_k_hmma_sm86
+extern k_gemm_q4_k_imma_sm86, k_gemm_q6_k_imma_sm86
+extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
 
 %define GPU_ALLOC_SYSMEM    1
 %define GPU_ALLOC_CPU       2
@@ -173,16 +175,18 @@ t_mv_q6_4w_s:   db "k_matvec_q6_k_4w        (M=128, K=768,  nblk=3<4)    ", 0
 t_mv_q6_4w_l:   db "k_matvec_q6_k_4w        (M=128, K=1536, res=1)       ", 0
 t_idx_q4:       db "k_matvec_q4_k_indexed   (E=8,id=5,M=128,K=1024,w+r)  ", 0
 t_idx_q6:       db "k_matvec_q6_k_indexed   (E=8,id=6,M=128,K=768, w+r)  ", 0
+t_imma4: db "k_gemm_q4_k_imma_sm86    (B=73,  M=192, K=768, res=1) ", 0
+t_imma6: db "k_gemm_q6_k_imma_sm86    (B=73,  M=192, K=768, res=1) ", 0
 t_gemm_q4_16:   db "k_gemm_q4_k_hmma_sm86   (B=16,  M=192, K=768, res=0) ", 0
 t_gemm_q4_32:   db "k_gemm_q4_k_hmma_sm86   (B=32,  M=192, K=768, res=0) ", 0
-t_gemm_q4_73:   db "k_gemm_q4_k_hmma_sm86   (B=73,  M=192, K=768, res=1) ", 0
-t_gemm_q4_128:  db "k_gemm_q4_k_hmma_sm86   (B=128, M=192, K=768, res=0) ", 0
-t_gemm_q4_512:  db "k_gemm_q4_k_hmma_sm86   (B=512, M=192, K=768, res=0) ", 0
+t_gemm_q4_73:   db "k_gemm_q4_k_hmma_64x128   (B=73,  M=192, K=768, res=1) ", 0
+t_gemm_q4_128:  db "k_gemm_q4_k_hmma_64x128   (B=128, M=192, K=768, res=0) ", 0
+t_gemm_q4_512:  db "k_gemm_q4_k_hmma_64x128   (B=512, M=192, K=768, res=0) ", 0
 t_gemm_q6_16:   db "k_gemm_q6_k_hmma_sm86   (B=16,  M=192, K=768, res=0) ", 0
 t_gemm_q6_32:   db "k_gemm_q6_k_hmma_sm86   (B=32,  M=192, K=768, res=0) ", 0
-t_gemm_q6_73:   db "k_gemm_q6_k_hmma_sm86   (B=73,  M=192, K=768, res=1) ", 0
-t_gemm_q6_128:  db "k_gemm_q6_k_hmma_sm86   (B=128, M=192, K=768, res=0) ", 0
-t_gemm_q6_512:  db "k_gemm_q6_k_hmma_sm86   (B=512, M=192, K=768, res=0) ", 0
+t_gemm_q6_73:   db "k_gemm_q6_k_hmma_64x128   (B=73,  M=192, K=768, res=1) ", 0
+t_gemm_q6_128:  db "k_gemm_q6_k_hmma_64x128   (B=128, M=192, K=768, res=0) ", 0
+t_gemm_q6_512:  db "k_gemm_q6_k_hmma_64x128   (B=512, M=192, K=768, res=0) ", 0
 
 t_real_emb_q4:  db "GGUF real k_embed_q4_k                               ", 0
 t_real_mv_q4:   db "GGUF real k_matvec_q4_k     (M=128)                  ", 0
@@ -203,6 +207,10 @@ lbl_q4_4w:      db "k_matvec_q4_k_4w      | ", 0
 lbl_q4_sw:      db "k_matvec_swiglu_q4_k  | ", 0
 lbl_q6_1w:      db "k_matvec_q6_k         | ", 0
 lbl_q6_4w:      db "k_matvec_q6_k_4w      | ", 0
+lbl_wide4:      db "k_gemm_q4_k_hmma_64x128 | ", 0
+lbl_wide6:      db "k_gemm_q6_k_hmma_64x128 | ", 0
+lbl_imma4:      db "k_gemm_q4_k_imma_sm86 | ", 0
+lbl_imma6:      db "k_gemm_q6_k_imma_sm86 | ", 0
 lbl_gm_q4:      db "k_gemm_q4_k_hmma_sm86 | ", 0
 lbl_gm_q6:      db "k_gemm_q6_k_hmma_sm86 | ", 0
 msg_x:          db "x", 0
@@ -2129,6 +2137,52 @@ run_synthetic_parity:
     mov     rdi, [rel g_host_x]
     mov     rsi, 512 * 768
     call    gen_f32_array
+    ; Use exactly representable Q8_1 inputs with varying positive scales.
+    ; Both the FP64 oracle and HMMA tests consume the reconstructed FP32 X.
+    mov     rdi, [rel g_host_w2]
+    mov     rsi, [rel g_host_x]
+    lea     rdx, [rdi + 512*768]
+    xor     ecx, ecx
+.pack_group:
+    mov     eax, ecx
+    and     eax, 7
+    inc     eax
+    vcvtsi2ss xmm1, xmm1, eax
+    mov     eax, 0x3c000000
+    vmovd   xmm2, eax
+    vmulss  xmm1, xmm1, xmm2
+    vmovss  [rdx], xmm1
+    vxorps  xmm3, xmm3, xmm3
+    mov     eax, 0x427c0000
+    vmovd   xmm4, eax
+    mov     eax, 32
+.pack_value:
+    vmulss  xmm0, xmm4, [rsi]
+    vcvtss2si r8d, xmm0
+    mov     [rdi], r8b
+    vcvtsi2ss xmm0, xmm0, r8d
+    vmulss  xmm0, xmm0, xmm1
+    vmovss  [rsi], xmm0
+    vaddss  xmm3, xmm3, xmm0
+    add     rsi, 4
+    inc     rdi
+    dec     eax
+    jnz     .pack_value
+    vmovss  [rdx+4], xmm3
+    add     rdx, 8
+    inc     ecx
+    cmp     ecx, 512*768/32
+    jb      .pack_group
+    mov     rdi, [rel g_vram_w2]
+    mov     rsi, [rel g_host_w2]
+    mov     edx, 512*768
+    call    gpu_upload
+    mov     rdi, [rel g_vram_w2]
+    add     rdi, 16 << 20
+    mov     rsi, [rel g_host_w2]
+    add     rsi, 512*768
+    mov     edx, 512*768/4
+    call    gpu_upload
     mov     rdi, [rel g_host_y_init]
     mov     rsi, 73 * 192
     call    gen_f32_array
@@ -2171,6 +2225,11 @@ run_synthetic_parity:
     lea     rdx, [rel t_gemm_q4_512]
     xor     ecx, ecx
     call    .test_gemm_case
+    mov     edi, 73
+    mov     esi, 1
+    lea     rdx, [rel t_imma4]
+    mov     ecx, 0
+    call    .test_gemm_case
 
     ; --- 19..23. k_gemm_q6_k_hmma_sm86 (M=192, K=768, B=16, 32, 73[res=1], 128, 512) ---
     mov     rdi, [rel g_host_w1]
@@ -2208,6 +2267,11 @@ run_synthetic_parity:
     mov     rdi, 512
     mov     rsi, 0
     lea     rdx, [rel t_gemm_q6_512]
+    mov     ecx, 1
+    call    .test_gemm_case
+    mov     edi, 73
+    mov     esi, 1
+    lea     rdx, [rel t_imma6]
     mov     ecx, 1
     call    .test_gemm_case
 
@@ -2277,6 +2341,38 @@ run_synthetic_parity:
     mov     ecx, 128                    ; block_x
     mov     r8d, 128                    ; regs
     mov     r9d, 0x4000                 ; shmem = 16KB
+    cmp     r12d, 64
+    jbe     .tg_launch
+    lea     rdi, [rel k_gemm_q4_k_hmma_64x128]
+    lea     rax, [rel k_gemm_q6_k_hmma_64x128]
+    test    r15d, r15d
+    cmovnz  rdi, rax
+    inc     edx
+    shr     edx, 1
+    mov     ecx, 256
+    mov     r9d, 0x8000
+.tg_launch:
+    lea     rax, [rel t_imma4]
+    cmp     r14, rax
+    je      .tg_imma
+    lea     rax, [rel t_imma6]
+    cmp     r14, rax
+    jne     .tg_submit
+.tg_imma:
+    lea     rdi, [rel k_gemm_q4_k_imma_sm86]
+    lea     rax, [rel k_gemm_q6_k_imma_sm86]
+    test    r15d, r15d
+    cmovnz  rdi, rax
+    mov     rax, [rel g_vram_w2]
+    mov     [rbx + CTRL_CBUF0_OFF + 0x170], rax
+    add     rax, 16 << 20
+    mov     [rbx + CTRL_CBUF0_OFF + 0x198], rax
+    lea     edx, [r12+7]
+    shr     edx, 3
+    mov     ecx, 128
+    mov     r8d, 128
+    mov     r9d, 0x400
+.tg_submit:
     call    gpu_launch_chain
     add     rsp, 16
 
@@ -3490,6 +3586,68 @@ run_benchmarks:
     mov     rcx, r13
     call    print_pref_row
 
+; Compare both arithmetic paths on the 14B and 32B FFN gate shapes.
+    cmp     r12d, 17408
+    je      .compare_batch
+    cmp     r12d, 25600
+    jne     .compare_done
+.compare_batch:
+    cmp     r15d, 128
+    jb      .compare_done
+%macro TIME_KQUANT_TILE 4
+    lea     rdx, [rbp + CTRL_CBUF0_OFF]
+    mov     rax, r13
+    shr     rax, 8
+    imul    rax, %3
+    mov     [rdx + 0x188], eax
+%if %4 == 8
+    mov     rax, [rel g_vram_w2]
+    mov     [rdx + 0x170], rax
+    add     rax, 16 << 20
+    mov     [rdx + 0x198], rax
+%else
+    mov     rax, [rel g_vram_x]
+    mov     [rdx + 0x170], rax
+%endif
+    %assign _launch 0
+    %rep 2
+%if _launch == 0
+    push    1
+%else
+    push    4
+%endif
+    push    17
+    lea     rdi, [rel %1]
+    mov     esi, r12d
+    shr     esi, 6
+    lea     edx, [r15 + %4 - 1]
+%if %4 == 8
+    shr     edx, 3
+    mov     ecx, 128
+    mov     r9d, 0x400
+%else
+    shr     edx, 7
+    mov     ecx, 256
+    mov     r9d, 0x8000
+%endif
+    mov     r8d, 128
+    call    gpu_launch_chain
+    add     rsp, 16
+    %assign _launch _launch+1
+    %endrep
+    shr     rax, 2
+    mov     r8, rax
+    lea     rdi, [rel %2]
+    mov     rsi, r15
+    mov     rdx, r12
+    mov     rcx, r13
+    call    print_pref_row
+%endmacro
+    TIME_KQUANT_TILE k_gemm_q4_k_hmma_64x128, lbl_wide4, 144, 128
+    TIME_KQUANT_TILE k_gemm_q6_k_hmma_64x128, lbl_wide6, 210, 128
+    TIME_KQUANT_TILE k_gemm_q4_k_imma_sm86, lbl_imma4, 144, 8
+    TIME_KQUANT_TILE k_gemm_q6_k_imma_sm86, lbl_imma6, 210, 8
+.compare_done:
     inc     r14d
     jmp     .pref_b_lp
 

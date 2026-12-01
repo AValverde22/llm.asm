@@ -9,6 +9,7 @@ NASMFLAGS := -Werror -f elf64 -I. -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
+	$(BUILD)/sampling.o \
 	$(BUILD)/nvrm.o \
 	$(BUILD)/kernels_sm86.o \
 	$(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o \
@@ -18,7 +19,7 @@ OBJS := \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu
+.PHONY: all clean test-hello test-gguf-cpu test-sampling
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -28,7 +29,10 @@ $(BUILD):
 $(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
+$(BUILD)/sampling.o: sampling.asm | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
@@ -64,6 +68,10 @@ $(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/
 
 test-gguf-cpu: $(BUILD)/test_gguf_loader
 	python3 test_gguf_loader.py $<
+
+test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
+	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
+	python3 test_sampling.py $(BUILD)/test-sampling.so
 
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm

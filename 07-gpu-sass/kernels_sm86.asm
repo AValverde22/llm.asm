@@ -1282,7 +1282,13 @@ k_fused_qk_rope_gqa:
 
     S_LOP3_I            R11, R36, 15, LOP3_AND, CTRL_ALU(6)
     S_SHL_I             R11, R11, 2, CTRL_ALU(6)
+%if CACHE_HALF
+    S_LDS               R44, R11, 0x2000, CTRL_WR(0,1)
+    S_LDS               R45, R11, 0x2040, CTRL_WR(2,1)
+    S_MOV_R             R30, R44, CTRL_WAIT(1,6)
+%else
     S_LDS               R30, R11, 0x2000, CTRL_WR(0, 4)
+%endif
     S_SHFL_BFLY         R34, R30, 8, CTRL_WR_WAIT(1, 1, 4)
     S_FMAX_R            R30, R30, R34, CTRL_WAIT(2, 6)
     S_SHFL_BFLY         R34, R30, 4, CTRL_WR(1, 4)
@@ -1301,6 +1307,30 @@ k_fused_qk_rope_gqa:
     S_MOV_I             R11, 0, CTRL_ALU(1)
     S_SHL_I             R10, R36, 2, CTRL_ALU(6)
 
+%if CACHE_HALF
+    ; Compute all 16 partition weights together. Each lane retains one
+    ; weight and normalizer, broadcast in the original accumulation order.
+    S_FSUB_R R44, R44, R30, CTRL_ALU(6)
+    S_FMAX_R R44, R44, R32, CTRL_ALU(6)
+    S_FMUL_I R44, R44, F32_LOG2E, CTRL_ALU(6)
+    S_MUFU MUFU_EX2, R44, R44, CTRL_WR(0,4)
+    S_NOP CTRL_WAIT(5,1)
+    %assign _part 0
+    %rep 16
+        S_SHFL_IDX R35, R44, _part, CTRL_WR(0,1)
+        S_SHFL_IDX R34, R45, _part, CTRL_WR(1,1)
+        S_LDS R16, R10, _part*512, CTRL_WR(2,1)
+        S_LDS R17, R10, _part*512+128, CTRL_WR(3,1)
+        S_LDS R18, R10, _part*512+256, CTRL_WR(4,1)
+        S_LDS R19, R10, _part*512+384, CTRL_WR(5,1)
+        S_FFMA_R R31, R34, R35, R31, CTRL_WAIT(3,1)
+        S_FFMA_R R24, R16, R35, R24, CTRL_WAIT(4,1)
+        S_FFMA_R R25, R17, R35, R25, CTRL_WAIT(8,1)
+        S_FFMA_R R26, R18, R35, R26, CTRL_WAIT(16,1)
+        S_FFMA_R R27, R19, R35, R27, CTRL_WAIT(32,6)
+        %assign _part _part+1
+    %endrep
+%else
 .att_mrg_lp:
     S_LDS               R33, R11, 0x2000, CTRL_WR(0, 1)
     S_LDS               R34, R11, 0x2040, CTRL_WR(1, 1)
@@ -1325,6 +1355,7 @@ k_fused_qk_rope_gqa:
     S_ISETP_U32_I       CMP_LT, P0, R29, 16, CTRL_YLD(13)
     S_BRA               .att_mrg_lp, PRED_P0, CTRL_ALU(5)
 
+%endif
     S_MUFU              MUFU_RCP, R35, R31, CTRL_WR(0, 4)
     S_MOV_C0            R4, 0x160, CTRL_ALU(1)
     S_MOV_C0            R5, 0x164, CTRL_ALU(4)
@@ -1538,4 +1569,5 @@ k_swiglu_vec:
 %include "q4k/kernels_q4k_dp4a_sm86.asm"
 
 align 256
+%include "kernels_sample_sm86.inc"
 sass_kernels_end:

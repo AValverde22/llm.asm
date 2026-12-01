@@ -10,8 +10,9 @@ args = argparse.ArgumentParser()
 args.add_argument("model", type=Path)
 args.add_argument("llama_bin", type=Path)
 args.add_argument("--engine", default="build/asm-llm-gpu")
+args.add_argument("--dense-engine", help="comparison build with VERIFY_DENSE_SAMPLING")
 args.add_argument("--long", action="store_true", help="include the long-context check")
-args.add_argument("--only", choices=("parity", "incremental", "long"),
+args.add_argument("--only", choices=("parity", "incremental", "long", "sampling", "warp"),
                   help="run one check in isolation")
 args.add_argument("--asmbin", type=Path, help="matching legacy weights, if available")
 opts = args.parse_args()
@@ -112,7 +113,7 @@ def long_context():
         question = " What is the lighthouse access code? Reply only with its digits."
         prompt = prefix + needle + filler * ((target-count)//unit + 1) + question
         expected = ids(chatml(prompt))
-        out, err = engine("--kv-fp16", "--max-seq", str(target*2),
+        out, err = engine("--kv-fp16", "--max-seq", str(len(expected) + 24),
                           "-p", prompt, "-n", "24")
         assert int(re.search(r"Prompt tokens: ([0-9]+)", err)[1]) == len(expected)
         print("needle first token", len(ids("<|im_start|>user\n"+prefix)),
@@ -121,9 +122,57 @@ def long_context():
         assert len(expected) >= target and "7349" in out, out
 
 
+def sampling():
+    question = "Invent three unusual names for a small bookstore by the sea."
+    flags = ["--tokens", "--kv-fp16", "-p", question, "-n", "48"]
+    greedy, err = engine(*flags, "--temp", "0")
+    output, top_one = engine(*flags, "--temp", ".7", "--top-k", "1")
+    assert output == greedy and records(top_one, "Gen token IDs") == records(err, "Gen token IDs")
+    flags += ["--temp", "0.7", "--top-k", "40", "--top-p", "0.9"]
+    samples = [engine(*flags, "--seed", str(seed)) for seed in (42, 42, 43)]
+    runs = [records(err, "Gen token IDs") for _, err in samples]
+    for seed, (output, _) in zip((42, 42, 43), samples):
+        print("seed", seed, repr(output))
+    assert runs[0] == runs[1] and runs[0] != runs[2], runs
+    turns = "Name a color.\nName another color.\n/clear\nName a color.\n/quit\n"
+    flags = ["--chat", "--kv-fp16", "--tokens", "-n", "12", "--temp", ".7",
+             "--top-k", "40", "--top-p", ".9", "--repeat-penalty", "1.1", "--seed", "42"]
+    chats = [records(engine(*flags, stdin=turns)[1], "Gen token IDs") for _ in range(2)]
+    assert len(chats[0]) == 3 and chats[0] == chats[1]
+    print("Top-1 parity, seeded one-shot and three-turn sampling passed")
+    if opts.dense_engine:
+        for penalty in (".8", "1.1", "2.0"):
+            flags = ["--kv-fp16", "--tokens", "-p", question, "-n", "64",
+                     "--temp", ".7", "--top-k", "40", "--top-p", ".9",
+                     "--seed", "42", "--repeat-penalty", penalty]
+            _, sparse = engine(*flags)
+            _, dense = run([opts.dense_engine, "--gpu", "0", "-m", opts.model, *flags])
+            assert records(sparse, "Gen token IDs") == records(dense, "Gen token IDs"), penalty
+        print("Sparse and dense reference sampling agreed at three repeat penalties")
+
+
+def warp():
+    question = "Explain in two sentences what a GPU warp is."
+    output, _ = run([opts.llama_bin / "llama-cli", "-m", opts.model, "-ngl", "99",
+                     "-c", "2048", "-p", question, "-st", "-rea", "off", "--temp", "0",
+                     "-n", "32", "--simple-io", "--color", "off", "--no-show-timings",
+                     "--no-warmup"])
+    expected = output.rsplit("> " + question + "\n\n", 1)[1].rsplit("\n\nExiting...", 1)[0]
+    actual, err = engine("--kv-fp16", "--tokens", "-p", question, "-n", "32")
+    tokens = records(err, "Gen token IDs")[0]
+    ref = ids(expected)
+    matched = next((i for i, (a, b) in enumerate(zip(tokens, ref)) if a != b),
+                   min(len(tokens), len(ref)))
+    print("Native", repr(actual), tokens)
+    print("Reference", repr(expected), ref)
+    print(f"Greedy prefix {matched}/32")
+    assert matched == 32
+
+
 if __name__ == "__main__":
     if opts.only:
-        {"parity": parity, "incremental": incremental, "long": long_context}[opts.only]()
+        {"parity": parity, "incremental": incremental, "long": long_context,
+         "sampling": sampling, "warp": warp}[opts.only]()
     else:
         parity()
         incremental()

@@ -32,7 +32,7 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_q4k_sm86.o: kernels_q4k_sm86.asm kernels_q4k_prefill_sm86.asm sass_q4k_ext.inc $(PARENT)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels_q4k_sm86.o: kernels_q4k_sm86.asm kernels_q4k_prefill_sm86.asm kernels_q4k_imma_sm86.inc sass_q4k_ext.inc $(PARENT)/sass_sm86.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_q4k_bench.o: test_q4k_bench.asm $(PARENT)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
