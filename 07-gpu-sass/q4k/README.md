@@ -65,7 +65,7 @@ Optional flags: `--test-only`, `--bench-only`, `--gpu N`.
 - Raw SM86 SASS `.rodata` image: **46,592 bytes** across all 11 kernels.
 - Offline disassembly check: `nvdisasm -b SM86` passes with **0 errors**.
 
-## Numerical Parity Results (RTX 3090, GPU 1)
+## Numerical Parity Results (RTX 3090, Physical GPU 1, PCI `0000:41:00.0`)
 
 All **31/31 tests pass** against the exact GGML FP64 CPU reference on synthetic inputs (including odd-`K/256` 210-byte Q6_K strides, `n_blks < 4` cooperative warps, `add_res = 1`, and non-tile-aligned `B = 73`) and on real `Q4_K_M` GGUF tensors loaded verbatim to VRAM.
 
@@ -94,32 +94,34 @@ All **31/31 tests pass** against the exact GGML FP64 CPU reference on synthetic 
 | `Qwen3-VL-32B-...-Q4_K_M.gguf` | Real `Q4_K` (`K=5120`) | `0.000000` / `0.000000` | `0.000001` / `0.000000` | `0.004386` / `0.000694` |
 | `Qwen3-VL-32B-...-Q4_K_M.gguf` | Real `Q6_K` (`K=5120`) | `0.000000` / `0.000000` | `0.000000` / `0.000000` | `0.001843` / `0.000338` |
 
-## RTX 3090 Benchmarks (GPU 1, Chained `DEPENDENT_QMD0`)
+## RTX 3090 Benchmarks (Physical `nvidia-smi` GPU 1, PCI `0000:41:00.0`)
 
-Measured on an NVIDIA GeForce RTX 3090 (GA102, 82 SMs, 936 GB/s GDDR6X peak, 71.2 TFLOP/s dense `HMMA.16816.F32.F16` peak at 1695 MHz, 300 W chassis power cap). Note that sustained long-running sweeps on the larger 14B/32B shapes trigger the 300 W software power cap (clocks throttle from 1695 MHz down to 1050-1455 MHz while GDDR6X stays at 9751 MHz).
+Measured via chained `DEPENDENT_QMD0` launches on an NVIDIA GeForce RTX 3090 (GA102, 82 SMs, 936 GB/s GDDR6X peak, 71.2 TFLOP/s dense `HMMA.16816.F32.F16` peak at 1695 MHz, 300 W chassis power cap).
+
+> Note on GPU index mapping: On multi-GPU hosts where NVRM `CARD_INFO` minor numbering is reversed relative to `nvidia-smi` PCI bus order (`PCI 0000:41:00.0` = `nvidia-smi` GPU 1 = NVRM minor 2), the baseline `../nvrm.asm` maps `--gpu 2` to physical `nvidia-smi` GPU 1 (`0000:41:00.0`), while PCI-sorted `nvrm.asm` maps `--gpu 1` directly to `0000:41:00.0`. Sustained long-running sweeps on the larger 14B/32B shapes trigger the 300 W software power cap (clocks throttle from 1695 MHz down to 1050-1590 MHz while GDDR6X stays at 9751 MHz).
 
 ### Decode GEMV Effective Bandwidth (GB/s)
 
 | Shape (`M x K`, Qwen3 Layer) | `k_matvec_q4_k` | `k_matvec_q4_k_4w` | `k_matvec_swiglu_q4_k` | `k_matvec_q6_k` | `k_matvec_q6_k_4w` |
 |---|---|---|---|---|---|
-| `4096 x 4096` (8B Q/O) | `573.69 GB/s` (16.5 us) | `667.79 GB/s` (14.2 us) | - | `662.70 GB/s` (20.8 us) | `756.78 GB/s` (18.2 us) |
-| `12288 x 4096` (8B Gate/Up) | **`764.43 GB/s`** (37.1 us) | `722.16 GB/s` (39.3 us) | **`819.53 GB/s`** (69.2 us) | **`831.17 GB/s`** (49.8 us) | `828.24 GB/s` (49.9 us) |
-| `4096 x 12288` (8B Down) | `486.92 GB/s` (58.3 us) | **`759.68 GB/s`** (37.4 us) | - | `676.81 GB/s` (61.1 us) | **`828.95 GB/s`** (49.9 us) |
-| `5120 x 5120` (14B/32B Q/O) | `590.87 GB/s` (25.0 us) | `666.06 GB/s` (22.2 us) | - | `670.99 GB/s` (32.1 us) | `698.45 GB/s` (30.9 us) |
-| `17408 x 5120` (14B Gate/Up) | `639.47 GB/s` (78.5 us) | `601.94 GB/s` (83.4 us) | `712.08 GB/s` (140.9 us) | `783.40 GB/s` (93.4 us) | `756.61 GB/s` (96.8 us) |
-| `5120 x 17408` (14B Down) | `555.35 GB/s` (90.4 us) | `637.47 GB/s` (78.8 us) | - | `634.89 GB/s` (115.3 us) | `676.27 GB/s` (108.3 us) |
-| `25600 x 5120` (32B Gate/Up) | `523.69 GB/s` (141.0 us) | `488.84 GB/s` (151.1 us) | `580.24 GB/s` (254.3 us) | `720.85 GB/s` (149.3 us) | `683.59 GB/s` (157.5 us) |
-| `5120 x 25600` (32B Down) | `544.87 GB/s` (135.5 us) | `459.93 GB/s` (160.6 us) | - | `617.26 GB/s` (174.4 us) | `491.66 GB/s` (218.9 us) |
+| `4096 x 4096` (8B Q/O) | `544.56 GB/s` (17.4 us) | `615.21 GB/s` (15.4 us) | - | `635.52 GB/s` (21.7 us) | `726.61 GB/s` (19.0 us) |
+| `12288 x 4096` (8B Gate/Up) | **`740.61 GB/s`** (38.3 us) | `693.27 GB/s` (40.9 us) | **`807.19 GB/s`** (70.2 us) | **`820.16 GB/s`** (50.4 us) | `809.69 GB/s` (51.1 us) |
+| `4096 x 12288` (8B Down) | `463.44 GB/s` (61.2 us) | **`734.57 GB/s`** (38.6 us) | - | `664.73 GB/s` (62.2 us) | **`818.54 GB/s`** (50.5 us) |
+| `5120 x 5120` (14B/32B Q/O) | `591.20 GB/s` (25.0 us) | `650.39 GB/s` (22.7 us) | - | `681.93 GB/s` (31.6 us) | `698.74 GB/s` (30.8 us) |
+| `17408 x 5120` (14B Gate/Up) | `642.19 GB/s` (78.2 us) | `606.29 GB/s` (82.8 us) | `716.34 GB/s` (140.1 us) | `787.31 GB/s` (93.0 us) | `761.33 GB/s` (96.2 us) |
+| `5120 x 17408` (14B Down) | `563.87 GB/s` (89.1 us) | `639.54 GB/s` (78.5 us) | - | `630.18 GB/s` (116.2 us) | `676.07 GB/s` (108.3 us) |
+| `25600 x 5120` (32B Gate/Up) | `523.69 GB/s` (141.0 us) | `488.67 GB/s` (151.1 us) | `583.41 GB/s` (253.0 us) | `724.48 GB/s` (148.6 us) | `675.60 GB/s` (159.3 us) |
+| `5120 x 25600` (32B Down) | `538.37 GB/s` (137.2 us) | `449.76 GB/s` (164.2 us) | - | `609.79 GB/s` (176.5 us) | `476.73 GB/s` (225.8 us) |
 
 ### Tensor Core Prefill GEMM Effective Throughput (TFLOP/s)
 
 | Shape (`M x K`) | Q4_K `B=32` | Q4_K `B=128` | Q4_K `B=512` | Q6_K `B=32` | Q6_K `B=128` | Q6_K `B=512` |
 |---|---|---|---|---|---|---|
-| `4096 x 4096` | `9.76` | `29.13` | `44.36` | `9.08` | `25.04` | `38.01` |
-| `12288 x 4096` | `22.14` | `41.24` | **`57.20`** | `19.70` | `33.57` | `43.04` |
-| `4096 x 12288` | `9.76` | `30.55` | `48.27` | `9.00` | `31.05` | `40.98` |
-| `5120 x 5120` | `13.70` | `41.25` | **`56.46`** (peak `61.00`) | `12.51` | `36.58` | **`48.92`** (peak `49.84`) |
-| `17408 x 5120` | **`29.57`** | `45.66` | `50.14` | **`24.30`** | `40.11` | `35.46` |
-| `5120 x 17408` | `12.17` | `35.06` | `54.90` | `11.00` | `33.01` | `38.79` |
-| `25600 x 5120` | `21.68` | `44.24` | `45.25` | `18.31` | **`40.93`** | `33.76` |
-| `5120 x 25600` | `12.39` | `44.52` | `43.40` | `11.92` | `40.18` | `35.59` |
+| `4096 x 4096` | `9.51` | `28.19` | `34.88` | `8.82` | `24.10` | `39.73` |
+| `12288 x 4096` | `24.87` | `42.44` | **`56.70`** | `20.54` | `35.61` | `43.22` |
+| `4096 x 12288` | `10.13` | `33.62` | `46.10` | `9.27` | `30.36` | `43.28` |
+| `5120 x 5120` | `13.56` | `41.41` | **`56.15`** | `12.51` | `36.76` | **`48.78`** |
+| `17408 x 5120` | **`29.32`** | `45.63` | `50.81` | **`22.77`** | `40.23` | `35.63` |
+| `5120 x 17408` | `12.30` | `38.55` | `55.66` | `11.39` | `37.08` | `38.56` |
+| `25600 x 5120` | `21.55` | `43.41` | `44.06` | `18.63` | **`41.32`** | `34.15` |
+| `5120 x 25600` | `12.41` | `44.38` | `52.36` | `11.99` | `39.72` | `34.96` |
