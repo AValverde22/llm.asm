@@ -1,6 +1,7 @@
 # .asmbin v3: Qwen3.5-2B layout
 
 Written by `scripts/export_weights.py` when `config.json` describes a Qwen3.5 text decoder (hybrid Gated DeltaNet + gated full attention). Qwen3 models keep producing the original v1 (fp32 scales) and v2 (fp16 scales, default) files, byte for byte. The v1/v2 layout is the 128-byte-header, uniform-layer-stride one described in the docstring of `export_weights.py`.
+Version 3 is reserved for this Qwen3.5 hybrid DeltaNet layout. The writer only supports tied embeddings (`tie_word_embeddings=true`): there is no separate `lm_head` slot, so an untied config is rejected before any output is written.
 `scripts/verify_export_qwen35.py` re-reads a v3 file through the header and descriptor table and compares every tensor with the Hugging Face weights.
 
 All integers are little endian. Every tensor and section start is 64-byte aligned. Offsets are absolute from the start of the file. The values in the last column are those of Qwen3.5-2B.
@@ -83,7 +84,7 @@ Details:
 - **q/gate de-interleave**: HF `q_proj` rows are per head `[q_h(256) | gate_h(256)]` (512 rows/head). Exported: rows `h*256..h*256+255` of the q block = HF rows `h*512..h*512+255`; rows `h*256..` of the gate block = HF rows `h*512+256..h*512+511`. q, k, v, gate blocks are contiguous (no padding; every row stride is a multiple of 64) so one matmul with M=5120 produces `buf_q | buf_k | buf_v | buf_gate`.
 - DeltaNet `qkv` block: rows 0..2047 q, 2048..4095 k, 4096..6143 v, each head-major (head h = 128 consecutive rows), exactly HF order. `z` rows 2048 head-major `[16][128]`. conv channel c of the 6144 = qkv row c.
 - **conv_w**: `conv_w[j*6144 + c]` = HF `conv1d.weight[c,0,j]`, j=0..3; tap 3 multiplies the current token's pre-conv `qkv[c]`, tap 0 the oldest of the last 3 saved. No bias. Activation SiLU after the sum.
-- **a/b stay fp32**: only 2 x 16 x 2048 values (256 KB / layer); they feed `exp`/`softplus`/`sigmoid` of the decay and write strength, where relative Q8 error is amplified recurrently. Use `dot_f32_avx2` against the f32 normed input (K=2048). 
+- **a/b stay fp32**: only 2 x 16 x 2048 values (256 KB / layer); they feed `exp`/`softplus`/`sigmoid` of the decay and write strength, where relative Q8 error is amplified recurrently. Use `dot_f32_avx2` against the f32 normed input (K=2048).
 - negExpA is computed as `float32(-exp(float64(A_log)))`. Decay is `g = negExpA * softplus(a + dt_bias)`.
 - Norm `1+w` is baked (flags2 bit 1): kernel multiplies by the stored value directly. The DeltaNet gated norm uses the stored plain `w`.
 - Q8 matmul constraints satisfied: all K in {2048, 6144}, multiples of 32, <= 16384.
