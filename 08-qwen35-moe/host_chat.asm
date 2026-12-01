@@ -16,6 +16,7 @@ capacity_msg: db 'Context capacity reached',10,0
 section .data
 prefill_limit: dq 16
 section .bss
+ids_file: resq 1
 prompt_text: resq 1
 chat_mode: resb 1
 raw_mode: resb 1
@@ -43,6 +44,9 @@ section .text
     call encode_text
 %endmacro
 build_turn:
+    mov rdi,[ids_file]
+    test rdi,rdi
+    jnz read_ids
     lea rdi,[text_ids]
     cmp byte [raw_mode],0
     jne .content
@@ -247,7 +251,9 @@ test_pp128: db 'pp128 ',0
 test_pp512: db 'pp512 ',0
 test_tg64: db 'tg64 ',0
 test_tg128: db 'tg128 ',0
-elapsed_label: db ' ns',10,0
+elapsed_label: db ' ns, ',0
+rate_label: db ' tok/s',10,0
+seconds_scale: dq 1.0e9
 section .text
 ; Separate the timed runs from model loading, cache reset and warmup.
 benchmark:
@@ -268,6 +274,7 @@ benchmark:
     call prefill_ids
     call greedy_head
     mov edi,%2
+    mov esi,%1
     call bench_elapsed
 %endmacro
 %macro TG 2
@@ -284,6 +291,7 @@ benchmark:
     dec qword [remaining]
     jnz %%step
     mov edi,%2
+    mov esi,%1
     call bench_elapsed
 %endmacro
     PP 128,test_pp128
@@ -292,6 +300,7 @@ benchmark:
     TG 128,test_tg128
     jmp success
 bench_elapsed:
+    mov r13,rsi
     push rdi
     call sys_clock_ns
     sub rax,[timer]
@@ -301,6 +310,14 @@ bench_elapsed:
     mov rdi,r12
     call sys_print_u64
     mov edi,elapsed_label
+    call sys_write_str
+    cvtsi2sd xmm0,r13
+    mulsd xmm0,[seconds_scale]
+    cvtsi2sd xmm1,r12
+    divsd xmm0,xmm1
+    mov edi,1
+    call write_f64_2dp
+    mov edi,rate_label
     jmp sys_write_str
 
 ; Emit the final prompt logits as little-endian FP32 for parity diagnostics.
@@ -330,4 +347,61 @@ dump_logits:
     mov rdx,[vocab]
     shl rdx,2
     call sys_write_all
+    jmp success
+
+; Read exact little-endian u32 token IDs for replay without retokenizing a
+; previous assistant response. Validate every ID before it enters a device VA.
+read_ids:
+    call sys_openat_ro
+    test rax,rax
+    js bad_vocab
+    mov r12,rax
+    xor ebx,ebx
+.read:
+    mov edx,32768*4+1
+    sub rdx,rbx
+    lea rsi,[text_ids+rbx]
+    mov rdi,r12
+    xor eax,eax
+    syscall
+    cmp eax,-4
+    je .read
+    test rax,rax
+    js bad_vocab
+    jz .close
+    add rbx,rax
+    cmp rbx,32768*4
+    ja bad_vocab
+    jmp .read
+.close:
+    mov rdi,r12
+    call sys_close
+    test ebx,3
+    jnz bad_vocab
+    shr ebx,2
+    test ebx,ebx
+    jz bad_vocab
+    mov [processed],rbx
+    xor ecx,ecx
+.validate:
+    mov eax,[text_ids+rcx*4]
+    cmp rax,[vsize]
+    jae bad_vocab
+    inc ecx
+    cmp ecx,ebx
+    jb .validate
+    ret
+
+detokenize_only:
+    mov rdi,[ids_file]
+    test rdi,rdi
+    jz usage_error
+    call read_ids
+    xor r12d,r12d
+.loop:
+    mov edi,[text_ids+r12*4]
+    call write_token
+    inc r12
+    cmp r12,[processed]
+    jb .loop
     jmp success

@@ -15,7 +15,6 @@ weights: resq 1
 args: resq 32
 grid_y: resd 1
 grid_z: resd 1
-block_x: resd 1
 section .text
 ; NVML numbers the four assigned boards by PCI address. RM enumerates them in
 ; minor order, which can change after a reboot. Rank the live PCI tuples before
@@ -127,7 +126,6 @@ device_init:
     add r13,r15
     sub r14,r15
     jnz .upload
-    mov dword [block_x],32
     mov dword [grid_y],1
     mov dword [grid_z],1
     ret
@@ -165,7 +163,7 @@ fail_gpu:
     lea rdi,[bad_gpu]
     jmp fatal
 ; EDI = linked SASS symbol, ESI = grid width. The caller fills args, grid_y,
-; grid_z and block_x. Completion releases a CPU-visible 64-bit semaphore.
+; and grid_z. Completion releases a CPU-visible 64-bit semaphore.
 launch:
 %ifdef TRACE
     push rdi
@@ -219,8 +217,7 @@ launch:
     mov [rbx+52],eax
     mov eax,[grid_z]
     mov [rbx+56],eax
-    mov ax,[block_x]
-    mov [rbx+74],ax
+    mov word [rbx+74],32
     lea rdi,[rbx+0x260]
     lea rsi,[args]
     mov ecx,32

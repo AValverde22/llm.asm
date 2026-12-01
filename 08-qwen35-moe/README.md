@@ -29,9 +29,12 @@ build/qwen35 -m "$MODEL" --gpu 2 --token 9707 --dump-logits > logits.f32
 build/qwen35 -m "$MODEL" --gpu 2 --bench
 python3 tests/test_model.py build/qwen35
 python3 tests/test_model.py build/qwen35 --gpu 2
+python3 tests/test_chat.py build/qwen35 "$MODEL" --gpu 2 --long-tokens 2048
 ```
 
-`--tokenize` emits decimal IDs without initializing a GPU. `--raw` accepts formatted text including Qwen control tokens. The default prompt format adds the user and assistant ChatML roles and opens a reasoning block. `--no-think` emits the closed reasoning prefix. `--dump-logits` writes the final prompt's FP32 logits in little-endian vocabulary order. `--prefill-chunk 1` selects token-by-token prefill for comparison. `--bench` reports elapsed nanoseconds for pp128, pp512, tg64 and tg128 after a warmup and a cache reset before each run.
+`--tokenize` emits decimal IDs without initializing a GPU. `--raw` accepts formatted text including Qwen control tokens. The default prompt format adds the user and assistant ChatML roles and opens a reasoning block. `--no-think` emits the closed reasoning prefix. `--dump-logits` writes the final prompt's FP32 logits in little-endian vocabulary order. `--prefill-chunk 1` selects token-by-token prefill for comparison. `--bench` reports elapsed nanoseconds and tokens per second for pp128, pp512, tg64 and tg128 after a warmup and a cache reset before each run.
+
+An exact replay can supply little-endian 32-bit IDs with `--input-ids FILE`. The `--detokenize` option decodes that file without initializing a GPU.
 
 The synthetic tests validate GGUF spans and tokenization. With a GPU argument they also compare full logits with a CPU calculation for four mixtures of expert formats, including tied router scores and nonadjacent selected experts. The engineering report records which paths have run on the rig.
 

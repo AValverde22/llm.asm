@@ -3,6 +3,7 @@ default rel
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
+extern write_f64_2dp
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
 extern sass_begin,sass_end
 %macro DECLARE_TYPES 1
@@ -30,7 +31,9 @@ chat_opt: db '--chat',0
 raw_opt: db '--raw',0
 prompt_opt: db '-p',0
 nothink_opt: db '--no-think',0
+detok_opt: db '--detokenize',0
 tokenize_opt: db '--tokenize',0
+input_ids_opt: db '--input-ids',0
 dump_opt: db '--dump-logits',0
 bench_opt: db '--bench',0
 ids_opt: db '--tokens',0
@@ -78,10 +81,16 @@ _start:
     OPTION raw_opt,.raw
     OPTION nothink_opt,.nothink
     OPTION tokenize_opt,.tokenize
+    OPTION detok_opt,.detokenize
     OPTION ids_opt,.ids
     OPTION bench_opt,.bench
     OPTION dump_opt,.dump
+    OPTION input_ids_opt,.input_ids
     jmp usage_error
+.input_ids:
+    call next_option
+    mov [ids_file],rdi
+    jmp .options
 .dump:
     mov byte [dump_mode],1
     jmp .options
@@ -100,6 +109,9 @@ _start:
     jmp .options
 .nothink:
     mov byte [no_think],1
+    jmp .options
+.detokenize:
+    mov byte [encode_mode],2
     jmp .options
 .tokenize:
     mov byte [encode_mode],1
@@ -163,9 +175,11 @@ _start:
     call sys_write_str
     jmp success
 .configure:
-    cmp byte [encode_mode],1
-    jne .inference
+    cmp byte [encode_mode],0
+    je .inference
     call tokenizer_init
+    cmp byte [encode_mode],2
+    je detokenize_only
     jmp tokenize_only
 .inference:
     call graph_init

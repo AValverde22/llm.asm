@@ -319,7 +319,7 @@ KERNEL k_l2_128
     %endrep
     FINISH
 ; Elementwise kernels: left, right, dst, token stride, right token stride,
-; head width, right head stride. Grid X = vectors of 32 elements, Y = tokens.
+; reserved, right head mask. Grid X = vectors of 32 elements, Y = tokens.
 %macro VEC 2
 KERNEL %1
     SPECIAL R0,SR_LANEID
@@ -337,7 +337,6 @@ KERNEL %1
     ADDR R4,R4,R12,4
     ADDR R8,R8,R12,4
     %if %2 = 2
-        ARG32 R13,5                    ; log2(head width)
         ; Q and gate are interleaved per head. The caller offsets gate by D.
         ARG32 R14,6                    ; head width minus one
         S_LOP3_R R15,R1,R14,LOP3_AND,ALU
@@ -455,13 +454,19 @@ KERNEL k_delta128
     LOAD R29,R12,0
     S_FADD_R R28,R28,R27,ALU
     ; softplus(x) = max(x,0) + log(1+exp(-abs(x))).
-    S_FMAX_ABS_R R30,R28,RZ,ALU
+    S_FMAX_ABS_R R30,RZ,R28,ALU
     S_FMUL_I R30,R30,0xbfb8aa3b,ALU
     XU MUFU_EX2,R30,R30
-    S_FADD_I R30,R30,0x3f800000,ALU
-    XU MUFU_LG2,R30,R30
+    S_FADD_I R43,R30,0x3f800000,ALU
+    ; Recover the low part lost in 1+u before converting log2 back to ln.
+    S_FADD_I R44,R43,0xbf800000,ALU
+    S_FSUB_R R44,R30,R44,ALU
+    XU MUFU_RCP,R45,R43
+    S_FMUL_R R44,R44,R45,ALU
+    XU MUFU_LG2,R30,R43
+    S_FFMA_I R30,R30,0x3f317218,R44,ALU
     S_FMAX_R R28,R28,RZ,ALU
-    S_FFMA_I R28,R30,0x3f317218,R28,ALU
+    S_FADD_R R28,R28,R30,ALU
     S_FMUL_R R28,R28,R26,ALU
     S_FMUL_I R28,R28,0x3fb8aa3b,ALU
     XU MUFU_EX2,R28,R28
