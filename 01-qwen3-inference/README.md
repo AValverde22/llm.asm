@@ -151,6 +151,7 @@ Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge
 | `--seed <uint>` | `42` | PRNG seed for sampling |
 | `--dump-logits <path>` | none | Dump final prefill logits (`[vocab_size]` FP32) to file |
 | `--print-tokens` | off | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` CSV lines to stderr |
+| `--pretok` | off | Cut the prompt into the pieces of the Qwen tokenizer's regex pre-tokenizer before BPE (`shared/pretok.asm`), so no merge crosses a piece and code, indentation, digits and contractions get the ids `AutoTokenizer` gives them. Off by default because it changes the token ids of such prompts; without it the tokenizer is unchanged. Linux engine only (not in the bare-metal OS); no NFC normalization. `make pretok-check` compares both modes with Hugging Face `tokenizers` |
 | `-h`, `--help` | - | Print usage and exit |
 
 ---

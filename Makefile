@@ -69,6 +69,7 @@ P1_SHARED_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
 	$(BUILD)/transformer.o
 
 P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
@@ -115,7 +116,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check clean
+.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -135,6 +136,8 @@ $(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.
 
 $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -243,6 +246,11 @@ check-all: check os-check train-check
 # tied lm_head.weight, untied lm_head refused, engine loads the result.
 export-check: $(TARGET)
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
+
+# --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
+# without it) and the default against plain BPE, on a fabricated model.
+pretok-check: $(TARGET)
+	python3 scripts/test_pretok.py $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
