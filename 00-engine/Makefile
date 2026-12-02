@@ -1,7 +1,12 @@
-# 00-engine — Pure x86-64 NASM + Hand-Assembled SM86 SASS LLM Inference Engine
-# Zero libc. Zero libcuda.so. Zero nvcc/ptxas. Built ONLY with nasm + ld.
+# 00-engine (llm.asm) — Pure x86-64 NASM + Hand-Assembled GPU Machine-Code Engine
+# Zero C. Zero C++. Zero libc. Zero libcuda.so. Zero nvcc/ptxas. Built ONLY with nasm + ld.
 
-BIN := bin
+TARGET  ?= nvidia-ga10x
+include targets/$(TARGET).mk
+
+BIN     := bin
+KERNELS := kernels/$(GPU_ISA)
+RUNTIME := runtime
 
 CORE_BINS := \
 	$(BIN)/asm-llm-gpu \
@@ -12,7 +17,7 @@ CORE_BINS := \
 	$(BIN)/asm-llm-gpu-os \
 	$(BIN)/BOOTX64.EFI
 
-.PHONY: all engine extra verify-static test-cpu clean help FORCE
+.PHONY: all engine extra iso verify-static test-cpu clean help FORCE
 
 all: engine
 
@@ -23,38 +28,41 @@ $(BIN):
 	mkdir -p $(BIN)
 
 $(BIN)/asm-llm-gpu: FORCE | $(BIN)
-	$(MAKE) -C dense
-	cp -f dense/build/asm-llm-gpu $@
+	$(MAKE) -C $(KERNELS)/dense
+	cp -f $(KERNELS)/dense/build/asm-llm-gpu $@
 
 $(BIN)/qwen35: FORCE | $(BIN)
-	$(MAKE) -C qwen35-moe
-	cp -f qwen35-moe/build/qwen35 $@
+	$(MAKE) -C $(KERNELS)/qwen35-moe
+	cp -f $(KERNELS)/qwen35-moe/build/qwen35 $@
 
 $(BIN)/multi-arch: FORCE | $(BIN)
-	$(MAKE) -C multi-arch
-	cp -f multi-arch/build/multi-arch $@
+	$(MAKE) -C $(KERNELS)/multi-arch
+	cp -f $(KERNELS)/multi-arch/build/multi-arch $@
 
 $(BIN)/asm-llm-server: FORCE | $(BIN)
-	$(MAKE) -C http-server
-	cp -f http-server/build/asm-llm-server $@
+	$(MAKE) -C $(RUNTIME)/http-server
+	cp -f $(RUNTIME)/http-server/build/asm-llm-server $@
 
 $(BIN)/llm-asm: FORCE | $(BIN)
-	$(MAKE) -C cli
-	cp -f cli/build/llm-asm $@
+	$(MAKE) -C $(RUNTIME)/cli
+	cp -f $(RUNTIME)/cli/build/llm-asm $@
 
 $(BIN)/asm-llm-gpu-os: FORCE | $(BIN)
-	$(MAKE) -C boot-iso
-	cp -f boot-iso/build/asm-llm-gpu-os $@
+	$(MAKE) -C baremetal/boot-legacy/boot-iso
+	cp -f baremetal/boot-legacy/boot-iso/build/asm-llm-gpu-os $@
 
 $(BIN)/BOOTX64.EFI: FORCE | $(BIN)
-	$(MAKE) -C uefi-baremetal
-	cp -f uefi-baremetal/build/BOOTX64.EFI $@
+	$(MAKE) -C baremetal TARGET=$(TARGET)
+	cp -f baremetal/build/BOOTX64.EFI $@
+
+iso:
+	$(MAKE) -C baremetal iso TARGET=$(TARGET) GGUF="$(MODEL)" $(if $(OUT),ISO_OUT="$(OUT)",)
 
 extra: engine
-	$(MAKE) -C dense/q4k
-	$(MAKE) -C scheduler
-	$(MAKE) -C quant-lab
-	$(MAKE) -C boot-studio
+	$(MAKE) -C $(KERNELS)/dense/q4k
+	$(MAKE) -C $(RUNTIME)/scheduler
+	$(MAKE) -C $(KERNELS)/quant-lab
+	$(MAKE) -C baremetal/boot-legacy/boot-studio
 
 verify-static: engine
 	@for b in $(BIN)/asm-llm-gpu $(BIN)/qwen35 $(BIN)/multi-arch $(BIN)/asm-llm-server $(BIN)/llm-asm $(BIN)/asm-llm-gpu-os; do \
@@ -67,20 +75,21 @@ verify-static: engine
 	@file $(BIN)/BOOTX64.EFI
 
 test-cpu: engine
-	$(MAKE) -C http-server test
-	$(MAKE) -C cli test
-	$(MAKE) -C scheduler test
+	$(MAKE) -C $(RUNTIME)/http-server test
+	$(MAKE) -C $(RUNTIME)/cli test
+	$(MAKE) -C $(RUNTIME)/scheduler test
 
 clean:
 	rm -rf $(BIN)
-	for d in dense dense/q4k qwen35-moe multi-arch http-server cli boot-iso uefi-baremetal scheduler quant-lab boot-studio; do \
+	for d in $(KERNELS)/dense $(KERNELS)/dense/q4k $(KERNELS)/qwen35-moe $(KERNELS)/multi-arch $(KERNELS)/quant-lab $(RUNTIME)/http-server $(RUNTIME)/cli $(RUNTIME)/scheduler baremetal baremetal/boot-legacy/boot-iso baremetal/boot-legacy/boot-studio; do \
 		$(MAKE) -C $$d clean 2>/dev/null || rm -rf $$d/build; \
 	done
 
 help:
-	@echo "00-engine targets:"
-	@echo "  make              - Build all core pure-NASM binaries into 00-engine/bin/"
-	@echo "  make extra        - Also build dense/q4k, scheduler, quant-lab, boot-studio"
-	@echo "  make verify-static- Verify zero libc / zero dynamic loader / RW GNU_STACK"
-	@echo "  make test-cpu     - Run CPU test suites (http-server, cli, scheduler)"
-	@echo "  make clean        - Remove bin/ and all build/ artifacts"
+	@echo "00-engine (llm.asm) targets [TARGET=$(TARGET), GPU_ISA=$(GPU_ISA)]:"
+	@echo "  make                                   - Build all static pure-NASM binaries into 00-engine/bin/"
+	@echo "  make iso MODEL=<file.gguf> [TARGET=..] - Build Zero-Linux bootable UEFI ISO with llm.asm TUI + nvtop HUD"
+	@echo "  make extra                             - Also build q4k, scheduler, quant-lab, boot-studio"
+	@echo "  make verify-static                     - Verify zero libc / zero dynamic loader / RW GNU_STACK"
+	@echo "  make test-cpu                          - Run CPU test suites (http-server, cli, scheduler)"
+	@echo "  make clean                             - Remove bin/ and all build/ artifacts"
