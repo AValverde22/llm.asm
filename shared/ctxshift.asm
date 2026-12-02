@@ -176,6 +176,12 @@ cs_shift:
     sub     rsp, 8
     mov     r12, rdi                    ; chat_pos
     lea     rbx, [rel g_ctx]
+%ifdef QWEN35
+    ; Gated DeltaNet layers keep a recurrent state that has already absorbed
+    ; the dropped turns and cannot be rolled back, and only the full-attention
+    ; layers have a KV-cache: always fall back to the full reset.
+    jmp     .no
+%endif
     mov     rax, [rel g_cs_n]
     test    rax, rax
     jz      .no
