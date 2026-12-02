@@ -52,15 +52,15 @@ db '<button id="go" class="pri">Send</button>',10
 db '</div></footer>',10
 db '<script>',10
 db 'const log=document.getElementById("log"),inp=document.getElementById("in"),go=document.getElementById("go"),clr=document.getElementById("clr"),mt=document.getElementById("mt"),hw=document.getElementById("hw");',10
-db 'let msgs=[],busy=false;',10
+db 'let msgs=[],busy=false,hwBusy=false;',10
 db 'function addMsg(cls,lbl,txt){const d=document.createElement("div");d.className="msg "+cls;const r=document.createElement("div");r.className="role";r.textContent=lbl;const b=document.createElement("div");b.textContent=txt;d.append(r,b);log.append(d);log.scrollTop=log.scrollHeight;return {d,b};}',10
-db 'async function pollHw(){try{const r=await fetch("/health");const j=await r.json();',10
+db 'async function pollHw(){if(busy||hwBusy)return;hwBusy=true;try{const r=await fetch("/health");const j=await r.json();',10
 db 'hw.innerHTML=`<span class="stat"><b>${j.gpu}</b> ${j.temp_c}C P${j.pstate}</span>`+',10
 db '`<span class="stat">VRAM <span class="cy">${(j.vram_used_mib/1024).toFixed(1)}/${(j.vram_total_mib/1024).toFixed(0)}G</span></span>`+',10
 db '`<span class="stat">CTX <span class="cy">${j.ctx_used}/${j.ctx_max}</span></span>`+',10
 db '`<span class="stat"><span class="am">${j.last_tps} tok/s</span></span>`+',10
-db '`<span class="stat">${j.ip}:${j.port}</span>`;}catch(e){}}',10
-db 'pollHw();setInterval(pollHw,2500);',10
+db '`<span class="stat">${j.ip}:${j.port}</span>`;}catch(e){}finally{hwBusy=false;}}',10
+db 'pollHw();setInterval(pollHw,5000);',10
 db 'async function send(){const t=inp.value.trim();if(!t||busy)return;busy=true;go.disabled=true;inp.value="";',10
 db 'msgs.push({role:"user",content:t});addMsg("user","YOU",t);',10
 db 'const ui=addMsg("asst","QWEN3.5-35B-A3B","");const t0=performance.now();let acc="",toks=0;',10

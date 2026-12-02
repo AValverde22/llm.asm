@@ -223,8 +223,14 @@ entry:
     call clear_screen
     mov byte [draw_enabled],1
     say console_ready
+%ifndef QWEN35_ENGINE
     call net_stack_init
+%endif
     call gpu_probe
+    cmp byte [net_up],0
+    jne .enter_shell
+    call net_stack_init
+.enter_shell:
     jmp shell
 fail:
     push rax

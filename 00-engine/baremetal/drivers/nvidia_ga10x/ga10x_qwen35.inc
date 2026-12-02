@@ -389,6 +389,8 @@ ga102_run_qwen35:
     mov [rbx+184],rax                   ; ENV_NET_POLL_RX
     lea rax,[net_arp_announce]
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
+    lea rax,[net_stack_init]
+    mov [rbx+200],rax                   ; ENV_NET_INIT
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx

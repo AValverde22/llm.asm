@@ -317,7 +317,8 @@ net_up:             resb 1
 net_dhcp_ok:        resb 1
 net_in_infer:       resb 1
 dhcp_state:         resb 1
-resb 3
+dhcp_bcast:         resb 1
+resb 2
 net_mac:            resb 8
 net_ip:             resd 1
 net_mask:           resd 1
@@ -354,7 +355,7 @@ net_fmt_buf:        resb 64
 http_json_key:      resb 64
 http_json_val:      resb 64
 net_arp_table:      resb 16 * 16
-net_tcp_conns:      resb 8 * 64
+net_tcp_conns:      resb 32 * 64
 net_arp_tx_buf:     resb 64
 net_dhcp_buf:       resb 512
 http_utf8_carry:    resb 512
@@ -379,6 +380,6 @@ net_rx_bufs:        resb 128 * 2048
 reserve_align 4096
 net_tx_bufs:        resb 32 * 2048
 reserve_align 4096
-net_tcp_rx_bufs:    resb 8 * 24576
+net_tcp_rx_bufs:    resb 32 * 24576
 reserve_align 4096
-net_tcp_tx_bufs:    resb 8 * 16384
+net_tcp_tx_bufs:    resb 32 * 16384

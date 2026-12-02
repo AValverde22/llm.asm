@@ -71,6 +71,7 @@ extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 %define ENV_NET_INFO        176
 %define ENV_NET_POLL_RX     184
 %define ENV_NET_ANNOUNCE    192
+%define ENV_NET_INIT        200
 
 ; HTTP generation request/stats struct offsets (matches net/http_openai.inc)
 %define HREQ_MSGS_PTR       0
@@ -217,6 +218,11 @@ bm_qwen35_entry:
     mov [rbx+HM_KV_MB],rax
     mov dword [rbx+HM_INFERRING],0
     mov dword [rbx+HM_THINK_ON],0
+
+    ; Bring up bare-metal NIC + DHCPv4 AFTER 20.5 GiB GPU weight upload so
+    ; the e1000 RX ring never overflows during boot!
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_NET_INIT]
 
     ; Launch full 1280x800 llm.asm split-pane TUI + live nvtop GPU HUD!
     mov rax,[bm_env_ptr]

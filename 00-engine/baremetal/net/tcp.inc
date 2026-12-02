@@ -8,7 +8,7 @@
 ; ============================================================================
 
 %define TCP_LISTEN_PORT     8080
-%define TCP_MAX_CONNS       8
+%define TCP_MAX_CONNS       32
 %define TCP_TCB_SIZE        64
 %define TCP_RX_BUF_CAP      24576       ; 24 KiB per connection (fits multi-turn JSON)
 %define TCP_TX_BUF_CAP      16384       ; 16 KiB sliding TX retransmit window
@@ -239,28 +239,135 @@ tcp_find_conn:
     ret
 
 ; ----------------------------------------------------------------------------
-; tcp_alloc_conn() -> rax = free TCB slot (or evicts oldest closing slot), or 0
+; tcp_alloc_conn() -> rax = free TCB slot (smart 4-tier eviction), or 0
+;   Tier 1: TCP_CLOSED slot
+;   Tier 2: Oldest closing slot (CLOSE_WAIT / FIN_WAIT_1 / FIN_WAIT_2 / LAST_ACK)
+;   Tier 3: Oldest empty idle ESTABLISHED slot (RX_LEN==0 && TX_UNACKED==0,
+;           e.g. browser speculative preconnect) -> polite RST & reuse!
+;   Tier 4: Oldest stale SYN_RCVD slot (>= 2s old)
 ; ----------------------------------------------------------------------------
 tcp_alloc_conn:
+    push rbx
+    push r12
+    push r13
+    push r14
+
+    ; Tier 1: any CLOSED slot
     lea rax,[net_tcp_conns]
     mov ecx,TCP_MAX_CONNS
 .lp1:
     cmp byte [rax+TCB_STATE],TCP_CLOSED
-    je .hit
+    je .ret_ok
     add rax,TCP_TCB_SIZE
     dec ecx
     jnz .lp1
-    ; No CLOSED slot: evict any FIN_WAIT / LAST_ACK / CLOSE_WAIT slot
-    lea rax,[net_tcp_conns]
+
+    call net_now_ms
+    mov r12d,eax                        ; now_ms
+
+    ; Tier 2: oldest closing slot (>= TCP_CLOSE_WAIT)
+    lea rbx,[net_tcp_conns]
     mov ecx,TCP_MAX_CONNS
+    xor r13,r13                         ; best ptr
+    xor r14d,r14d                       ; best age
 .lp2:
-    cmp byte [rax+TCB_STATE],TCP_CLOSE_WAIT
-    jae .hit
-    add rax,TCP_TCB_SIZE
+    cmp byte [rbx+TCB_STATE],TCP_CLOSE_WAIT
+    jb .nxt2
+    mov eax,r12d
+    sub eax,[rbx+TCB_LAST_MS]
+    test r13,r13
+    jz .take2
+    cmp eax,r14d
+    jbe .nxt2
+.take2:
+    mov r13,rbx
+    mov r14d,eax
+.nxt2:
+    add rbx,TCP_TCB_SIZE
     dec ecx
     jnz .lp2
+    test r13,r13
+    jz .tier3
+    mov rdi,r13
+    call tcp_close_slot
+    mov rax,r13
+    jmp .ret_ok
+
+.tier3:
+    ; Tier 3: oldest empty idle ESTABLISHED slot (browser speculative preconnects!)
+    lea rbx,[net_tcp_conns]
+    mov ecx,TCP_MAX_CONNS
+    xor r13,r13
+    xor r14d,r14d
+.lp3:
+    cmp byte [rbx+TCB_STATE],TCP_ESTABLISHED
+    jne .nxt3
+    cmp dword [rbx+TCB_RX_LEN],0
+    jne .nxt3
+    cmp dword [rbx+TCB_TX_UNACKED],0
+    jne .nxt3
+    mov eax,r12d
+    sub eax,[rbx+TCB_LAST_MS]
+    test r13,r13
+    jz .take3
+    cmp eax,r14d
+    jbe .nxt3
+.take3:
+    mov r13,rbx
+    mov r14d,eax
+.nxt3:
+    add rbx,TCP_TCB_SIZE
+    dec ecx
+    jnz .lp3
+    test r13,r13
+    jz .tier4
+    mov rdi,r13
+    mov esi,TCP_RST
+    mov edx,[r13+TCB_SND_NXT]
+    call tcp_send_ctrl
+    mov rdi,r13
+    call tcp_close_slot
+    mov rax,r13
+    jmp .ret_ok
+
+.tier4:
+    ; Tier 4: oldest stale SYN_RCVD (>= 2000ms)
+    lea rbx,[net_tcp_conns]
+    mov ecx,TCP_MAX_CONNS
+    xor r13,r13
+    xor r14d,r14d
+.lp4:
+    cmp byte [rbx+TCB_STATE],TCP_SYN_RCVD
+    jne .nxt4
+    mov eax,r12d
+    sub eax,[rbx+TCB_LAST_MS]
+    cmp eax,2000
+    jb .nxt4
+    test r13,r13
+    jz .take4
+    cmp eax,r14d
+    jbe .nxt4
+.take4:
+    mov r13,rbx
+    mov r14d,eax
+.nxt4:
+    add rbx,TCP_TCB_SIZE
+    dec ecx
+    jnz .lp4
+    test r13,r13
+    jz .none
+    mov rdi,r13
+    call tcp_close_slot
+    mov rax,r13
+    jmp .ret_ok
+
+.none:
     xor eax,eax
-.hit:
+.ret_ok:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -735,7 +842,11 @@ tcp_send:
     mov rdi,rbx
     call tcp_retransmit_head
 .pause_w:
+    mov ecx,200
+.pw_lp:
     pause
+    dec ecx
+    jnz .pw_lp
     jmp .lp
 
 .drain_ack:
@@ -784,12 +895,16 @@ tcp_flush_and_close:
     jb .spin_a
     mov [rbx+TCB_RTX_MS],eax
     inc dword [rbx+TCB_RTX_CNT]
-    cmp dword [rbx+TCB_RTX_CNT],14
+    cmp dword [rbx+TCB_RTX_CNT],6
     ja .force_close
     mov rdi,rbx
     call tcp_retransmit_head
 .spin_a:
+    mov ecx,200
+.sa_lp:
     pause
+    dec ecx
+    jnz .sa_lp
     jmp .wait_ack
 
 .send_fin:
@@ -879,8 +994,18 @@ net_tcp_tick:
     jae .evict
     jmp .nxt
 .chk_idle:
-    cmp ecx,30000                       ; 30s idle slot eviction
+    ; Evict empty idle ESTABLISHED sockets (browser speculative preconnects) after 10s
+    cmp dword [rbx+TCB_RX_LEN],0
+    jne .chk_idle30
+    cmp dword [rbx+TCB_TX_UNACKED],0
+    jne .chk_idle30
+    cmp ecx,10000                       ; 10s empty preconnect eviction
     jb .nxt
+    jmp .rst_evict
+.chk_idle30:
+    cmp ecx,30000                       ; 30s active idle slot eviction
+    jb .nxt
+.rst_evict:
     ; Polite RST before freeing stale slot
     mov rdi,rbx
     mov esi,TCP_RST

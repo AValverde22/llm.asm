@@ -127,7 +127,12 @@ net_dhcp_send_msg:
     mov byte [rbx+3],0                  ; hops = 0
     mov eax,[dhcp_xid]
     mov [rbx+4],eax                     ; xid
-    mov word [rbx+10],0x0080            ; flags = 0x8000 BE (BROADCAST -> wire 80 00)
+    xor eax,eax
+    cmp byte [dhcp_bcast],0
+    je .fl_ok
+    mov ax,0x0080                       ; flags = 0x8000 BE (BROADCAST -> wire 80 00)
+.fl_ok:
+    mov [rbx+10],ax
 
     ; chaddr[0..5] = our MAC
     mov eax,[net_mac+0]
@@ -172,6 +177,14 @@ net_dhcp_send_msg:
     mov [rdi+3],eax
     mov ax,[net_mac+4]
     mov [rdi+7],ax
+    add rdi,9
+
+    ; Option 12: Hostname ("llm-asm")
+    mov byte [rdi+0],12
+    mov byte [rdi+1],7
+    mov dword [rdi+2],'llm-'
+    mov word [rdi+6],'as'
+    mov byte [rdi+8],'m'
     add rdi,9
 
     ; Option 55: Parameter Request List (1=Subnet, 3=Router, 6=DNS)
@@ -360,6 +373,7 @@ net_dhcp_acquire:
     mov dword [dhcp_offered_mask],NET_STATIC_MASK
     mov dword [dhcp_offered_gw],0
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
+    mov byte [dhcp_bcast],0             ; start with standard unicast (0x0000), toggle on retry
     mov byte [net_dhcp_ok],0
     mov dword [net_ip],0
 
@@ -379,24 +393,26 @@ net_dhcp_acquire:
     call net_now_ms
     mov rbx,rax
     sub rbx,r12
-    cmp rbx,3600                        ; 3.6s total timeout
+    cmp rbx,9000                        ; 9.0s total timeout (allows dnsmasq 1-3s ping-check!)
     jae .timeout
 
     mov rbx,rax
     sub rbx,r13
     cmp byte [dhcp_state],DHCP_STATE_REQUEST
     je .chk_req_retry
-    cmp rbx,1000                        ; retry DISCOVER every 1.0s
+    cmp rbx,1800                        ; retry DISCOVER every 1.8s (alternating unicast/bcast)
     jb .spin
     mov r13,rax
+    xor byte [dhcp_bcast],1
     mov edi,1
     call net_dhcp_send_msg
     jmp .spin
 
 .chk_req_retry:
-    cmp rbx,600                         ; retry REQUEST every 0.6s
+    cmp rbx,900                         ; retry REQUEST every 0.9s
     jb .spin
     mov r13,rax
+    xor byte [dhcp_bcast],1
     mov edi,3
     call net_dhcp_send_msg
 
