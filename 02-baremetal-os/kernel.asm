@@ -1044,7 +1044,9 @@ run_inference:
 .turn_noted:
 
     ; Paged KV-cache: give back blocks past the retained history (after a
-    ; reset), then map blocks for the whole prompt before prefilling.
+    ; reset), then map blocks for the whole prompt before prefilling. Mapping
+    ; all of [0, chat_pos + n_prompt) up front means a batched prefill chunk
+    ; (K/V written for many positions at once) never reaches an unmapped block.
     mov     rdi, [rel g_chat_pos]
     call    kv_trim
     mov     rdi, [rel g_chat_pos]

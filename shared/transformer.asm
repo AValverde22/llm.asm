@@ -1461,6 +1461,8 @@ model_free:
 
 ; int64 kv_reserve(uint64 n_tokens) -> 0 on success, -1 if the pool is empty.
 ; Maps blocks into g_ctx's table until positions [0, n_tokens) are backed.
+; Callers must cover every position a forward pass will write before it runs
+; (for a batched prefill: the whole chunk, not just its first token).
 ; n_tokens is clamped to max_seq. On failure, blocks mapped so far are kept.
 kv_reserve:
     push    rbx
