@@ -285,5 +285,20 @@
 %define Q4C_ALL             15
 %define CTX_Q4_EMBED        388         ; uint32: 1 = tied embedding / LM head is Q4_0
 %define CTX_Q4_TYPE         392         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
-%define CTX_SIZE            400         ; last; #80 appends at 400+
+; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each)
+%define CTX_BB_X            400         ; [B][dim]           residual stream
+%define CTX_BB_XB           408         ; [B][dim]           normed input / matmul out
+%define CTX_BB_QKV          416         ; [B][q+2kv]         fused Q|K|V
+%define CTX_BB_ATT          424         ; [B][q_dim]         attention output
+%define CTX_BB_GU           432         ; [B][2*hidden]      fused gate|up
+%define CTX_BB_COS          440         ; [B][head_dim/2]    RoPE cos per position
+%define CTX_BB_SIN          448         ; [B][head_dim/2]    RoPE sin per position
+%define CTX_SIZE            456
 %endif
+
+; --- Batched prefill ---
+%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
+; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
+%define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
+%define Q8B_XS_STRIDE       ((PREFILL_MAX_K / 32) * 4 + 64)
