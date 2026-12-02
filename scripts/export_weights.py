@@ -569,6 +569,28 @@ def read_config(model_dir: str) -> dict:
     return c
 
 
+def qwen3_projection_shapes(c: dict):
+    """Return the seven Qwen3 dense projection tensors in on-disk/kernel order.
+
+    Each entry is (checkpoint suffix, expected [rows, columns], Q4 mask bit,
+    imatrix group). Keeping this geometry in one function lets compact tests
+    cover large models such as Qwen3-8B without fabricating multi-gigabyte
+    safetensors checkpoints.
+    """
+    dim, hidden_dim = c["dim"], c["hidden_dim"]
+    q_dim = c["n_heads"] * c["head_dim"]
+    kv_dim = c["n_kv_heads"] * c["head_dim"]
+    return (
+        ("self_attn.q_proj.weight", (q_dim, dim), 0, "qkv"),
+        ("self_attn.k_proj.weight", (kv_dim, dim), 1, "qkv"),
+        ("self_attn.v_proj.weight", (kv_dim, dim), 2, "qkv"),
+        ("self_attn.o_proj.weight", (dim, q_dim), 3, "o"),
+        ("mlp.gate_proj.weight", (hidden_dim, dim), 4, "gate_up"),
+        ("mlp.up_proj.weight", (hidden_dim, dim), 5, "gate_up"),
+        ("mlp.down_proj.weight", (dim, hidden_dim), 6, "down"),
+    )
+
+
 def write_q8_matrix(out, ck: Checkpoint, name: str, expected_shape, scale_dtype: str, tied_check=None):
     """Quantize a [M, K] tensor to per-row split Q8_0 and write it, a block of
     rows at a time. Rows are independent, so the bytes equal quantizing the
@@ -900,15 +922,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         off_layers = pad64(out)
         layer_stride = 0
         # imatrix keys are grouped: qkv (shared by q/k/v), o, gate_up (gate/up), down
-        proj_bits = [
-            ("self_attn.q_proj.weight", lambda: (n_heads * head_dim, dim), 0, "qkv"),
-            ("self_attn.k_proj.weight", lambda: (n_kv_heads * head_dim, dim), 1, "qkv"),
-            ("self_attn.v_proj.weight", lambda: (n_kv_heads * head_dim, dim), 2, "qkv"),
-            ("self_attn.o_proj.weight", lambda: (dim, n_heads * head_dim), 3, "o"),
-            ("mlp.gate_proj.weight", lambda: (hidden_dim, dim), 4, "gate_up"),
-            ("mlp.up_proj.weight", lambda: (hidden_dim, dim), 5, "gate_up"),
-            ("mlp.down_proj.weight", lambda: (dim, hidden_dim), 6, "down"),
-        ]
+        proj_bits = qwen3_projection_shapes(c)
         for l in range(n_layers):
             layer_start = pad64(out)
             prefix = f"model.layers.{l}"
@@ -918,13 +932,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             write_f32_vector(out, ck, f"{prefix}.self_attn.k_norm.weight", head_dim)
             write_f32_vector(out, ck, f"{prefix}.post_attention_layernorm.weight", dim)
 
-            for i, (suffix, shape_fn, bit, grp) in enumerate(proj_bits):
+            for i, (suffix, expected_shape, bit, grp) in enumerate(proj_bits):
                 before = out.tell()
                 pad64(out)
                 # q|k|v and gate|up are fused matmuls: no padding allowed between the pair
                 if i in (1, 2, 5) and out.tell() != before:
                     raise ExportError(f"{prefix}.{suffix}: padding would break the fused matmul")
-                write_proj(out, f"{prefix}.{suffix}", shape_fn(), bool(q4_mask >> bit & 1), f"{l}.{grp}")
+                write_proj(out, f"{prefix}.{suffix}", expected_shape, bool(q4_mask >> bit & 1), f"{l}.{grp}")
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start
