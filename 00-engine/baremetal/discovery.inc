@@ -210,11 +210,19 @@ scan_pci:
     mov [rdi+4],eax
     call gpu_match_pci_id
     test rax,rax
-    jz .record
+    jz .chk_nic
     inc dword [ga102_count]
     cmp qword [gpu_ecam],0
-    jne .record
+    jne .chk_nic
     mov [gpu_ecam],rsi
+.chk_nic:
+    mov eax,[rdi+4]
+    call net_match_pci_id
+    test rax,rax
+    jz .record
+    cmp qword [net_ecam],0
+    jne .record
+    mov [net_ecam],rsi
 .record:
     mov ax,[r13+8]
     mov [rdi+2],ax

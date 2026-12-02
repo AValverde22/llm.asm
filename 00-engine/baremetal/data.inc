@@ -61,7 +61,7 @@ pass_msg: db `R610 / GMMUv2 / Radix3 selftest PASS\r\n`,0
 fail_test: db `selftest FAIL\r\n`,0
 console_ready: db `COM1 RX/TX and GOP console online\r\n`,0
 prompt: db `m0> `,0
-help_msg: db `help memmap pci acpi pat payload selftest gpu reboot shutdown\r\n`,0
+help_msg: db `help memmap pci acpi pat payload selftest gpu net reboot shutdown\r\n`,0
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
@@ -277,6 +277,9 @@ k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
 %include "../kernels/sm86/dense/sass_sm86.inc"
 %include "drivers/nvidia_ga10x/pci_ids.inc"
+%include "drivers/net_e1000/pci_ids.inc"
+%include "net/net_data.inc"
+%include "net/web_ui.inc"
 align 256, db 0
 m2_sass_hello:
     S_S2R           R0, SR_TID_X, CTRL_WR(0, 1)
@@ -355,7 +358,7 @@ k_hud_64k:     db `| 64K NATIVE`,0
 k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
 k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
 k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal RTX 3090 Inference OS`,0
-k_tui_foot_r:  db `/clear  /think  /stats  /help  /reboot  /shutdown`,0
+k_tui_foot_r:  db `/clear /think /stats /net /help /reboot /shutdown`,0
 align 256, db 0
 q35_engine_bin:
     incbin "qwen35/build/qwen35_bm.bin"

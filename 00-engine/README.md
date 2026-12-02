@@ -19,7 +19,7 @@ Built strictly with `nasm` + `ld -static -nostdlib` — no C/C++, no `libc`, no 
 
 Modern LLM inference stacks pull in gigabytes of Python, PyTorch, CUDA runtime, `libc`, and an entire Linux kernel just to stream tokens off a GPU. `llm.asm` strips the stack down to the bare silicon:
 
-- **Zero-Linux Bootable UEFI OS (`484 KB` `BOOTX64.EFI`):** Cold-boots an NVIDIA Ampere GPU straight from UEFI (`ExitBootServices` → private GDT/IDT/CR3 → VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 GSP-RM → Ampere GMMU v2 → `0xC7C0` Compute + `0xC7B5` DMA channels), streams `>4 GiB` GGUF weights via `EFI_BLOCK_IO_PROTOCOL`, and launches a split-pane `1280x800` TUI + live `nvtop`-style GPU HUD.
+- **Zero-Linux Bootable UEFI OS (`508 KB` `BOOTX64.EFI`):** Cold-boots an NVIDIA Ampere GPU straight from UEFI (`ExitBootServices` → private GDT/IDT/CR3 → VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 GSP-RM → Ampere GMMU v2 → `0xC7C0` Compute + `0xC7B5` DMA channels), streams `>4 GiB` GGUF weights via `EFI_BLOCK_IO_PROTOCOL`, launches a split-pane `1280x800` TUI + live `nvtop`-style GPU HUD, and serves a **pure-NASM bare-metal LAN OpenAI HTTP/1.1 SSE API + embedded dark-mode Web Chat UI** over Intel `e1000` (ARP, IPv4, ICMP, UDP/DHCPv4, TCPv4, HTTP/SSE on port `8080`).
 - **Faster Than `llama.cpp` CUDA on RTX 3090:** Every GEMM, GEMV, IMMA/HMMA Tensor Core tile, DP4A quantized dot-product, Gated DeltaNet recurrence, and MoE router kernel is hand-assembled directly to 128-bit SM86 SASS machine code with verified scoreboard barriers (`0` hazards across 141 kernels / 29,958 instructions).
 - **Also Runs Directly on Linux (Zero `libcuda.so`, Zero `libc`):** Single static binaries talking straight to `/dev/nvidia*` NVRM ioctls with an OpenAI-compatible `epoll` HTTP/1.1 + SSE server and unified `llm-asm` CLI.
 - **Modular Hardware Target Architecture:** Clean separation between `baremetal/hal/gpu_ops.inc`, `baremetal/drivers/<vendor_arch>/`, `kernels/<isa>/`, and `targets/<target>.mk` so new GPUs (RTX 4090 SM89, RTX 5090 SM120, AMD RDNA3, Intel Arc) plug in without touching the boot loader, GGUF engine, or TUI/HUD.
@@ -62,7 +62,12 @@ make iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-
 ```
 
 In-OS commands inside the `llm.asm` TUI (works simultaneously via PS/2 keyboard / noVNC and COM1 serial):  
-`/clear` (reset KV + DeltaNet) · `/think` (toggle thinking mode) · `/stats` · `/help` · `/shell` · `/reboot` · `/shutdown`
+`/clear` (reset KV + DeltaNet) · `/think` (toggle thinking mode) · `/stats` · `/net` (NIC/IP/packet stats) · `/help` · `/shell` · `/reboot` · `/shutdown`
+
+When booted with an Intel `e1000`/`e1000e` NIC (`8086:100E`, `10D3`, `100F`, `1004`), `llm.asm` automatically runs DHCPv4 (falling back to static `192.168.1.250/24`) and exposes port `8080` directly from Ring 0:
+- `GET /` — embedded dark-mode Web Chat UI with live `/health` RTX 3090 telemetry and SSE token streaming
+- `GET /health` — live GPU temperature, P-state, VRAM, context, tok/s, and NIC packet counters
+- `GET /v1/models` & `POST /v1/chat/completions` (`stream: true` SSE and `stream: false` JSON, full CORS)
 
 ### Option 2: Build & Run Static Linux Binaries (Zero `libc`, Zero `libcuda.so`)
 
@@ -98,10 +103,20 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── nvidia-ad10x.mk         # Contributor scaffold: NVIDIA Ada Lovelace SM89 (RTX 4070–4090, L40S)
 │   └── template.mk             # Blank manifest template for Blackwell / AMD RDNA3 / Intel Arc
 ├── baremetal/                  # Zero-Linux UEFI Bootable Inference OS (llm.asm)
-│   ├── hal/gpu_ops.inc         # Stable 8-function bare-metal GPU driver HAL contract
+│   ├── hal/
+│   │   ├── gpu_ops.inc         # Stable 8-function bare-metal GPU driver HAL contract
+│   │   └── net_ops.inc         # Stable PIC-safe bare-metal NIC driver HAL contract
 │   ├── drivers/
 │   │   ├── nvidia_ga10x/       # Ampere GA10x driver (PCI SKU table, FWSEC, R610 GSP, GMMU v2, C7C0/C7B5)
+│   │   ├── net_e1000/          # Intel e1000/e1000e bare-metal polling NIC driver (64-bit DMA rings)
 │   │   └── template/           # Ready-to-fill contributor skeleton for new GPU families
+│   ├── net/                    # Pure NASM TCP/IPv4 + OpenAI HTTP/1.1 SSE + Embedded Web Chat stack
+│   │   ├── eth_arp.inc         # Ethernet II, ARP responder/cache, calibrated RDTSC clock & poller
+│   │   ├── ipv4_icmp.inc       # IPv4 validation, RFC 1071 checksums, ICMP Echo responder (ping)
+│   │   ├── udp_dhcp.inc        # UDP + DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK + static fallback)
+│   │   ├── tcp.inc             # 8-slot TCPv4 server (:8080), 24K RX reassembly, 16K sliding-window TX
+│   │   ├── http_openai.inc     # HTTP/1.1, CORS, /health, /v1/models, /v1/chat/completions (SSE & JSON)
+│   │   └── web_ui.inc          # Self-contained dark-mode llm.asm Web Chat UI served from Ring 0
 │   ├── ui/tui_hud.inc          # 1280x800 split-pane TUI + live nvtop GPU HUD (vendor-agnostic)
 │   ├── qwen35/                 # Bare-metal Qwen3.5 host, auto-VRAM context sizer & >4GB ISO packer
 │   ├── boot-legacy/            # Legacy Linux PID-1 boot-iso & early boot-studio UI prototype

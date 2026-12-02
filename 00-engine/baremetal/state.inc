@@ -63,7 +63,7 @@ cmdline: resb 64
 reserve_align 16
 resb 16384
 exception_top:
-resb 32768
+resb 65536
 stack_top:
 reserve_align 4096
 guest_workspace: resb 32*4096
@@ -277,7 +277,7 @@ bm_sys_cur:     resq 1
 bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
-q35_env:        resq 20
+q35_env:        resq 32
 ; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
 vp_x0:          resd 1
 vp_x1:          resd 1
@@ -302,3 +302,83 @@ reserve_align 64
 q35_hud_metrics: resb 128
 reserve_align 4096
 q35_sb_buf:     resb 4096
+; --- Bare-Metal Network Stack (HAL + e1000 + ARP/IPv4/ICMP/DHCP/TCP/HTTP) ---
+reserve_align 64
+net_ops_table:      resq 6
+net_ecam:           resq 1
+net_bar0:           resq 1
+net_name_ptr:       resq 1
+net_pci_id:         resd 1
+net_rx_cur:         resd 1
+net_tx_cur:         resd 1
+net_rx_cur_len:     resd 1
+net_nic_ready:      resb 1
+net_up:             resb 1
+net_dhcp_ok:        resb 1
+net_in_infer:       resb 1
+dhcp_state:         resb 1
+resb 3
+net_mac:            resb 8
+net_ip:             resd 1
+net_mask:           resd 1
+net_gw:             resd 1
+net_pm_last:        resd 1
+net_ip_id:          resw 1
+resw 1
+dhcp_xid:           resd 1
+dhcp_offered_ip:    resd 1
+dhcp_server_ip:     resd 1
+dhcp_offered_mask:  resd 1
+dhcp_offered_gw:    resd 1
+resd 1
+net_pm_ticks:       resq 1
+net_tsc_base:       resq 1
+net_tsc_per_ms:     resq 1
+hud_idle_skip:      resd 1
+resd 1
+net_rx_pkts:        resq 1
+net_tx_pkts:        resq 1
+http_req_count:     resq 1
+http_gen_fn:        resq 1
+http_req_max_tokens: resq 1
+http_req_msg_count: resq 1
+http_msg_text_cur:  resq 1
+http_req_stream:    resb 1
+resb 3
+http_utf8_len:      resd 1
+http_gen_len:       resd 1
+resd 1
+http_gen_req:       resq 8
+http_gen_stats:     resq 4
+net_fmt_buf:        resb 64
+http_json_key:      resb 64
+http_json_val:      resb 64
+net_arp_table:      resb 16 * 16
+net_tcp_conns:      resb 8 * 64
+net_arp_tx_buf:     resb 64
+net_dhcp_buf:       resb 512
+http_utf8_carry:    resb 512
+http_hdr_buf:       resb 1024
+http_sse_buf:       resb 2048
+net_rx_frame_buf:   resb 2048
+net_tx_frame_buf:   resb 2048
+net_ip_tx_buf:      resb 2048
+net_udp_tx_buf:     resb 2048
+net_icmp_buf:       resb 2048
+net_tcp_seg_buf:    resb 2048
+http_msgs:          resb 64 * 24
+http_msg_text_buf:  resb 16384
+http_gen_buf:       resb 32768
+http_resp_buf:      resb 65536
+reserve_align 4096
+net_rx_ring:        resb 128 * 16
+reserve_align 4096
+net_tx_ring:        resb 32 * 16
+reserve_align 4096
+net_rx_bufs:        resb 128 * 2048
+reserve_align 4096
+net_tx_bufs:        resb 32 * 2048
+reserve_align 4096
+net_tcp_rx_bufs:    resb 8 * 24576
+reserve_align 4096
+net_tcp_tx_bufs:    resb 8 * 16384

@@ -344,6 +344,16 @@ build_tables:
     mov r8d,4096
     mov r9d,UC_BITS
     call map_pages
+    ; Also ensure NIC ECAM page is mapped UC even if NIC sits on bus >= 16
+    mov rdi,[net_ecam]
+    test rdi,rdi
+    jz .no_net_ecam
+    and rdi,-4096
+    mov rsi,rdi
+    mov r8d,1
+    mov r9d,UC_BITS
+    call map_pages
+.no_net_ecam:
     mov rdi,[fb]
     mov r8,[fb_size]
     add r8,rdi

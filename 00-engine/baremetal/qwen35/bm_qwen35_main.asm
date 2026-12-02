@@ -66,6 +66,22 @@ extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 %define ENV_HUD_REFRESH     136
 %define ENV_HUD_METRICS     144
 %define ENV_VRAM_FREE       152
+%define ENV_NET_POLL        160
+%define ENV_NET_REGISTER    168
+%define ENV_NET_INFO        176
+%define ENV_NET_POLL_RX     184
+%define ENV_NET_ANNOUNCE    192
+
+; HTTP generation request/stats struct offsets (matches net/http_openai.inc)
+%define HREQ_MSGS_PTR       0
+%define HREQ_MSG_COUNT      8
+%define HREQ_MAX_TOKENS     16
+%define HREQ_STREAM_CB      24
+%define HREQ_CB_CTX         32
+%define HSTAT_PROMPT_TOKS   0
+%define HSTAT_COMP_TOKS     8
+%define HSTAT_TPS10         16
+%define HSTAT_FINISH        24
 
 ; Shared HUD metrics struct offsets (matches gpu/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -206,6 +222,13 @@ bm_qwen35_entry:
     mov rax,[bm_env_ptr]
     call [rax+ENV_TUI_INIT]
 
+    ; Register bare-metal OpenAI HTTP/SSE inference callback & refresh LAN ARP!
+    mov rax,[bm_env_ptr]
+    lea rdi,[bm_http_generate]
+    call [rax+ENV_NET_REGISTER]
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_NET_ANNOUNCE]
+
     mov edi,0x004ade80
     call bm_set_fg
     lea rdi,[k_banner_08b]
@@ -299,7 +322,7 @@ bm_qwen35_entry:
     lea rsi,[k_cmd_stats]
     call str_eq
     test eax,eax
-    jz .chk_help
+    jz .chk_net
     mov edi,0x00f59e0b
     call bm_set_fg
     lea rdi,[k_st_pos]
@@ -322,6 +345,20 @@ bm_qwen35_entry:
     call sys_write_str
     lea rdi,[newline]
     call sys_write_str
+    jmp .chat_lp
+
+.chk_net:
+    lea rdi,[bm_input_buf]
+    lea rsi,[k_cmd_net]
+    call str_eq
+    test eax,eax
+    jz .chk_help
+    mov edi,0x0022d3ee
+    call bm_set_fg
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_NET_INFO]
+    mov edi,0x00e6edf3
+    call bm_set_fg
     jmp .chat_lp
 
 .chk_help:
@@ -504,6 +541,9 @@ bm_run_turn:
     mov edi,r13d
     call write_token
     inc qword [rsp+24]
+    ; Keep bare-metal LAN ARP/ICMP alive during interactive generation
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_NET_POLL_RX]
 
     ; Accumulate 24-bit ACPI PM timer ticks safely
     mov rax,[bm_env_ptr]
@@ -660,12 +700,297 @@ bm_prefill_ids:
     mov [bm_chunk_sz],rdx
     mov rsi,[bm_chunk_in]
     call forward
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_NET_POLL_RX]
     mov rax,[bm_chunk_sz]
     sub [bm_chunk_rem],rax
     shl rax,2
     add [bm_chunk_in],rax
     jmp .lp
 .done:
+    ret
+
+; ============================================================================
+; bm_http_generate(rdi=req_ptr, rsi=out_stats_ptr) -> eax = 1 ok
+; Stateless OpenAI ChatML inference entry point called by net/http_openai.inc!
+; Resets KV/DeltaNet cleanly, formats full messages[] array, streams every
+; token to req.stream_cb(rdi=bytes, esi=len, rdx=cb_ctx), updates live HUD!
+; ============================================================================
+bm_http_generate:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,80
+    ; Stack locals (survive encode_text / decode_token_piece clobbers!):
+    ;   [rsp+0]  = req_ptr
+    ;   [rsp+8]  = out_stats_ptr
+    ;   [rsp+16] = gen_ticks (u64)
+    ;   [rsp+24] = last_pm_tick (u32)
+    ;   [rsp+32] = comp_tokens (u64)
+    ;   [rsp+40] = finish_reason (0=stop, 1=length, 2=abort)
+    ;   [rsp+48] = msg_idx (u64)
+    ;   [rsp+56] = msg_count (u64)
+    ;   [rsp+64] = msgs_ptr (u64)
+    ;   [rsp+72] = tok_cursor (u64)
+
+    mov [rsp+0],rdi
+    mov [rsp+8],rsi
+    mov qword [rsp+16],0
+    mov qword [rsp+32],0
+    mov qword [rsp+40],0
+
+    ; Fresh KV + DeltaNet state for every stateless OpenAI HTTP request
+    call clear_state
+
+    mov rax,[rsp+0]
+    mov rcx,[rax+HREQ_MSGS_PTR]
+    mov rdx,[rax+HREQ_MSG_COUNT]
+    mov [rsp+64],rcx
+    mov [rsp+56],rdx
+    mov qword [rsp+48],0
+    lea rdi,[text_ids]
+    mov [rsp+72],rdi
+
+.enc_msg:
+    mov rax,[rsp+48]
+    cmp rax,[rsp+56]
+    jae .enc_asst
+
+    ; Compute pointer to msgs[i] (24 bytes each)
+    imul rcx,rax,24
+    add rcx,[rsp+64]
+    mov rdx,[rcx+0]                     ; role: 0=system, 1=user, 2=assistant
+    push qword [rcx+16]                 ; text_len
+    push qword [rcx+8]                  ; text_ptr
+
+    mov rdi,[rsp+72+16]
+    BM_PUSH_ID tok_start
+    cmp rdx,0
+    je .r_sys
+    cmp rdx,2
+    je .r_asst
+    BM_LITERAL user_role,5
+    jmp .r_txt
+.r_sys:
+    BM_LITERAL system_role,7
+    jmp .r_txt
+.r_asst:
+    BM_LITERAL assistant_role,10
+.r_txt:
+    pop rsi                             ; text_ptr
+    pop rdx                             ; text_len
+    test rdx,rdx
+    jz .r_end
+    call encode_text
+.r_end:
+    BM_PUSH_ID tok_end
+    BM_LITERAL lf,1
+    mov [rsp+72],rdi
+    inc qword [rsp+48]
+    jmp .enc_msg
+
+.enc_asst:
+    mov rdi,[rsp+72]
+    BM_PUSH_ID tok_start
+    BM_LITERAL assistant_role,10
+    BM_PUSH_ID tok_think
+    cmp byte [no_think],0
+    je .h_think
+    BM_LITERAL double_lf,2
+    BM_PUSH_ID tok_think_end
+    BM_LITERAL double_lf,2
+    jmp .h_toks_ready
+.h_think:
+    BM_LITERAL lf,1
+.h_toks_ready:
+    sub rdi,text_ids
+    shr rdi,2
+    ; Clamp prompt length safely below max_seq - 64
+    mov rax,[max_seq]
+    sub rax,64
+    cmp rdi,rax
+    jbe .p_ok
+    mov rdi,rax
+.p_ok:
+    mov [processed],rdi
+    xor r14d,r14d
+    test rdi,rdi
+    jz .h_fin_stats
+
+    ; Mark HUD state = PREFILL (1) & refresh live nvtop telemetry
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    mov dword [rcx+HM_INFERRING],1
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+
+    ; Prefill full ChatML prompt on RTX 3090 Tensor Cores
+    lea rsi,[text_ids]
+    mov rdx,[processed]
+    call bm_prefill_ids
+
+    ; Mark HUD state = DECODE (2)
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [rcx+HM_CTX_POS],rax
+    mov dword [rcx+HM_INFERRING],2
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+
+    ; Start ACPI PM timer right before first token!
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    test dx,dx
+    jz .h_no_t0
+    in eax,dx
+    mov [rsp+24],eax
+.h_no_t0:
+    call greedy_head
+    mov r13d,eax
+
+.h_gen_lp:
+    cmp r13d,[tok_end]
+    je .h_stop_eos
+
+    ; Decode token bytes -> rsi=bytes_ptr, rdx=len (note: clobbers rbx!)
+    mov edi,r13d
+    call decode_token_piece
+    ; Invoke HTTP callback: cb(rdi=bytes, esi=len, rdx=cb_ctx) -> eax=1/0
+    mov rdi,rsi
+    mov esi,edx
+    mov rax,[rsp+0]
+    mov rdx,[rax+HREQ_CB_CTX]
+    call [rax+HREQ_STREAM_CB]
+    inc qword [rsp+32]                  ; comp_tokens++
+    test eax,eax
+    jnz .h_cb_ok
+    mov qword [rsp+40],2                ; finish = abort (client disconnected)
+    jmp .h_gen_end
+
+.h_cb_ok:
+    ; Accumulate 24-bit ACPI PM timer ticks
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    test dx,dx
+    jz .h_no_t1
+    in eax,dx
+    mov ecx,eax
+    sub ecx,[rsp+24]
+    and ecx,0xffffff
+    add [rsp+16],rcx
+    mov [rsp+24],eax
+.h_no_t1:
+    ; Live HUD refresh every 12 tokens (re-anchoring PM timer!)
+    mov rax,[rsp+32]
+    xor edx,edx
+    mov ecx,12
+    div rcx
+    test edx,edx
+    jnz .h_no_hud
+    mov rbx,[bm_env_ptr]
+    mov r14,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [r14+HM_CTX_POS],rax
+    mov rcx,[rsp+16]
+    test rcx,rcx
+    jz .h_do_hud
+    mov rax,[rsp+32]
+    mov rdx,35795450
+    mul rdx
+    div rcx
+    mov [r14+HM_CUR_TPS10],rax
+    cmp rax,[r14+HM_PEAK_TPS10]
+    jbe .h_do_hud
+    mov [r14+HM_PEAK_TPS10],rax
+.h_do_hud:
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    test dx,dx
+    jz .h_no_hud
+    in eax,dx
+    mov [rsp+24],eax
+.h_no_hud:
+    mov rax,[rsp+0]
+    mov rcx,[rax+HREQ_MAX_TOKENS]
+    cmp [rsp+32],rcx
+    jae .h_stop_len
+    mov rax,[position]
+    inc rax
+    cmp rax,[max_seq]
+    jae .h_stop_len
+
+    mov edi,r13d
+    call decode_step_and_head
+    mov r13d,eax
+    jmp .h_gen_lp
+
+.h_stop_eos:
+    mov qword [rsp+40],0                ; finish = "stop"
+    jmp .h_gen_end
+
+.h_stop_len:
+    mov qword [rsp+40],1                ; finish = "length"
+    mov [bm_last_tok],r13d
+    lea rsi,[bm_last_tok]
+    mov edx,1
+    call forward
+
+.h_gen_end:
+    ; Compute final tenths of tok/s & update HUD metrics + sparklines!
+    xor r14d,r14d
+    mov rcx,[rsp+16]
+    test rcx,rcx
+    jz .h_upd_hud
+    mov rax,[rsp+32]
+    mov rdx,35795450
+    mul rdx
+    div rcx
+    mov r14,rax
+.h_upd_hud:
+    mov rbx,[bm_env_ptr]
+    mov r15,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [r15+HM_CTX_POS],rax
+    mov rax,[rsp+32]
+    add [r15+HM_TOTAL_GEN],rax
+    inc qword [r15+HM_TURNS]
+    mov dword [r15+HM_INFERRING],0
+    test r14,r14
+    jz .h_ref_fin
+    mov [r15+HM_CUR_TPS10],r14
+    cmp r14,[r15+HM_PEAK_TPS10]
+    jbe .h_ref_fin
+    mov [r15+HM_PEAK_TPS10],r14
+.h_ref_fin:
+    mov edi,3
+    call [rbx+ENV_HUD_REFRESH]
+
+.h_fin_stats:
+    mov rbx,[rsp+8]
+    test rbx,rbx
+    jz .h_ret
+    mov rax,[processed]
+    mov [rbx+HSTAT_PROMPT_TOKS],rax
+    mov rax,[rsp+32]
+    mov [rbx+HSTAT_COMP_TOKS],rax
+    mov [rbx+HSTAT_TPS10],r14
+    mov rax,[rsp+40]
+    mov [rbx+HSTAT_FINISH],rax
+.h_ret:
+    mov eax,1
+    add rsp,80
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
     ret
 
 ; ============================================================================
@@ -871,6 +1196,7 @@ parse_f32:
 ; ============================================================================
 section .rodata
 k_dummy_path: db 'QWEN35.GGUF',0
+system_role:  db 'system',10
 user_role:    db 'user',10
 assistant_role: db 'assistant',10
 lf:           db 10
@@ -896,6 +1222,7 @@ k_smoke_prompt: db 'Explain in two short sentences what a GPU is.',0
 k_cmd_clear:  db '/clear',0
 k_cmd_think:  db '/think',0
 k_cmd_stats:  db '/stats',0
+k_cmd_net:    db '/net',0
 k_cmd_help:   db '/help',0
 k_cmd_shell:  db '/shell',0
 k_cmd_reboot: db '/reboot',0
@@ -906,7 +1233,7 @@ k_st_pos:     db '[ctx=',0
 k_st_slash:   db '/',0
 k_st_layers:  db ' | layers=',0
 k_st_exp:     db ' | experts=',0
-k_ui_help:    db 'Commands: /clear (reset KV+DeltaNet)  /think  /stats  /shell  /reboot  /shutdown',10,0
+k_ui_help:    db 'Commands: /clear (reset KV+DeltaNet)  /think  /stats  /net  /shell  /reboot  /shutdown',10,0
 
 section .bss
 bm_env_ptr:   resq 1

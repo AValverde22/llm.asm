@@ -1126,21 +1126,21 @@ tui_draw_chrome:
     call fb_text1x
 
     mov edi,HUD_IN_X
-    mov esi,684
+    mov esi,682
     lea rdx,[k_hud_host]
     mov ecx,TUI_TEXT
     mov r8d,TUI_BG_PANEL
     call fb_text1x
 
     mov edi,HUD_IN_X
-    mov esi,720
+    mov esi,712
     lea rdx,[k_hud_kvarch]
     mov ecx,TUI_MUTED
     mov r8d,TUI_BG_PANEL
     call fb_text1x
 
     mov edi,HUD_IN_X
-    mov esi,738
+    mov esi,727
     lea rdx,[k_hud_io]
     mov ecx,TUI_MUTED
     mov r8d,TUI_BG_PANEL
@@ -1844,9 +1844,9 @@ tui_hud_refresh:
     mov r8d,TUI_BG_PANEL
     call fb_text1x
 
-    ; === G. Card 5 Dynamic: Ring-0 Live Uptime (HH:MM:SS) ===
+    ; === G. Card 5 Dynamic: Ring-0 Live Uptime (HH:MM:SS) & LAN Endpoint ===
     mov edi,HUD_IN_X
-    mov esi,702
+    mov esi,697
     lea rdx,[k_hud_uptm]
     mov ecx,TUI_MUTED
     mov r8d,TUI_BG_PANEL
@@ -1885,16 +1885,66 @@ tui_hud_refresh:
     mov cl,'0'
     call tui_fmt_u64
     mov edi,956
-    mov esi,702
+    mov esi,697
     lea rdx,[hud_str_buf]
     mov ecx,TUI_TEXT
     mov r8d,TUI_BG_PANEL
     call fb_text1x
 
     mov edi,1036
-    mov esi,702
+    mov esi,697
     lea rdx,[k_hud_64k]
     mov ecx,TUI_TEAL
+    mov r8d,TUI_BG_PANEL
+    call fb_text1x
+
+    ; Live Bare-Metal LAN Endpoint line (y=742): NET  : 192.168.1.xxx:8080 [e1000]
+    mov edi,HUD_IN_X
+    mov esi,742
+    mov edx,HUD_IN_W
+    mov ecx,10
+    mov r8d,TUI_BG_PANEL
+    call fb_rect
+
+    mov edi,HUD_IN_X
+    mov esi,742
+    lea rdx,[k_hud_net_lbl]
+    mov ecx,TUI_MUTED
+    mov r8d,TUI_BG_PANEL
+    call fb_text1x
+
+    cmp byte [net_up],0
+    je .net_off
+    lea rdi,[net_fmt_buf]
+    mov esi,[net_ip]
+    call net_fmt_ip
+    mov rdi,rax                         ; ptr to NUL after IP
+    lea r14,[net_fmt_buf+60]
+    lea rsi,[k_hud_net_p8080]
+    call http_buf_puts
+    mov rsi,[net_name_ptr]
+    test rsi,rsi
+    jnz .net_nm
+    lea rsi,[k_nic_82540em]
+.net_nm:
+    call http_buf_puts
+    lea rsi,[k_hud_net_rb]
+    call http_buf_puts
+    mov byte [rdi],0
+
+    mov edi,956
+    mov esi,742
+    lea rdx,[net_fmt_buf]
+    mov ecx,TUI_CYAN
+    mov r8d,TUI_BG_PANEL
+    call fb_text1x
+    jmp .ret
+
+.net_off:
+    mov edi,956
+    mov esi,742
+    lea rdx,[k_hud_net_off]
+    mov ecx,TUI_MUTED
     mov r8d,TUI_BG_PANEL
     call fb_text1x
 
@@ -1913,6 +1963,10 @@ tui_hud_refresh:
 tui_hud_idle_tick:
     cmp byte [tui_active],0
     je .ret
+    ; Only touch ACPI PM timer port every 32 idle ticks (~10 ms) to avoid VMEXIT storms
+    inc dword [hud_idle_skip]
+    test dword [hud_idle_skip],31
+    jnz .ret
     push rax
     push rcx
     push rdx

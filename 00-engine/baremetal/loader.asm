@@ -223,6 +223,7 @@ entry:
     call clear_screen
     mov byte [draw_enabled],1
     say console_ready
+    call net_stack_init
     call gpu_probe
     jmp shell
 fail:
@@ -472,6 +473,13 @@ crc32:
 %include "console.inc"
 %define GUEST 1
 %include "hal/gpu_ops.inc"
+%include "hal/net_ops.inc"
+%include "drivers/net_e1000/e1000.inc"
+%include "net/eth_arp.inc"
+%include "net/ipv4_icmp.inc"
+%include "net/udp_dhcp.inc"
+%include "net/tcp.inc"
+%include "net/http_openai.inc"
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
 %include "drivers/nvidia_ga10x/radix3.asm"
 %include "drivers/nvidia_ga10x/vbios_fwsec.asm"

@@ -505,10 +505,23 @@ read_key_dual:
     in al,0x60
     jmp .poll
 .idle:
+    ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) and space out COM1/PS2 port
+    ; reads by ~200 us so hypervisor I/O threads (QEMU tap/e1000) never starve!
+    mov ecx,16
+.idle_net:
+    push rcx
+    call net_poll
+    mov ecx,500
+.idle_p:
+    pause
+    dec ecx
+    jnz .idle_p
+    pop rcx
+    dec ecx
+    jnz .idle_net
 %ifdef QWEN35_ENGINE
     call tui_hud_idle_tick
 %endif
-    pause
     jmp .poll
 .done:
     pop rdx
@@ -796,7 +809,18 @@ shell:
     in al,dx
     test al,1
     jnz .ready
+    mov ecx,16
+.sh_net:
+    push rcx
+    call net_poll
+    mov ecx,500
+.sh_p:
     pause
+    dec ecx
+    jnz .sh_p
+    pop rcx
+    dec ecx
+    jnz .sh_net
     jmp .read
 .ready:
     mov dx,0x3f8
@@ -850,6 +874,7 @@ shell:
     command c_pat,report_pat
     command c_selftest,guest_test
     command c_gpu,gpu_probe
+    command c_net,net_print_status
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown

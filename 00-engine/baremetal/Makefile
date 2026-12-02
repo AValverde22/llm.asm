@@ -26,13 +26,15 @@ build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 	python3 $< "$(NVIDIA)" $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc hal/*.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) build/manifest.inc build/ga102_blobs.inc
+NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
+
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
 	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
 
-qwen35/build/qwen35_bm.bin:
+qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld
 	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc hal/*.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
 	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI

@@ -379,13 +379,24 @@ ga102_run_qwen35:
     mov rax,[m2_vram_limit]
     sub rax,[m2_vram_cur]
     mov [rbx+152],rax                   ; ENV_VRAM_FREE: exact usable GDDR6X bytes!
+    lea rax,[net_poll]
+    mov [rbx+160],rax                   ; ENV_NET_POLL
+    lea rax,[http_register_engine]
+    mov [rbx+168],rax                   ; ENV_NET_REGISTER
+    lea rax,[net_print_status]
+    mov [rbx+176],rax                   ; ENV_NET_INFO
+    lea rax,[net_poll_rx_only]
+    mov [rbx+184],rax                   ; ENV_NET_POLL_RX
+    lea rax,[net_arp_announce]
+    mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx
     mov eax,0x400000
     call rax
 
-    ; If user typed /shell, restore 1x console mode cleanly
+    ; Unregister HTTP inference callback & restore 1x console mode cleanly
+    mov qword [http_gen_fn],0
     mov byte [tui_active],0
     mov byte [font_scale],1
     mov dword [scroll_top],0
