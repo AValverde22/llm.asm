@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, -1.7B, -4B; BF16,
-F16 or F32 safetensors + tokenizer.json) into a compact, 64-byte aligned,
-directly mmap-able .asmbin file for asm-llm.
+Export a Qwen3 dense model (Qwen3-0.6B, -1.7B, -4B with tied embeddings;
+Qwen3-8B with an untied lm_head; BF16, F16 or F32 safetensors +
+tokenizer.json) into a compact, 64-byte aligned, directly mmap-able .asmbin
+file for asm-llm.
 
 Input: --model-dir with config.json, tokenizer.json and either one
 model.safetensors or shards model-0000N-of-0000M.safetensors (the
 model.safetensors.index.json next to them is used when present). Tensors are
 read and quantized a block of rows at a time, so peak RAM stays well under
-1 GB even for Qwen3-4B. Models the format cannot hold (untied lm_head, as in
-Qwen3-8B and larger; other architectures; shapes outside the engines' limits)
-are refused with an error and exit status 2. The output is written to a
-temporary file next to --out and renamed over it only after the whole export
-succeeded, so a failed export leaves an existing --out file as it was.
+1 GB even for Qwen3-4B. Models the format cannot hold (other architectures;
+shapes outside the engines' limits) are refused with an error and exit
+status 2. The output is written to a temporary file next to --out and renamed
+over it only after the whole export succeeded, so a failed export leaves an
+existing --out file as it was.
 
 Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127]):
   Each row of K elements (K multiple of 32) is stored as:
@@ -28,6 +29,9 @@ Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127
 
 Header (128 bytes): u32 dimensions, u64 section offsets, layer stride and file
 size, so files larger than 4 GiB (Qwen3-4B: ~4.28 GB) need no format change.
+Offset 112 holds the u64 offset of the untied lm_head (Q8_0 [vocab, dim],
+written after the final norm), or 0 when the LM head is tied to
+embed_tokens (FLAG_TIED_EMB). Offset 120 is reserved (Q4, .asmbin v4).
 
 Qwen3.5 (hybrid Gated DeltaNet + gated full attention, e.g. Qwen3.5-2B) is
 detected from config.json and written as v3 (needs the kernel built with
@@ -438,9 +442,6 @@ def read_config(model_dir: str) -> dict:
     if cfg.get("model_type", "qwen3") != "qwen3" or "Qwen3ForCausalLM" not in arch:
         refuse(f"not a Qwen3 dense text model (model_type={cfg.get('model_type')!r}, "
                f"architectures={arch}); only Qwen3ForCausalLM is supported")
-    if not bool(cfg.get("tie_word_embeddings", True)):
-        refuse("tie_word_embeddings is false (untied lm_head, e.g. Qwen3-8B and larger); "
-               ".asmbin stores one matrix for the embedding and the LM head, so this model is not supported")
     if cfg.get("hidden_act", "silu") != "silu":
         refuse(f"hidden_act {cfg.get('hidden_act')!r} is not silu")
     if cfg.get("attention_bias", False):
@@ -459,6 +460,7 @@ def read_config(model_dir: str) -> dict:
         vocab_size=int(cfg["vocab_size"]),
         rms_norm_eps=float(cfg["rms_norm_eps"]),
         rope_theta=float(cfg["rope_theta"]),
+        tied=bool(cfg.get("tie_word_embeddings", True)),
     )
     if c["n_heads"] <= 0:
         refuse(f"num_attention_heads is {c['n_heads']}")
@@ -518,7 +520,10 @@ def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16") -> int:
     for m, k in ((qd, dim), (kvd, dim), (kvd, dim), (dim, qd), (hid, dim), (hid, dim), (dim, hid)):
         layer = align64(layer) + m * rs(k)
     pos = align64(pos) + c["n_layers"] * align64(layer)
-    return align64(align64(pos) + 4 * dim)
+    pos = align64(align64(pos) + 4 * dim)
+    if not c["tied"]:
+        pos = align64(pos + c["vocab_size"] * rs(dim))   # untied lm_head
+    return pos
 
 
 @contextlib.contextmanager
@@ -550,9 +555,16 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     dim, hidden_dim, n_layers = c["dim"], c["hidden_dim"], c["n_layers"]
     n_heads, n_kv_heads, head_dim = c["n_heads"], c["n_kv_heads"], c["head_dim"]
     vocab_size = c["vocab_size"]
-    tie_emb = True  # read_config refuses untied models
+    tie_emb = c["tied"]
 
     ck = Checkpoint(model_dir)
+    if not tie_emb:
+        # Validate before the output file exists, so a refusal leaves nothing behind
+        if "lm_head.weight" not in ck:
+            raise ExportError("tie_word_embeddings is false but the checkpoint has no lm_head.weight")
+        if ck.shape("lm_head.weight") != (vocab_size, dim):
+            raise ExportError(f"lm_head.weight: got {ck.shape('lm_head.weight')}, "
+                              f"expected (vocab_size={vocab_size}, hidden_size={dim})")
     tok_path = os.path.join(model_dir, "tokenizer.json")
     print(f"Checkpoint: {len(ck.files)} file(s), {len(ck.tensors)} tensors; dim={dim} hidden={hidden_dim} "
           f"layers={n_layers} heads={n_heads}/{n_kv_heads} head_dim={head_dim} vocab={vocab_size}")
@@ -571,9 +583,9 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         out.write(tok_blob)
         del tok_blob
 
-        # 2. Embeddings (tied with lm_head)
+        # 2. Embeddings (also the LM head when tied)
         off_embed = pad64(out)
-        lm_head = "lm_head.weight" if "lm_head.weight" in ck else None
+        lm_head = "lm_head.weight" if tie_emb and "lm_head.weight" in ck else None
         print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
         max_diff = write_q8_matrix(out, ck, "model.embed_tokens.weight", (vocab_size, dim), scale_dtype,
                                    tied_check=lm_head)
@@ -623,6 +635,15 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         # 4. Final RMSNorm
         off_final_norm = pad64(out)
         write_f32_vector(out, ck, "model.norm.weight", dim)
+
+        # 5. Untied LM head (Qwen3-8B): Q8_0 [vocab, dim], same row layout as
+        #    the embedding. Tied models keep off_lm_head = 0, so their header
+        #    bytes are unchanged.
+        off_lm_head = 0
+        if not tie_emb:
+            off_lm_head = pad64(out)
+            print(f"Quantizing untied lm_head ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype})...")
+            write_q8_matrix(out, ck, "lm_head.weight", (vocab_size, dim), scale_dtype)
         file_size = pad64(out)
         assert file_size == expect, f"wrote {file_size} bytes, expected {expect}"
 
@@ -632,7 +653,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         eos_1 = 151645  # <|im_end|>
         eos_2 = 151643  # <|endoftext|>
         header = struct.pack(
-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+            "<4sIIIIIIIIIffIIIIQQQQQQQ8s",
             MAGIC,
             version,
             dim,
@@ -655,7 +676,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             layer_stride,
             off_final_norm,
             file_size,
-            b"\x00" * 16,
+            off_lm_head,      # 112: untied lm_head (0 = tied)
+            b"\x00" * 8,      # 120: reserved (Q4, v4)
         )
         assert len(header) == HEADER_SIZE
         out.seek(0)
@@ -670,6 +692,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     print(f"  off_embed    : {off_embed:,}")
     print(f"  off_layers   : {off_layers:,} (stride={layer_stride:,} x {n_layers})")
     print(f"  off_final_nrm: {off_final_norm:,}")
+    print(f"  off_lm_head  : {off_lm_head:,}" + ("" if off_lm_head else " (tied: logits use embed_tokens)"))
     print(f"  Elapsed      : {dt:.2f} s")
 
 
@@ -907,7 +930,7 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B; .asmbin v1/v2) or "
+        description="Export a Qwen3 dense model (Qwen3-0.6B, 1.7B, 4B tied; Qwen3-8B untied; .asmbin v1/v2) or "
                     "Qwen3.5-2B (.asmbin v3) from Hugging Face safetensors (one file or shards) to .asmbin Q8_0")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16",
                     help="Directory with config.json, tokenizer.json and model.safetensors or "

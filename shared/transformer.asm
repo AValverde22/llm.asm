@@ -357,6 +357,16 @@ model_init:
     add     rax, r15
     mov     [rbx + CTX_FINAL_NORM_PTR], rax
 
+    ; LM head: embed_tokens when tied, else the untied lm_head at header
+    ; off_lm_head (alignment and bounds already checked by model_check).
+    mov     rax, [rbx + CTX_EMB_PTR]
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_TIED_EMB
+    jnz     .lmh_set
+    mov     rax, [r15 + HDR_OFF_LM_HEAD]
+    add     rax, r15                    ; absolute 64-bit pointer
+.lmh_set:
+    mov     [rbx + CTX_LMHEAD_PTR], rax
+
 %ifdef QWEN35
     ; Count full-attention / DeltaNet layers (model_check accepted every type and the DeltaNet shape)
     mov     rcx, [rbx + CTX_N_LAYERS]
@@ -645,15 +655,27 @@ model_check:
     cmp     [rdi + HDR_FILE_SIZE], r14
     ja      .mc_ret
     mov     edx, [rdi + HDR_FLAGS]
-    ; Output projection: a file with off_lm_head set stores its own LM head,
-    ; which this engine cannot use; with off_lm_head 0 the embedding matrix is
-    ; the LM head and the tied flag must say so.
-    lea     rax, [rel me_untied]
-    cmp     qword [rdi + HDR_OFF_LM_HEAD], 0
-    jne     .mc_ret
-    lea     rax, [rel me_nohead]
+    ; Output projection. Tied: the embedding matrix is the LM head and
+    ; off_lm_head must be 0. Untied: off_lm_head locates a Q8_0 [vocab, dim]
+    ; lm_head with the embedding's row layout, 64-byte aligned and past the
+    ; header; its extent is checked with the other tensors below.
+    mov     rcx, [rdi + HDR_OFF_LM_HEAD]
     test    edx, HDR_FLAG_TIED_EMB
+    jz      .mc_untied
+    lea     rax, [rel me_tiedhead]
+    test    rcx, rcx
+    jnz     .mc_ret
+    jmp     .mc_head
+.mc_untied:
+    lea     rax, [rel me_nohead]
+    test    rcx, rcx
     jz      .mc_ret
+    lea     rax, [rel me_lmhead]
+    test    ecx, 63
+    jnz     .mc_ret
+    cmp     rcx, ASMBIN_HEADER_BYTES
+    jb      .mc_ret
+.mc_head:
     lea     rax, [rel me_qknorm]
     test    edx, HDR_FLAG_QK_NORM
     jz      .mc_ret
@@ -927,6 +949,11 @@ model_check:
     imul    rsi, r8                     ; vocab * row_stride(dim) < 2^32 * 2^15
     mov     rdx, [rdi + HDR_OFF_EMBED]
     call    .mc_in
+    mov     rdx, [rdi + HDR_OFF_LM_HEAD]   ; untied lm_head: same size as embed
+    test    rdx, rdx                    ; (rsi unchanged by .mc_in)
+    jz      .mc_no_lmh
+    call    .mc_in
+.mc_no_lmh:
     lea     rsi, [r9 * 4]
     mov     rdx, [rdi + HDR_OFF_FINAL_NORM]
     call    .mc_in
@@ -1654,7 +1681,7 @@ transformer_forward:
     cmp     qword [rsp + 8], 0
     je      .done
 
-    ; 4. Final RMSNorm + tied LM-head projection -> buf_logits
+    ; 4. Final RMSNorm + LM-head projection -> buf_logits
     mov     rdi, [rbx + CTX_BUF_X]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
@@ -1665,7 +1692,7 @@ transformer_forward:
     TAP_CALL -2
 %endif
 
-    mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
+    mov     rdi, [rbx + CTX_LMHEAD_PTR] ; lm_head (== embed when tied)
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
@@ -2141,7 +2168,8 @@ t_one: dd 1.0
 ; model_check messages
 me_trunc:  db "error: model file is shorter than its header says (truncated or incomplete copy)", 10, 0
 me_short:  db "error: model file is shorter than the 128-byte .asmbin header", 10, 0
-me_untied: db "error: model stores an untied lm_head (header off_lm_head), which is not supported", 10, 0
+me_tiedhead: db "error: model header sets both tied embeddings and an lm_head offset", 10, 0
+me_lmhead: db "error: lm_head offset (header off_lm_head) is not 64-byte aligned or points into the header", 10, 0
 me_nohead: db "error: model header has neither tied embeddings nor an lm_head", 10, 0
 me_qknorm: db "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin", 10, 0
 me_ht:     db "error: tokenizer merge table is not 2^19 slots", 10, 0

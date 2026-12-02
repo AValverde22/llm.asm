@@ -78,7 +78,11 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
-%define HDR_OFF_LM_HEAD     112         ; uint64, reserved for an untied LM head; 0 = tied
+; Offset 112 (v1/v2): u64 offset of an untied Q8_0 lm_head [vocab, dim], same
+; row layout as the embedding; 0 when the LM head is tied to embed_tokens
+; (HDR_FLAG_TIED_EMB). Offset 120 is reserved for Q4 (.asmbin v4); v3 is
+; reserved for Qwen3.5.
+%define HDR_OFF_LM_HEAD     112
 %define ASMBIN_HEADER_BYTES 128
 %ifdef QWEN35
 %define ASMBIN_V3_HEADER_BYTES 256
@@ -229,6 +233,7 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
+%define CTX_LMHEAD_PTR      376         ; Q8_0 [vocab, dim] logits weights (embed if tied)
 %ifdef QWEN35
 ; --- Qwen3.5 additions (relocated arena pointers first, 4 entries) ---
 %define CTX_BUF_DN_STATE    384         ; DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)

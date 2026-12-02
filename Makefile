@@ -270,7 +270,7 @@ train-check: $(TRAIN_TARGET)
 check-all: check os-check train-check
 
 # Exporter on fabricated checkpoints (no real weights): single file vs shards,
-# tied lm_head.weight, untied lm_head refused, engine loads the result.
+# tied lm_head.weight, untied lm_head (offset 112), engine loads the result.
 export-check: $(TARGET)
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 
