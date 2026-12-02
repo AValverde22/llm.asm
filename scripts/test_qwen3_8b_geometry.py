@@ -106,7 +106,8 @@ def main():
           actual_size - tied_size == align64(vocab * row(c["dim"])),
           f"untied={actual_size} tied={tied_size}")
 
-    print()\n    print("ALL PASS")
+    print()
+    print("ALL PASS")
 
 
 if __name__ == "__main__":
