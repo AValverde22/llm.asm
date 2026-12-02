@@ -69,6 +69,9 @@ entry:
     mov rax,[rdi+8]
     call efi_call
     checked
+%ifdef QWEN35_ENGINE
+    call load_qwen35_payloads
+%else
     call find_payload_volume
     lea r12,[manifest]
     lea r13,[payloads]
@@ -95,6 +98,7 @@ entry:
     mov rax,[rdi+16]
     call efi_call
     checked
+%endif
     lea rdi,[gop_guid]
     xor esi,esi
     lea rdx,[protocol]
@@ -474,7 +478,11 @@ crc32:
 %include "gpu/ga102_probe.inc"
 %include "gpu/ga102_m1.inc"
 %include "gpu/ga102_m2.inc"
+%ifdef QWEN35_ENGINE
+%include "gpu/ga102_qwen35.inc"
+%else
 %include "gpu/ga102_m3.inc"
+%endif
 %include "tests/shared.inc"
 align 4096, db 0
 reloc_page:

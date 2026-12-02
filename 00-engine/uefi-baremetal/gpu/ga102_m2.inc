@@ -504,7 +504,7 @@ m2_wait_u64:
     shl rdx,32
     or rax,rdx
     sub rax,r15
-    mov rcx,15000000000
+    mov rcx,45000000000
     cmp rax,rcx
     jb .spin
     xor eax,eax
@@ -846,6 +846,9 @@ ga102_run_m2:
     and rax,-0x200000
     mov [m2_vram_base],rax
     mov [m2_vram_cur],rax
+    lea rax,[r13+r14]
+    and rax,-0x200000
+    mov [m2_vram_limit],rax
 
     ; === Step 2: Query CE fault method buffer size (0x20802a08) + PERF_BOOST_2X ===
     mov dword [m2_params],0

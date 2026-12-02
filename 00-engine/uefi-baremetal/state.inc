@@ -149,6 +149,7 @@ m2_copy_put:    resq 1
 m2_sem_seq:     resq 1
 m2_vram_base:   resq 1
 m2_vram_cur:    resq 1
+m2_vram_limit:  resq 1
 m2_low_va_cur:  resq 1
 m2_high_va_cur: resq 1
 reserve_align 4096
@@ -255,3 +256,22 @@ reserve_align 4096
 m3_ctrl_buf:    resb 1024*1024
 reserve_align 4096
 m3_stage_buf:   resb 2*1024*1024
+; --- Qwen3.5 Bare-Metal Engine Bridge State ---
+q35_arena_pa:   resq 1
+q35_syspool_pa: resq 1
+q35_bio_cnt:    resq 1
+q35_bio_handles: resq 1
+q35_gguf_pa:    resq 1
+q35_gguf_size:  resq 1
+q35_gguf_off:   resq 1
+q35_cur_lba:    resq 1
+q35_done_mb:    resq 1
+q35_chunk_act:  resq 1
+q35_chunk_blks: resq 1
+bm_sys_cur:     resq 1
+bm_sys_end:     resq 1
+bm_vram_va_cur: resq 1
+bm_vram_va_mapped: resq 1
+q35_env:        resq 16
+reserve_align 4096
+q35_sb_buf:     resb 4096

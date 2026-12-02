@@ -164,7 +164,11 @@ gpu_probe:
     call ga102_run_m2
     test eax,eax
     jz .done
+%ifdef QWEN35_ENGINE
+    call ga102_run_qwen35
+%else
     call ga102_run_m3
+%endif
     jmp .done
 
 .fwsec_fail:

@@ -287,10 +287,18 @@ print_dec:
     pop rbx
     ret
 
-; ui_enter_chat() -> crisp 1280x800 dark slate Bare-Metal LLM Terminal UI
+; ui_set_fg(edi = 0x00RRGGBB)
+ui_set_fg:
+    mov [foreground],edi
+    ret
+
+; ui_enter_chat() -> default header; ui_enter_chat_hdr(rdi = hdr_zstr)
 ui_enter_chat:
+    lea rdi,[k_ui_hdr]
+ui_enter_chat_hdr:
     push rbx
     push r12
+    push rdi                            ; save hdr_zstr
     mov dword [background],0x000d1117
     mov dword [foreground],0x00e6edf3
     mov byte [font_scale],2
@@ -319,7 +327,7 @@ ui_enter_chat:
     mov dword [cursor_x],16
     mov dword [cursor_y],15
     ; Draw header directly to GOP (avoid duplicating banner spam over serial on /clear)
-    lea rbx,[k_ui_hdr]
+    pop rbx                             ; rbx = hdr_zstr
 .hdr_lp:
     mov al,[rbx]
     inc rbx

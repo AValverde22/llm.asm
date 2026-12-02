@@ -289,8 +289,22 @@ m2_sass_hello:
     S_END_KERNEL
 m2_sass_hello_end:
 M2_SASS_HELLO_SIZE equ (m2_sass_hello_end - m2_sass_hello)
+%ifdef QWEN35_ENGINE
+block_io_guid: dd 0x964e5b21
+    dw 0x6459,0x11d2
+    db 0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b
+k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
+k_q35_mib:     db ` MiB `,0
+k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
+align 256, db 0
+q35_engine_bin:
+    incbin "qwen35/build/qwen35_bm.bin"
+q35_engine_bin_end:
+Q35_ENGINE_BIN_SIZE equ (q35_engine_bin_end - q35_engine_bin)
+%else
 ; --- M3: Hand-Assembled SM86 SASS Decode Kernels (Qwen3-0.6B Q8_0) ---
 %include "gpu/sass_decode_sm86.inc"
+%endif
 ; --- M3 FP64 RoPE Constants ---
 align 16, db 0
 m3_f_one:       dd 1.0

@@ -366,6 +366,13 @@ build_tables:
     mov rsi,rdi
     mov r8d,0x800000           ; 32 GiB synthetic ReBAR aperture
     mov r9d,UC_BITS
+%ifdef QWEN35_ENGINE
+    call map_pages
+    mov rdi,0x400000           ; Map 32 MiB Qwen3.5 bare-metal engine arena at fixed 0x400000
+    mov rsi,[q35_arena_pa]
+    mov r8d,8192
+    xor r9d,r9d
+%endif
     jmp map_pages
 
 ; Single-owner bump allocator across EfiConventionalMemory descriptors.
@@ -401,6 +408,22 @@ frame_alloc:
     mov [alloc_next],rax
     jmp frame_alloc
 .take:
+%ifdef QWEN35_ENGINE
+    cmp rax,0x400000
+    jb .q35_ok
+    cmp rax,0x2400000
+    jae .q35_ok
+    mov rax,0x2400000
+    cmp rax,[alloc_limit]
+    jae .q35_skip_desc
+    mov [alloc_next],rax
+    jmp frame_alloc
+.q35_skip_desc:
+    mov rax,[alloc_limit]
+    mov [alloc_next],rax
+    jmp frame_alloc
+.q35_ok:
+%endif
     lea rdx,[rax+4096]
     mov [alloc_next],rdx
     ret
