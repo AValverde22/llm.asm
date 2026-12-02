@@ -2086,8 +2086,9 @@ rope_heads:
 ; logits of the last one. Uses transformer_forward_batch in chunks of
 ; g_prefill_batch tokens (bit-identical to the per-token path), or the
 ; per-token transformer_forward when batching is off (g_prefill_batch == 1),
-; unsupported (FAST_Q8=0, SSE2=1, K > PREFILL_MAX_K, Q4 weights: the batched
-; matmul is Q8_0-only) or its buffers are missing.
+; unsupported (FAST_Q8=0, SSE2=1, QWEN35, Q4 weights: the batched matmul is
+; Q8_0-only) or its buffers are missing. Every K fits: PREFILL_MAX_K =
+; MODEL_MAX_K, which model_init enforces (me_maxk).
 ; ----------------------------------------------------------------------------
 transformer_prefill:
     push    rbx
@@ -2116,15 +2117,6 @@ transformer_prefill:
     jne     .per_token
     cmp     dword [rbx + CTX_Q4_EMBED], 0   ; Q4_0 embedding / LM head
     jne     .per_token
-    mov     rax, [rbx + CTX_DIM]
-    cmp     rax, PREFILL_MAX_K
-    ja      .per_token
-    mov     rax, [rbx + CTX_Q_DIM]
-    cmp     rax, PREFILL_MAX_K
-    ja      .per_token
-    mov     rax, [rbx + CTX_HIDDEN_DIM]
-    cmp     rax, PREFILL_MAX_K
-    ja      .per_token
 
 .chunk_lp:
     test    r13, r13
