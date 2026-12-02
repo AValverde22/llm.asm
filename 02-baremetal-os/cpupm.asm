@@ -25,6 +25,13 @@ default rel
 
 %include "os_constants.inc"
 
+%ifndef AVX1
+%define AVX1 0
+%endif
+%ifndef SSE2
+%define SSE2 0
+%endif
+
 %define MSR_MPERF               0x000000E7
 %define MSR_APERF               0x000000E8
 %define MSR_PLATFORM_INFO       0x000000CE
@@ -430,7 +437,8 @@ cpu_pm_disable:
 
 ; ----------------------------------------------------------------------------
 ; uint64 cpu_pm_measure_mhz(uint32 busy in edi)
-; 20 ms window. busy=0: just wait. busy=1: AVX FMA spin on this core.
+; 20 ms window. busy=0: just wait. busy=1: SIMD spin on this core
+; (AVX2+FMA, or AVX / SSE2 mul+add on those builds).
 ; Returns 0 if APERF/MPERF is unavailable.
 ; ----------------------------------------------------------------------------
 cpu_pm_measure_mhz:
@@ -472,6 +480,42 @@ cpu_pm_measure_mhz:
     shl     rdx, 32
     or      rax, rdx
     mov     rbx, rax
+%if SSE2
+    xorps   xmm0, xmm0
+    xorps   xmm1, xmm1
+    movss   xmm2, [rel f_one]
+    mov     ecx, 20000000              ; hard cap (TCG-safe)
+.spin:
+    mulps   xmm0, xmm2
+    addps   xmm1, xmm2
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, rbx
+    cmp     rax, r12
+    jae     .spin_done
+    dec     ecx
+    jnz     .spin
+.spin_done:
+%elif AVX1
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vbroadcastss ymm2, [rel f_one]      ; AVX (mem source), not AVX2
+    mov     ecx, 20000000              ; hard cap (TCG-safe)
+.spin:
+    vmulps  ymm0, ymm0, ymm2
+    vaddps  ymm1, ymm1, ymm2
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, rbx
+    cmp     rax, r12
+    jae     .spin_done
+    dec     ecx
+    jnz     .spin
+.spin_done:
+    vzeroupper
+%else
     vxorps  ymm0, ymm0, ymm0
     vxorps  ymm1, ymm1, ymm1
     vmovss  xmm2, [rel f_one]
@@ -490,6 +534,7 @@ cpu_pm_measure_mhz:
     jnz     .spin
 .spin_done:
     vzeroupper
+%endif
 
 .sample:
     lfence
