@@ -440,8 +440,8 @@ ag_arg_key:         resb 64
 ag_arg_val:         resb 256
 ag_arg_lang:        resb 16
 ag_tmp_key:         resb 64
-ag_kv_keys:         resb 8 * 32
-ag_kv_vals:         resb 8 * 64
+ag_kv_keys:         resb 16 * 32
+ag_kv_vals:         resb 16 * 64
 agent_input_buf:    resb 1024
 app_last_err:       resb 128
 app_tmp_meta:       resb 64

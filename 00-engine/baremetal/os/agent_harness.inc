@@ -8,13 +8,13 @@
 ; for BOTH local split-pane TUI and remote LAN HTTP/SSE clients!
 ; ============================================================================
 
-%define AGENT_MAX_TOOL_STEPS    6
+%define AGENT_MAX_TOOL_STEPS    10
 %define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
 %define AGENT_CODE_CAP          16384   ; 16 KiB decoded code/html argument
 %define AGENT_FIND_CAP          4096    ; 4 KiB decoded find argument
-%define AGENT_MAX_KV_PAIRS      8
+%define AGENT_MAX_KV_PAIRS      16
 
 ; ============================================================================
 ; Section 1: Dual-Format Tool-Call Parser (JSON + Qwen XML <function=...>)
@@ -694,7 +694,7 @@ ag_log_tool_ui:
     jmp .log_res
 .chk_key_log:
     cmp dword [ag_arg_key_len],0
-    je .log_res
+    je .chk_kv_log
     mov al,'('
     call wm_chat_emit
     lea rdi,[ag_arg_key]
@@ -705,6 +705,31 @@ ag_log_tool_ui:
     call wm_chat_puts
     mov al,')'
     call wm_chat_emit
+    jmp .log_res
+.chk_kv_log:
+    mov eax,[ag_kv_cnt]
+    test eax,eax
+    jz .log_res
+    cmp eax,1
+    ja .kv_many_log
+    mov al,'('
+    call wm_chat_emit
+    lea rdi,[ag_kv_keys]
+    call wm_chat_puts
+    mov al,'='
+    call wm_chat_emit
+    lea rdi,[ag_kv_vals]
+    call wm_chat_puts
+    mov al,')'
+    call wm_chat_emit
+    jmp .log_res
+.kv_many_log:
+    mov al,'('
+    call wm_chat_emit
+    mov edi,[ag_kv_cnt]
+    call wm_chat_print_u64
+    lea rdi,[k_os_keys_suf]
+    call wm_chat_puts
 .log_res:
     cmp ebx,2
     je .l_hot
@@ -1088,6 +1113,16 @@ agent_exec_tool:
     jmp .st_p3_lp
 
 .st_apply_done:
+    ; Fallback: if model passed {"name":"matrix"} to set_theme, try preset by name
+    test r12d,r12d
+    jnz .st_have_cnt
+    cmp dword [ag_arg_name_len],0
+    je .st_have_cnt
+    lea rdi,[ag_arg_name]
+    mov esi,[ag_arg_name_len]
+    call os_theme_apply_preset
+    add r12d,eax
+.st_have_cnt:
     pop rdi
     test r12d,r12d
     jnz .st_ok
@@ -1684,6 +1719,7 @@ agent_run_steps:
     ; [rsp+28] = step_idx (u32)
     ; [rsp+32] = step_gen_cnt (u64)
     ; [rsp+40] = is_http (u32)
+    ; [rsp+48] = timed_dec_toks (u64: full llm_hal_decode_step count only)
 
     mov [rsp+0],rdi
     mov [rsp+8],rsi
@@ -1698,6 +1734,7 @@ agent_run_steps:
     mov qword [ag_finish_reason],0
     mov qword [rsp+16],0
     mov dword [rsp+28],0
+    mov qword [rsp+48],0
 
     ; Cache active family's TC_OPEN / TC_CLOSE pointers & lengths
     mov rdi,[agent_fam_ptr]
@@ -1740,13 +1777,8 @@ agent_run_steps:
     xor edi,edi
     call tui_hud_refresh
 
-    ; 2. Start ACPI PM timer right before greedy_head + decode loop!
-    mov dx,[timer_port]
-    test dx,dx
-    jz .no_t0
-    in eax,dx
-    mov [rsp+24],eax
-.no_t0:
+    ; 2. Sample token 0 from prefill hidden state (excluded from decode tok/s timer
+    ;    so 0.7 ms greedy_head never spikes PEAK tok/s on 1-token turns!)
     call llm_hal_greedy_head
     mov r13d,eax
 
@@ -1774,45 +1806,32 @@ agent_run_steps:
     jne .no_tui_poll
     call net_poll_rx_only
 .no_tui_poll:
-
-    ; Accumulate 24-bit ACPI PM timer ticks safely
-    mov dx,[timer_port]
-    test dx,dx
-    jz .no_t1
-    in eax,dx
-    mov ecx,eax
-    sub ecx,[rsp+24]
-    and ecx,0xffffff
-    add [rsp+16],rcx
-    mov [rsp+24],eax
-.no_t1:
     ; If a complete </tool_call> was just captured -> execute tool & continue KV!
     cmp byte [ag_tc_found],0
     jne .handle_tool
 
-    ; Live HUD refresh every 16 tokens (re-anchoring PM timer!)
+    ; Live HUD refresh every 16 tokens (using pure decode_step ticks only)
     mov rax,[ag_tot_comp_toks]
     test al,15
     jnz .no_hud
     mov rcx,[rsp+16]
     test rcx,rcx
     jz .do_hud
-    mov rax,[ag_tot_comp_toks]
+    mov rax,[rsp+48]
+    test rax,rax
+    jz .do_hud
     mov rdx,35795450
     mul rdx
     div rcx
     mov [q35_hud_metrics+HM_CUR_TPS10],rax
+    cmp qword [rsp+48],4
+    jb .do_hud
     cmp rax,[q35_hud_metrics+HM_PEAK_TPS10]
     jbe .do_hud
     mov [q35_hud_metrics+HM_PEAK_TPS10],rax
 .do_hud:
     xor edi,edi
     call tui_hud_refresh
-    mov dx,[timer_port]
-    test dx,dx
-    jz .no_hud
-    in eax,dx
-    mov [rsp+24],eax
 .no_hud:
     ; Check step token limit & context limit
     mov rax,[rsp+32]
@@ -1823,9 +1842,25 @@ agent_run_steps:
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
     jae .step_len_lim
 
+    ; Time ONLY the full 40-layer GPU decode step (excludes HUD blit & greedy_head)
+    mov dx,[timer_port]
+    test dx,dx
+    jz .no_t0
+    in eax,dx
+    mov [rsp+24],eax
+.no_t0:
     mov edi,r13d
     call llm_hal_decode_step
     mov r13d,eax
+    mov dx,[timer_port]
+    test dx,dx
+    jz .dec_lp
+    in eax,dx
+    mov ecx,eax
+    sub ecx,[rsp+24]
+    and ecx,0xffffff
+    add [rsp+16],rcx
+    inc qword [rsp+48]
     jmp .dec_lp
 
 .handle_tool:
@@ -1833,10 +1868,12 @@ agent_run_steps:
     mov edi,r13d
     call llm_hal_commit_last
 
-    ; Check tool step cap (max 6)
+    ; Check tool step cap (max 10): NEVER exit silently with a dangling <tool_call>!
+    ; Inject a clean <tool_response>, disable tool interception, and run ONE final
+    ; plain-text reply turn so KV stays balanced and user always gets a reply.
     mov eax,[rsp+28]
     cmp eax,AGENT_MAX_TOOL_STEPS
-    jae .step_eos
+    jae .step_cap_reply
     inc dword [rsp+28]
 
     ; Parse & execute tool!
@@ -1847,6 +1884,17 @@ agent_run_steps:
     jz .bad_tc_json
     call agent_exec_tool
     mov r14,rax                         ; resp_len
+    jmp .inject_tr
+.step_cap_reply:
+    mov byte [ag_step_tools],0
+    lea rdi,[agent_tool_resp]
+    lea r14,[rdi+AGENT_RESP_CAP-4]
+    lea rsi,[k_ar_step_limit]
+    call http_buf_puts
+    mov byte [rdi],0
+    lea rax,[agent_tool_resp]
+    sub rdi,rax
+    mov r14,rdi
     jmp .inject_tr
 .bad_tc_json:
     lea rdi,[agent_tool_resp]
@@ -1885,12 +1933,14 @@ agent_run_steps:
     mov byte [agent_need_im_end],1
 
 .fin_all:
-    ; Compute final tenths of tok/s & update HUD metrics + sparklines!
+    ; Compute final tenths of tok/s from pure decode_step ticks & update HUD/sparklines!
     xor r14d,r14d
     mov rcx,[rsp+16]
     test rcx,rcx
     jz .upd_hud
-    mov rax,[ag_tot_comp_toks]
+    mov rax,[rsp+48]
+    test rax,rax
+    jz .upd_hud
     mov rdx,35795450
     mul rdx
     div rcx
@@ -1904,6 +1954,8 @@ agent_run_steps:
     test r14,r14
     jz .hud_ref
     mov [q35_hud_metrics+HM_CUR_TPS10],r14
+    cmp qword [rsp+48],4
+    jb .hud_ref
     cmp r14,[q35_hud_metrics+HM_PEAK_TPS10]
     jbe .hud_ref
     mov [q35_hud_metrics+HM_PEAK_TPS10],r14
@@ -2043,8 +2095,6 @@ agent_run_tui_turn:
     lea rdi,[k_os_stat1]
     call wm_chat_puts
     mov rax,[ag_final_tps10]
-    test rax,rax
-    jz .no_tps
     xor edx,edx
     mov ecx,10
     div rcx
@@ -2057,7 +2107,6 @@ agent_run_tui_turn:
     call wm_chat_print_u64
     lea rdi,[k_os_stat2]
     call wm_chat_puts
-.no_tps:
     mov rdi,[q35_hud_metrics+HM_CTX_POS]
     call wm_chat_print_u64
     lea rdi,[k_os_slash]

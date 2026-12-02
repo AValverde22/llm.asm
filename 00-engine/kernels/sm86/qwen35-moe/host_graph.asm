@@ -1965,7 +1965,10 @@ emit_forward_layers:
     cmp dword [rbx+tensor.type],12
     jne .moe_decode_gu
     cmp dword [rcx+tensor.type],13
+    je .moe_hmma_down_ok
+    cmp dword [rcx+tensor.type],12
     jne .moe_decode_gu
+.moe_hmma_down_ok:
 
     ; === MILESTONE B2: Parallel 64-CTA VOTE+POPC Bucketing + Grouped MoE HMMA Prefill ===
     ; 2a-1. Parallel 1-warp/expert histogram -> s_exp_cnt
@@ -2076,6 +2079,9 @@ emit_forward_layers:
     mov rsi,[dim]
     shr rsi,6
     mov edi,k_moe_grouped_q5k_hmma
+    mov eax,k_moe_grouped_q4k_down_hmma
+    cmp dword [rcx+tensor.type],12
+    cmove edi,eax
     call launch_ex
 
     ; 2e. Deterministic 128-bit Vectorized Scatter-Add: sx += sum_r s_moe_out[b*topk+r]
@@ -2191,11 +2197,14 @@ emit_forward_layers:
     ; 3. Routed Experts Down + Weighted Accumulate directly into sx!
     mov rax,[r13+ED]
     cmp dword [rax+tensor.type],13
+    je .moe_down_fast
+    cmp dword [rax+tensor.type],12
     jne .moe_legacy_down
+.moe_down_fast:
     mov r8,[weights]
     mov r9,[rax+tensor.offset]
     add r9,r8
-    mov [args+0x00],r9              ; w_down (Q5_K)
+    mov [args+0x00],r9              ; w_down (Q5_K or Q4_K)
     mov r9,[rax+tensor.row]
     mov [args+0x30],r9d
     ARG64_AT 0x08,[sup]
@@ -2212,7 +2221,12 @@ emit_forward_layers:
     mov rsi,[dim]
     add rsi,3
     shr rsi,2
-    OP_EX k_moe_down_q5k_accum,rsi,128,64,1024
+    mov rcx,[r13+ED]
+    mov edi,k_moe_down_q5k_accum
+    mov eax,k_moe_down_q4k_accum
+    cmp dword [rcx+tensor.type],12
+    cmove edi,eax
+    OP_EX edi,rsi,128,64,1024
     jmp .moe_shared
 
 .moe_legacy_down:

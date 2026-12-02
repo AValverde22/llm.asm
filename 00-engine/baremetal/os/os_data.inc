@@ -348,7 +348,7 @@ db '{"name": "tool_name", "arguments": {...}}',10
 db '</tool_call>',10
 db 'Tools:',10
 db '- inspect_os(): returns live theme, GPU, IP, active pane/app, installed apps.',10
-db '- set_theme(key, value): key in [preset,accent,background,bg_canvas,bg_chat,bg_panel,bg_bar,text,border_focus], value is #RRGGBB or preset (default,matrix,doom,cyberpunk,amber,solar).',10
+db '- set_theme({...}): update theme in ONE call, e.g. {"preset":"matrix"} or {"accent":"#ff00ff","bg_canvas":"#0a0014","bg_chat":"#140024","bg_panel":"#1a0032","bg_bar":"#140024","text":"#f0e6ff","border_focus":"#ff00ff"}. Presets: default,matrix,doom,cyberpunk,amber,solar. Keys: preset,accent,background,bg_canvas,bg_chat,bg_panel,bg_bar,text,border_focus.',10
 db '- app_list(): list apps in RAM-FS.',10
 db '- app_read(name): read source code of an app.',10
 db '- app_write(name, code, lang="c", open=true): save, compile & hot-reload C app live in Right Pane (or lang="web" HTML at /apps/<name>).',10
@@ -373,7 +373,7 @@ db 'int n=0;',10
 db 'void on_init(){n=0;}',10
 db 'void on_key(int k){if(k==43)n++; if(k==45)n--;}',10
 db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4ade80);}',10
-db 'Always use tools when asked to change theme, create/edit/run apps, or edit Web UI. Write clean, complete Standard C (no structs, use globals/arrays) and fix any compiler line error if reported.',0
+db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write clean, complete Standard C (no structs, use globals/arrays) and fix any compiler line error if reported.',0
 K_AGENT_SYS_PROMPT_LEN equ ($ - k_agent_sys_prompt - 1)
 
 ; Tool names & argument JSON keys
@@ -409,6 +409,7 @@ k_ar_close_q:      db '"}',0
 k_ar_close:        db '}',0
 k_ar_unknown_tool: db '{"ok":false,"error":"Unknown tool"}',0
 k_ar_bad_args:     db '{"ok":false,"error":"Invalid tool arguments"}',0
+k_ar_step_limit:   db '{"ok":false,"error":"Tool step limit reached; reply to the user in plain text now."}',0
 k_ar_not_found:    db '{"ok":false,"error":"App not found"}',0
 k_ar_find_nf:      db '{"ok":false,"error":"find substring not found in web_ui"}',0
 k_ar_th_acc:       db ',"accent":"',0
@@ -469,6 +470,7 @@ k_os_tool_pre:     db '[TOOL] ',0
 k_os_tool_ok:      db ' -> OK',10,0
 k_os_tool_hot:     db ' -> OK (hot-reloaded)',10,0
 k_os_tool_err:     db ' -> ERR: ',0
+k_os_keys_suf:     db ' keys)',0
 k_os_stat0:        db '[',0
 k_os_stat1:        db ' tok | ',0
 k_os_stat2:        db ' tok/s | ctx=',0
