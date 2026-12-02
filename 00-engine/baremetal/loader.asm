@@ -480,6 +480,10 @@ crc32:
 %define GUEST 1
 %include "hal/gpu_ops.inc"
 %include "hal/net_ops.inc"
+%ifdef QWEN35_ENGINE
+%include "hal/llm_ops.inc"
+%include "os/theme.inc"
+%endif
 %include "drivers/net_e1000/e1000.inc"
 %include "net/eth_arp.inc"
 %include "net/ipv4_icmp.inc"
@@ -494,8 +498,13 @@ crc32:
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"
 %include "drivers/nvidia_ga10x/ga10x_m2.inc"
 %ifdef QWEN35_ENGINE
-%include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
 %include "ui/tui_hud.inc"
+%include "os/chat_families.inc"
+%include "os/tiny_c.inc"
+%include "os/app_fs.inc"
+%include "os/wm_split.inc"
+%include "os/agent_harness.inc"
+%include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
 %else
 %include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif

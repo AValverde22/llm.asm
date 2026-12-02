@@ -359,6 +359,7 @@ k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
 k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
 k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal RTX 3090 Inference OS`,0
 k_tui_foot_r:  db `/clear /think /stats /net /help /reboot /shutdown`,0
+%include "os/os_data.inc"
 align 256, db 0
 q35_engine_bin:
     incbin "qwen35/build/qwen35_bm.bin"

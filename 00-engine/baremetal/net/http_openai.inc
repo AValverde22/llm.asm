@@ -637,7 +637,7 @@ http_parse_chat_json:
     push r15
 
     mov byte [http_req_stream],0
-    mov qword [http_req_max_tokens],256
+    mov qword [http_req_max_tokens],1024
     mov qword [http_req_msg_count],0
     lea rax,[http_msg_text_buf]
     mov [http_msg_text_cur],rax
@@ -718,9 +718,9 @@ http_parse_chat_json:
     jae .mt_lo
     mov eax,1
 .mt_lo:
-    cmp rax,2048
+    cmp rax,4096
     jbe .mt_hi
-    mov eax,2048
+    mov eax,4096
 .mt_hi:
     mov [http_req_max_tokens],rax
     call json_skip_value                ; skip any fractional suffix if present
@@ -987,7 +987,17 @@ http_sse_emit_bytes:
 
     lea rdi,[http_sse_buf]
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
-    lea rsi,[k_sse_pre]
+    lea rsi,[k_sse_pre_a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .sse_mn
+%endif
+    lea rsi,[k_models_def]
+.sse_mn:
+    call http_buf_puts
+    lea rsi,[k_sse_pre_b]
     call http_buf_puts
     mov rsi,r12
     mov edx,r13d
@@ -1187,7 +1197,12 @@ http_send_health:
 
     lea rsi,[k_hlth_0]
     call http_buf_puts
-    ; model name
+    ; Dynamic model name from GGUF (hal/llm_ops.inc) when available!
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .hm
+%endif
     lea rsi,[k_hlth_m35]
     cmp dword [q35_hud_metrics+88],0
     jne .hm
@@ -1302,7 +1317,11 @@ http_log_chat_done:
     ; Re-display interactive You> prompt if TUI chat is active
     cmp byte [tui_active],0
     je .rest_fg
+%ifdef QWEN35_ENGINE
+    mov edi,[os_theme+TH_YOU_FG]
+%else
     mov edi,0x004ade80                  ; lime green You>
+%endif
     call ui_set_fg
     say k_ui_you
 .rest_fg:
@@ -1399,13 +1418,27 @@ http_handle_chat:
     ; Emit final finish_reason chunk + data: [DONE]\n\n
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .log_chat
-    lea rsi,[k_sse_done_stop]
-    mov edx,K_SSE_DONE_STOP_LEN
+    lea rdi,[http_sse_buf]
+    lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
+    lea rsi,[k_sse_done_a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .sd_mn
+%endif
+    lea rsi,[k_models_def]
+.sd_mn:
+    call http_buf_puts
+    lea rsi,[k_sse_done_stop_b]
     cmp qword [http_gen_stats+HSTAT_FINISH],1
-    jne .send_fin_sse
-    lea rsi,[k_sse_done_len]
-    mov edx,K_SSE_DONE_LEN_LEN
-.send_fin_sse:
+    jne .sd_b
+    lea rsi,[k_sse_done_len_b]
+.sd_b:
+    call http_buf_puts
+    lea rsi,[http_sse_buf]
+    mov rdx,rdi
+    sub rdx,rsi
     mov rdi,rbx
     call tcp_send
     jmp .log_chat
@@ -1422,7 +1455,17 @@ http_handle_chat:
     ; Build OpenAI chat.completion JSON in http_resp_buf
     lea rdi,[http_resp_buf]
     lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
-    lea rsi,[k_cmpl_0]
+    lea rsi,[k_cmpl_0a]
+    call http_buf_puts
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .cm_mn
+%endif
+    lea rsi,[k_models_def]
+.cm_mn:
+    call http_buf_puts
+    lea rsi,[k_cmpl_0b]
     call http_buf_puts
     lea rsi,[http_gen_buf]
     mov edx,[http_gen_len]
@@ -1704,20 +1747,69 @@ http_try_handle:
     jmp .finish_conn
 
 .chk_models:
-    ; GET /v1/models
+    ; GET /v1/models (dynamic GGUF model name when available!)
     mov rdi,[rsp+16]
     mov esi,[rsp+24]
     lea rdx,[k_p_models]
     call http_slice_eq
     test eax,eax
-    jz .chk_root
+    jz .chk_apps
+%ifdef QWEN35_ENGINE
+    lea rdi,[http_resp_buf]
+    lea r14,[rdi+512]
+    lea rsi,[k_models_0]
+    call http_buf_puts
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .mod_nm
+    lea rsi,[k_models_def]
+.mod_nm:
+    call http_buf_puts
+    lea rsi,[k_models_1]
+    call http_buf_puts
+    lea rcx,[http_resp_buf]
+    mov r8,rdi
+    sub r8,rcx
+    mov rdi,rbx
+    lea rsi,[k_http_200]
+    lea rdx,[k_ct_json]
+    call http_send_simple
+%else
     mov rdi,rbx
     lea rsi,[k_http_200]
     lea rdx,[k_ct_json]
     lea rcx,[k_models_json]
     mov r8d,K_MODELS_JSON_LEN
     call http_send_simple
+%endif
     jmp .finish_conn
+
+.chk_apps:
+%ifdef QWEN35_ENGINE
+    ; GET /apps/<name> -> serve lang="web" HTML/JS app directly from RAM-FS!
+    cmp qword [rsp+24],7
+    jb .chk_root
+    mov rdi,[rsp+16]
+    lea rsi,[k_p_apps_pre]
+    mov ecx,6
+    call http_istarts
+    test eax,eax
+    jz .chk_root
+    mov rdi,[rsp+16]
+    add rdi,6
+    mov esi,[rsp+24]
+    sub esi,6
+    call app_fs_find_web
+    test rax,rax
+    jz .not_found
+    mov rcx,rax
+    mov r8d,edx
+    mov rdi,rbx
+    lea rsi,[k_http_200]
+    lea rdx,[k_ct_html]
+    call http_send_simple
+    jmp .finish_conn
+%endif
 
 .chk_root:
     ; GET / or GET /index.html
@@ -1737,8 +1829,13 @@ http_try_handle:
     mov rdi,rbx
     lea rsi,[k_http_200]
     lea rdx,[k_ct_html]
+%ifdef QWEN35_ENGINE
+    lea rcx,[web_ui_ram_buf]
+    mov r8d,[web_ui_ram_len]
+%else
     lea rcx,[k_web_ui_html]
     mov r8d,K_WEB_UI_HTML_LEN
+%endif
     call http_send_simple
     jmp .finish_conn
 

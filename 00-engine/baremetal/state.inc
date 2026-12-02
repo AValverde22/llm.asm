@@ -189,7 +189,9 @@ scroll_top:     resd 1
 font_scale:     resb 1
 ps2_shift:      resb 1
 m3_think_mode:  resb 1
-resb 5
+ps2_e0:         resb 1
+ps2_ctrl:       resb 1
+resb 3
 m3_dim:         resq 1
 m3_hidden_dim:  resq 1
 m3_n_layers:    resq 1
@@ -383,3 +385,94 @@ reserve_align 4096
 net_tcp_rx_bufs:    resb 32 * 24576
 reserve_align 4096
 net_tcp_tx_bufs:    resb 32 * 16384
+%ifdef QWEN35_ENGINE
+; --- Self-Evolving Bare-Metal OS V1 State (HAL + Theme + WM + AppFS + Agent + TinyC) ---
+reserve_align 64
+llm_ops_table:      resq 8
+llm_info_cur:       resb 128
+os_theme:           resb 96
+wm_last_tick_ms:    resq 1
+wm_last_hud_ms:     resq 1
+wm_active_app:      resd 1
+wm_apps_sel:        resd 1
+chat_log_head:      resd 1
+chat_log_count:     resd 1
+wm_focus:           resb 1
+wm_right_mode:      resb 1
+wm_cur_ctag:        resb 1
+agent_no_think:     resb 1
+agent_tools_on:     resb 1
+agent_kv_started:   resb 1
+agent_need_im_end:  resb 1
+ag_step_tools:      resb 1
+ag_tc_state:        resb 1
+ag_tc_found:        resb 1
+ag_one_ch:          resb 1
+resb 5
+wm_str_buf:         resb 128
+agent_fam_ptr:      resq 1
+ag_out_cb:          resq 1
+ag_out_ctx:         resq 1
+ag_tc_open_ptr:     resq 1
+ag_tc_close_ptr:    resq 1
+ag_tot_prompt_toks: resq 1
+ag_tot_comp_toks:   resq 1
+ag_final_tps10:     resq 1
+ag_finish_reason:   resq 1
+ag_tc_open_len:     resd 1
+ag_tc_close_len:    resd 1
+ag_tag_len:         resd 1
+agent_tc_len:       resd 1
+ag_tool_name_len:   resd 1
+ag_arg_name_len:    resd 1
+ag_arg_key_len:     resd 1
+ag_arg_val_len:     resd 1
+ag_arg_lang_len:    resd 1
+ag_arg_open:        resd 1
+ag_arg_code_len:    resd 1
+ag_arg_find_len:    resd 1
+ag_kv_cnt:          resd 1
+web_ui_ram_len:     resd 1
+ag_tag_buf:         resb 32
+ag_tool_name:       resb 64
+ag_arg_name:        resb 64
+ag_arg_key:         resb 64
+ag_arg_val:         resb 256
+ag_arg_lang:        resb 16
+ag_tmp_key:         resb 64
+ag_kv_keys:         resb 8 * 32
+ag_kv_vals:         resb 8 * 64
+agent_input_buf:    resb 1024
+app_last_err:       resb 128
+app_tmp_meta:       resb 64
+reserve_align 64
+%include "os/tiny_c_state.inc"
+reserve_align 4096
+chat_log_buf:       resb 16384 * 2
+reserve_align 4096
+web_ui_ram_buf:     resb 65536
+reserve_align 4096
+app_meta:           resb 16 * 256
+reserve_align 4096
+app_tmp_code:       resb 32768
+reserve_align 4096
+app_tmp_data:       resb 32768
+reserve_align 4096
+app_src_pool:       resb 16 * 16384
+reserve_align 4096
+app_code_pool:      resb 16 * 32768
+reserve_align 4096
+app_data_pool:      resb 16 * 32768
+reserve_align 4096
+agent_tok_ids:      resd 16384
+reserve_align 4096
+agent_tc_buf:       resb 32768
+reserve_align 4096
+agent_tool_resp:    resb 16384
+reserve_align 4096
+ag_arg_code:        resb 16384
+reserve_align 4096
+ag_arg_find:        resb 4096
+reserve_align 4096
+ag_tmp_val:         resb 16384
+%endif

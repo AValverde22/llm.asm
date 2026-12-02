@@ -27,6 +27,7 @@ build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 	python3 $< "$(NVIDIA)" $@
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
+OS_DEPS := $(wildcard os/*.inc)
 
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
 	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
@@ -34,7 +35,7 @@ build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc
 qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld
 	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
 	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
@@ -62,9 +63,14 @@ build/native: tests/native.asm tests/shared.inc $(OBJECTS)
 	nasm -Wall -Werror -f elf64 $< -o build/native.o
 	ld -z noexecstack -o $@ build/native.o $(OBJECTS)
 
-verify: build/libgpu.so build/native
+build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | build
+	nasm -Wall -Werror -f elf64 $< -o build/native_tiny_c.o
+	ld -z noexecstack -o $@ build/native_tiny_c.o
+
+verify: build/libgpu.so build/native build/test_tiny_c
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)"
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
 
 clean:
 	rm -rf build

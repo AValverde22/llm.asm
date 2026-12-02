@@ -330,9 +330,15 @@ ga102_run_qwen35:
     rep movsb
     sfence
 
-    ; Zero shared HUD metrics struct
+    ; Zero shared HUD metrics, llm_ops_table, and llm_info_cur
     lea rdi,[q35_hud_metrics]
     xor eax,eax
+    mov ecx,128/8
+    rep stosq
+    lea rdi,[llm_ops_table]
+    mov ecx,8
+    rep stosq
+    lea rdi,[llm_info_cur]
     mov ecx,128/8
     rep stosq
 
@@ -391,6 +397,10 @@ ga102_run_qwen35:
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
     lea rax,[net_stack_init]
     mov [rbx+200],rax                   ; ENV_NET_INIT
+    lea rax,[llm_ops_table]
+    mov [rbx+208],rax                   ; ENV_LLM_OPS
+    lea rax,[os_main_run]
+    mov [rbx+216],rax                   ; ENV_OS_RUN
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx

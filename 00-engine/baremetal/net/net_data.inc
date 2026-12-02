@@ -44,6 +44,7 @@ k_p_index:       db `/index.html`,0
 k_p_health:      db `/health`,0
 k_p_models:      db `/v1/models`,0
 k_p_chat:        db `/v1/chat/completions`,0
+k_p_apps_pre:    db `/apps/`,0
 
 ; JSON keys
 k_jk_stream:     db `stream`,0
@@ -77,7 +78,10 @@ K_HTTP_204_OPTS_LEN equ ($ - k_http_204_opts)
 k_http_sse_hdr:  db `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n`
 K_HTTP_SSE_HDR_LEN equ ($ - k_http_sse_hdr)
 
-; Static JSON responses & fragments
+; Static & dynamic JSON responses & fragments
+k_models_0:      db `{"object":"list","data":[{"id":"`,0
+k_models_1:      db `","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`,0
+k_models_def:    db `qwen3.5-35b-a3b`,0
 k_models_json:   db `{"object":"list","data":[{"id":"qwen3.5-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
 K_MODELS_JSON_LEN equ ($ - k_models_json)
 
@@ -108,18 +112,18 @@ k_hlth_port:     db `","port":8080,"rx_pkts":`,0
 k_hlth_tx:       db `,"tx_pkts":`,0
 k_hlth_end:      db `}`,0
 
-; SSE chunks
-k_sse_pre:       db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
+; SSE chunks (dynamic model name injected between _a and _b)
+k_sse_pre_a:     db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
+k_sse_pre_b:     db `","choices":[{"index":0,"delta":{"content":"`,0
 k_sse_post:      db `"},"finish_reason":null}]}\n\n`,0
 
-k_sse_done_stop: db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_STOP_LEN equ ($ - k_sse_done_stop)
-
-k_sse_done_len:  db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
-K_SSE_DONE_LEN_LEN equ ($ - k_sse_done_len)
+k_sse_done_a:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
+k_sse_done_stop_b: db `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,0
+k_sse_done_len_b:  db `","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`,0
 
 ; Non-streaming OpenAI chat.completion JSON fragments
-k_cmpl_0:        db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.5-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
+k_cmpl_0a:       db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"`,0
+k_cmpl_0b:       db `","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
 k_cmpl_1:        db `"},"finish_reason":"`,0
 k_fin_stop:      db `stop`,0
 k_fin_length:    db `length`,0
