@@ -1376,7 +1376,12 @@ KERNEL k_moe_grouped_q4k_hmma
 ;    c0[0x19c] u32 K               (ffwidth, multiple of 256)
 ;    c0[0x1a0] u32 W_row_stride    ((K / 256) * 176)
 ; ============================================================================
-KERNEL k_moe_grouped_q5k_hmma
+; ============================================================================
+; 5. k_moe_grouped_q5k_hmma / k_moe_grouped_q4k_down_hmma
+;    Grouped Q5_K or Q4_K Down HMMA + Routing-Weight Prob Scale + Scatter
+; ============================================================================
+%macro MOE_GROUPED_DOWN_HMMA 2
+KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; expert e
@@ -1425,7 +1430,7 @@ KERNEL k_moe_grouped_q5k_hmma
     ; ========================================================================
     ; OUTER TOKEN-TILE LOOP: t_base = 0, 64, ... < cnt (R113 < R120)
     ; ========================================================================
-.q5m_t_lp:
+%%t_lp:
     %assign _acc_i 64
     %rep 32
         S_MOV_I         _acc_i, F32_ZERO, CTRL_ALU(1)
@@ -1434,9 +1439,13 @@ KERNEL k_moe_grouped_q5k_hmma
 
     S_MOV_R             R106, R122, CTRL_ALU(1)
     S_MOV_R             R107, R123, CTRL_ALU(1)
-    ; Q5_K qs starts at +48 + half * 16 (16B aligned!)
+    ; Q5_K qs starts at +48 + half*16; Q4_K qs starts at +16 + half*16 (16B aligned!)
     S_SHL_I             R20,  R63, 4, CTRL_ALU(6)
+%if %2
     S_IADD3_I           R20,  R20, 48, RZ, CTRL_ALU(6)      ; 48 + half * 16
+%else
+    S_IADD3_I           R20,  R20, 16, RZ, CTRL_ALU(6)      ; 16 + half * 16
+%endif
     S_IMAD_WIDE_U32_I   R108, R20, 1, R106, CTRL_ALU(1)     ; g_qs_ptr
     S_MOV_I             R110, 0, CTRL_ALU(1)                ; k_chunk = 0
 
@@ -1450,7 +1459,7 @@ KERNEL k_moe_grouped_q5k_hmma
     S_IMAD_R            R19,  R18, R62, R20, CTRL_ALU(6)   ; idx * K + half * 16
     S_IMAD_WIDE_U32_I   R104, R19, 4, R104, CTRL_ALU(6)     ; g_x_ptr
 
-    ; --- Prologue: super-block 0 hdr + qs + X_lo, then load qh into R52..R55! ---
+    ; --- Prologue: super-block 0 hdr + qs + X_lo ---
     S_LDG_E_128         R52, R106, 0,  CTRL_WR(1, 1)        ; hdr (bar 1)
     S_LDG_E_128         R48, R108, 0,  CTRL_WR(0, 1)        ; qs  (bar 0)
     S_LDG_E_128         R32, R104, 0,  CTRL_WR(4, 1), PRED_P0
@@ -1459,17 +1468,21 @@ KERNEL k_moe_grouped_q5k_hmma
     S_LDG_E_128         R44, R104, 48, CTRL_WR(4, 2), PRED_P0
 
     EMIT_PF_Q4K_UNPACK_HDR 2
+%if %2
     ; Load qh[16B] (in same 128B L1 cache line as hdr!) into freed R52..R55 on bar 1
     S_LDG_E_128         R52, R106, 16, CTRL_WR(1, 1), PRED_NP6
     S_LDG_E_128         R52, R106, 32, CTRL_WR(1, 1), PRED_P6
 
     EMIT_PF_Q5K_DEQUANT_16_STORE 0, 3                       ; wait bar 0 (qs) + bar 1 (qh)
+%else
+    EMIT_PF_Q4K_DEQUANT_16_STORE 0, 1                       ; wait bar 0 (qs)
+%endif
     EMIT_PF_PACK_STORE_X16 16
 
     S_IMAD_WIDE_U32_I   R104, R112, 128, R104, CTRL_WAIT(32, 1)
     S_BAR_SYNC          CTRL_ALU(6)
 
-.q5m_k_lp:
+%%k_lp:
     ; Phase A: Compute lo-half (16 HMMAs) while prefetching X_hi
     S_LDG_E_128         R32, R104, 0,  CTRL_WR(4, 1), PRED_P0
     S_LDG_E_128         R36, R104, 16, CTRL_WR(4, 1), PRED_P0
@@ -1477,7 +1490,11 @@ KERNEL k_moe_grouped_q5k_hmma
     S_LDG_E_128         R44, R104, 48, CTRL_WR(4, 2), PRED_P0
 
     EXPERT_HMMA 0
-    EMIT_PF_Q5K_DEQUANT_16_STORE 1, 0, 0x2000                       ; R48..51 & R52..55 already live!
+%if %2
+    EMIT_PF_Q5K_DEQUANT_16_STORE 1, 0, 0x2000               ; R48..51 & R52..55 already live!
+%else
+    EMIT_PF_Q4K_DEQUANT_16_STORE 1, 0, 0x2000               ; R48..51 already live!
+%endif
     EMIT_PF_PACK_STORE_X16 16, 0x2000
 
     S_IMAD_WIDE_U32_I   R104, R112, 128, R104, CTRL_WAIT(32, 1)
@@ -1486,13 +1503,19 @@ KERNEL k_moe_grouped_q5k_hmma
     ; Phase B: Compute hi-half (16 HMMAs) while prefetching next chunk
     S_IADD3_I           R110, R110, 1, RZ, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_LT, P4, R110, R111, CTRL_YLD(13)
-    S_BRA               .q5m_no_pf, PRED_NP4, CTRL_ALU(5)
+    S_BRA               %%no_pf, PRED_NP4, CTRL_ALU(5)
 
     S_LOP3_I            R0, R110, 3, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P5, R0, 0, CTRL_YLD(13)
-    ; If new super-block (P5): blk += 176, qs += 80 (skip 16B hdr + 32B qh); else qs += 32
+%if %2
+    ; Q5_K: new super-block -> blk += 176, qs += 80 (skip 16B hdr + 32B qh); else qs += 32
     S_IMAD_WIDE_U32_I   R106, R112, Q5K_BLOCK_BYTES, R106, CTRL_ALU(1), PRED_P5
     S_IMAD_WIDE_U32_I   R108, R112, 80, R108, CTRL_ALU(1), PRED_P5
+%else
+    ; Q4_K: new super-block -> blk += 144, qs += 48 (skip 16B hdr); else qs += 32
+    S_IMAD_WIDE_U32_I   R106, R112, Q4K_BLOCK_BYTES, R106, CTRL_ALU(1), PRED_P5
+    S_IMAD_WIDE_U32_I   R108, R112, 48, R108, CTRL_ALU(1), PRED_P5
+%endif
     S_IMAD_WIDE_U32_I   R108, R112, 32, R108, CTRL_ALU(6), PRED_NP5
 
     S_LDG_E_128         R52, R106, 0,  CTRL_WR(1, 1), PRED_P5 ; next hdr (R52..55 dead at c==3!)
@@ -1502,24 +1525,30 @@ KERNEL k_moe_grouped_q5k_hmma
     S_LDG_E_128         R40, R104, 32, CTRL_WR(4, 1), PRED_P0
     S_LDG_E_128         R44, R104, 48, CTRL_WR(4, 2), PRED_P0
 
-.q5m_no_pf:
+%%no_pf:
     EXPERT_HMMA 0x2000
-    S_BRA               .q5m_ep, PRED_NP4, CTRL_ALU(5)
+    S_BRA               %%ep, PRED_NP4, CTRL_ALU(5)
 
-    S_BRA               .q5m_same_sb, PRED_NP5, CTRL_ALU(5)
+    S_BRA               %%same_sb, PRED_NP5, CTRL_ALU(5)
     EMIT_PF_Q4K_UNPACK_HDR 2
+%if %2
     S_LDG_E_128         R52, R106, 16, CTRL_WR(1, 1), PRED_NP6
     S_LDG_E_128         R52, R106, 32, CTRL_WR(1, 1), PRED_P6
-.q5m_same_sb:
+%endif
+%%same_sb:
+%if %2
     EMIT_PF_Q5K_DEQUANT_16_STORE 0, 3
+%else
+    EMIT_PF_Q4K_DEQUANT_16_STORE 0, 1
+%endif
     EMIT_PF_PACK_STORE_X16 16
 
     S_IMAD_WIDE_U32_I   R104, R112, 128, R104, CTRL_WAIT(32, 1)
     S_BAR_SYNC          CTRL_ALU(6)
-    S_BRA               .q5m_k_lp, PRED_PT, CTRL_ALU(5)
+    S_BRA               %%k_lp, PRED_PT, CTRL_ALU(5)
 
     ; --- Tile Epilogue: load slot & prob, multiply prob, scatter to moe_out[slot, m] ---
-.q5m_ep:
+%%ep:
     EMIT_PF_TRANSPOSE_TO_SMEM
 
     S_MOV_C0            R12, 0x160, CTRL_ALU(1)             ; moe_out_va
@@ -1537,10 +1566,10 @@ KERNEL k_moe_grouped_q5k_hmma
     S_IMAD_WIDE_U32_I   R12, R21, 4, R12, CTRL_ALU(1)       ; &moe_out[0, m_glob]
     S_MOV_I             R25, 0, CTRL_ALU(6)                 ; iter = 0..7
 
-.q5m_ep_lp:
+%%ep_lp:
     S_IADD3_R           R26, R113, R20, RZ, CTRL_ALU(6)     ; t_loc
     S_ISETP_U32_R       CMP_LT, P0, R26, R120, CTRL_YLD(13)
-    S_BRA               .q5m_ep_tile_end, PRED_NP0, CTRL_ALU(5)
+    S_BRA               %%ep_tile_end, PRED_NP0, CTRL_ALU(5)
 
     S_IADD3_R           R26, R121, R26, RZ, CTRL_ALU(6)     ; idx = off + t_loc
     S_IMAD_WIDE_U32_I   R40, R26, 4, R14, CTRL_ALU(1)       ; &sorted_slot[idx] (does not clobber R28!)
@@ -1572,12 +1601,16 @@ KERNEL k_moe_grouped_q5k_hmma
     S_IADD3_I           R20, R20, 8, RZ, CTRL_ALU(1)
     S_IADD3_I           R25, R25, 1, RZ, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_LT, P1, R25, 8, CTRL_YLD(13)
-    S_BRA               .q5m_ep_lp, PRED_P1, CTRL_ALU(5)
+    S_BRA               %%ep_lp, PRED_P1, CTRL_ALU(5)
 
-.q5m_ep_tile_end:
+%%ep_tile_end:
     S_NOP               CTRL_WAIT(4, 1)                     ; wait final STG rd_bar 2
-.q5m_done:
+%%done:
     FINISH
+%endmacro
+
+MOE_GROUPED_DOWN_HMMA k_moe_grouped_q5k_hmma, 1
+MOE_GROUPED_DOWN_HMMA k_moe_grouped_q4k_down_hmma, 0
 
 ; ============================================================================
 ; 6. k_moe_scatter_add

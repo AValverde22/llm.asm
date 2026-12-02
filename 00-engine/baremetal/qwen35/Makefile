@@ -19,7 +19,7 @@ $(BUILD)/q8_imma.inc: $(QWEN35)/base_kernels/kernels_prefill_sm86.asm | $(BUILD)
 $(BUILD)/decode_quant.inc: $(QWEN35)/base_kernels/kernels_q4k_dp4a_sm86.asm | $(BUILD)
 	awk '/^; KERNEL / { keep = ($$3 == "1:" || $$3 == "6:") } /^%macro EMIT_Q4K_DP4A_COMPUTE/ { macro = 1 } /^%macro EMIT_Q6K_DP4A_LD_A/ { keep = 1 } keep || macro { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print } /^%endmacro/ { macro = 0 }' $< > $@
 
-$(BUILD)/kernels.o: $(QWEN35)/kernels.asm $(BUILD)/decode_quant.inc $(BUILD)/q8_imma.inc | $(BUILD)
+$(BUILD)/kernels.o: $(QWEN35)/kernels.asm $(wildcard $(QWEN35)/kernels_*.asm $(QWEN35)/*.inc) $(BUILD)/decode_quant.inc $(BUILD)/q8_imma.inc | $(BUILD)
 	$(ASM) -o $@ $<
 
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
@@ -31,7 +31,7 @@ $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/pretok.o: $(SHARED)/pretok.asm $(SHARED)/unicode.inc | $(BUILD)
 	(cd $(SHARED) && nasm -Werror -f elf64 -o $(CURDIR)/$@ pretok.asm)
 
-$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm | $(BUILD)
+$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm $(wildcard $(QWEN35)/host_*.asm $(QWEN35)/gguf_*.asm) | $(BUILD)
 	$(ASM) -o $@ $<
 
 $(BUILD)/qwen35_bm.elf: bm_qwen35.ld $(BUILD)/bm_qwen35_main.o $(BUILD)/kernels.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o

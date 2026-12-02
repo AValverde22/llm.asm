@@ -1499,6 +1499,267 @@ KERNEL k_moe_down_q5k_accum
     FINISH
 
 ; ============================================================================
+; 8b. k_moe_down_q4k_accum
+;     4-Rows/CTA (1 Warp/Row, ZERO End-BAR.SYNC!) + SMEM-Cached sids/sprob +
+;     2-Stage Software Pipelined Q4_K Across Experts (K==512 fast path + general)!
+;     grid = ((N + 3) / 4, batch, 1), block = 128, regs = 64, shmem = 0x400
+;     Same c0[0x160..0x19b] ABI as k_moe_down_q5k_accum (row_stride = (K/256)*144).
+; ============================================================================
+%macro EMIT_Q4K_COMPUTE_STAGE 4
+    ; %1 = hdr_base (12 or 48), %2 = qs_reg (30 or 52), %3 = weight wait mask (2 or 4),
+    ; %4 = init_dot (1=write R29 fresh, 0=accum into R29).
+    ; Persistent regs read: R2(B0), R4(B1), R42(B0H), R43(B1H), R16..23(x), P4, P5.
+    ; Scratch modified: hdr_base+1/2, R24..27, R31..36, R46, R29.
+    S_SHF_R_U32_I       R31, %2, 16, CTRL_WAIT(%3, 1)
+    S_LOP3_3I           R24, %2,  0x000f, R2,  LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R25, %2,  0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(2)
+    S_LOP3_3I           R26, R31, 0x000f, R2,  LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R27, R31, 0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(1)
+    S_FADD_I            R24, R24, F32_NEG_MAGIC_B0, CTRL_ALU(1)
+    S_FADD_I            R25, R25, F32_NEG_MAGIC_B1, CTRL_ALU(2)
+    S_FADD_I            R26, R26, F32_NEG_MAGIC_B0, CTRL_ALU(1)
+    S_FADD_I            R27, R27, F32_NEG_MAGIC_B1, CTRL_ALU(2)
+
+    S_FMUL_R            R32, R24, R16, CTRL_WAIT(8, 1)
+    S_FMUL_R            R33, R25, R17, CTRL_ALU(1)
+    S_FADD_R            R34, R16, R17, CTRL_ALU(1)
+    S_FADD_R            R35, R18, R19, CTRL_ALU(1)
+    S_LOP3_3I           R24, %2,  0x00f0, R42, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R25, %2,  0xf000, R43, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_FFMA_R            R32, R26, R18, R32, CTRL_ALU(1)
+    S_FFMA_R            R33, R27, R19, R33, CTRL_ALU(1)
+    S_LOP3_3I           R26, R31, 0x00f0, R42, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R27, R31, 0xf000, R43, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_FADD_R            R34, R34, R35, CTRL_ALU(1)
+    S_FADD_I            R24, R24, F32_NEG_MAGIC_B0H, CTRL_ALU(1)
+    S_FADD_I            R25, R25, F32_NEG_MAGIC_B1H, CTRL_ALU(1)
+    S_FADD_R            R32, R32, R33, CTRL_ALU(1)
+    S_FADD_I            R26, R26, F32_NEG_MAGIC_B0H, CTRL_ALU(1)
+    S_FADD_I            R27, R27, F32_NEG_MAGIC_B1H, CTRL_ALU(2)
+
+    S_FMUL_R            R35, R24, R20, CTRL_WAIT(16, 1)
+    S_FMUL_R            R33, R25, R21, CTRL_ALU(1)
+    S_FADD_R            R36, R20, R21, CTRL_ALU(1)
+    S_FADD_R            R31, R22, R23, CTRL_ALU(1)
+    S_SHF_R_U32_I       R24, (%1 + 1), 2, CTRL_ALU(1), PRED_P4
+    S_SHF_R_U32_I       R25, (%1 + 2), 2, CTRL_ALU(1), PRED_P4
+    S_FFMA_R            R35, R26, R22, R35, CTRL_ALU(1)
+    S_FFMA_R            R33, R27, R23, R33, CTRL_ALU(1)
+    S_SHF_R_U32_I       R46, (%1 + 3), 4, CTRL_ALU(1), PRED_P4
+    S_LOP3_I            R24, R24, 0x30303030, LOP3_AND, CTRL_ALU(1), PRED_P4
+    S_FADD_R            R36, R36, R31, CTRL_ALU(1)
+    S_LOP3_I            R25, R25, 0x30303030, LOP3_AND, CTRL_ALU(1), PRED_P4
+    S_FADD_R            R35, R35, R33, CTRL_ALU(1)
+    S_F16_TO_F32_H0     R26, (%1 + 0), CTRL_ALU(1)
+    S_LOP3_3I           (%1 + 1), (%1 + 3), 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
+    S_F16_TO_F32_H1     R27, (%1 + 0), CTRL_ALU(1)
+    S_LOP3_3I           (%1 + 2), R46,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+
+    S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
+    S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
+
+    S_LOP3_3I           R24, (%1 + 1), 0x003f, R2, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R25, (%1 + 2), 0x003f, R2, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R31, (%1 + 1), 0x3f00, R4, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R46, (%1 + 2), 0x3f00, R4, LOP3_AB_OR_C, CTRL_ALU(2)
+    S_FADD_I            R24, R24, F32_NEG_MAGIC_B0, CTRL_ALU(1)
+    S_FADD_I            R25, R25, F32_NEG_MAGIC_B0, CTRL_ALU(1)
+    S_FADD_I            R31, R31, F32_NEG_MAGIC_B1, CTRL_ALU(1)
+    S_FADD_I            R46, R46, F32_NEG_MAGIC_B1, CTRL_ALU(2)
+
+    S_FMUL_R            R32, R24, R32, CTRL_ALU(1)
+    S_FMUL_R            R34, R25, R34, CTRL_ALU(4)
+    S_FFMA_R            R32, R31, R35, R32, CTRL_ALU(1)
+    S_FFMA_R            R34, R46, R36, R34, CTRL_ALU(4)
+%if %4 == 1
+    S_FMUL_R            R29, R26, R32, CTRL_ALU(4)
+    S_FFMA_NEGA_R       R29, R27, R34, R29, CTRL_ALU(4)
+%else
+    S_FFMA_R            R29, R26, R32, R29, CTRL_ALU(4)
+    S_FFMA_NEGA_R       R29, R27, R34, R29, CTRL_ALU(4)
+%endif
+%endmacro
+
+KERNEL k_moe_down_q4k_accum
+    S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)   ; cta_x
+    S_S2R               R44, SR_CTAID_Y, CTRL_WR(2, 1)  ; tok (0..batch-1)
+    S_MOV_C0            R40, 0x194, CTRL_ALU(1)         ; topk
+    S_MOV_C0            R45, 0x190, CTRL_ALU(1)         ; row_stride
+    S_MOV_C0            R47, 0x188, CTRL_ALU(1)         ; N
+    S_MOV_C0            R54, 0x160, CTRL_ALU(1)         ; w_va
+    S_MOV_C0            R55, 0x164, CTRL_ALU(1)
+    S_MOV_C0            R56, 0x168, CTRL_ALU(1)         ; x_va
+    S_MOV_C0            R57, 0x16c, CTRL_ALU(1)
+    S_MOV_C0            R58, 0x18c, CTRL_ALU(1)         ; K
+    S_MOV_I             R28, 1, CTRL_ALU(1)
+    S_MOV_I             R37, F32_ZERO, CTRL_ALU(1)      ; row_acc = 0.0f
+    S_MOV_I             R2,  F32_MAGIC_B0, CTRL_ALU(1)
+    S_MOV_I             R4,  F32_MAGIC_B1, CTRL_ALU(1)
+    S_MOV_I             R42, F32_MAGIC_B0H, CTRL_ALU(1)
+    S_MOV_I             R43, F32_MAGIC_B1H, CTRL_ALU(4)
+
+    ; Cooperatively cache sids[tok, 0..topk-1] & sprob[tok, 0..topk-1] in SMEM ONCE!
+    S_ISETP_U32_I       CMP_GE, P1, R0, 32, CTRL_WAIT_YLD(7, 13)
+    S_BRA               .q4dn_smem_wait, PRED_P1, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_LT, P0, R0, R40, CTRL_YLD(13)
+    S_IMAD_R            R5, R44, R40, R0, CTRL_ALU(6)
+    S_MOV_C0            R16, 0x178, CTRL_ALU(1)
+    S_MOV_C0            R17, 0x17c, CTRL_ALU(1)
+    S_MOV_C0            R18, 0x180, CTRL_ALU(1)
+    S_MOV_C0            R19, 0x184, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R16, R5, 4, R16, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R18, R5, 4, R18, CTRL_ALU(6)
+    S_LDG_E             R12, R16, 0, CTRL_WR(3, 1), PRED_P0
+    S_LDG_E             R13, R18, 0, CTRL_WR(4, 1), PRED_P0
+    S_SHL_I             R14, R0, 2, CTRL_ALU(6)
+    S_STS               R14, 0,   R12, CTRL_WAIT(8, 1),  PRED_P0
+    S_STS               R14, 128, R13, CTRL_WAIT(16, 4), PRED_P0
+.q4dn_smem_wait:
+    S_BAR_SYNC          CTRL_ALU(6)
+
+    ; Assign 1 row per warp (4 rows/CTA): no more BAR.SYNC needed!
+    S_SHF_R_U32_I       R38, R0, 5, CTRL_ALU(1)         ; warp (0..3)
+    S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6) ; lane (0..31)
+    S_IMAD_I            R1, R1, 4, R38, CTRL_ALU(6)     ; row = cta_x*4 + warp
+    S_ISETP_U32_R       CMP_GE, P0, R1, R47, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+
+    S_ISETP_U32_I       CMP_GE, P4, R0, 16, CTRL_ALU(1)
+    S_LOP3_I            R5, R0, 8, LOP3_AND, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P5, R5, 0, CTRL_ALU(1)
+
+    ; Precompute Q4_K qs lane offset ONCE: R39 = 16 + lane*4
+    S_SHL_I             R39, R0, 2, CTRL_ALU(6)
+    S_IADD3_I           R39, R39, 16, RZ, CTRL_ALU(1)
+
+    ; Base x_ptr for (tok, rank=0, lane): x_va + (tok*topk*K + c*64 + off4)*4
+    S_IMAD_R            R15, R44, R40, RZ, CTRL_ALU(6)  ; tok * topk
+    S_IMAD_R            R15, R15, R58, RZ, CTRL_ALU(6)  ; tok * topk * K
+    S_IMAD_WIDE_U32_I   R56, R15, 4, R56, CTRL_ALU(6)
+    S_SHF_R_U32_I       R15, R0, 3, CTRL_ALU(1)         ; c = lane >> 3
+    S_LOP3_I            R20, R0, 7, LOP3_AND, CTRL_ALU(6) ; lane & 7
+    S_SHL_I             R20, R20, 4, CTRL_ALU(6)        ; off4 * 4 bytes
+    S_IMAD_I            R15, R15, 256, R20, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R56, R15, 1, R56, CTRL_ALU(6)   ; x_tok_lane_base!
+
+    ; Fast 2-stage pipelined path for K == 512 (Qwen3.6-35B-A3B: 2 superblocks/expert)!
+    S_ISETP_U32_I       CMP_EQ, P0, R58, 512, CTRL_YLD(13)
+    S_BRA               .q4dn_gen, PRED_NP0, CTRL_ALU(5)
+
+    ; --- K == 512 2-Stage Pipelined Loop Across All topk Experts ---
+    S_LDS               R59, RZ, 0,   CTRL_WR(5, 1)     ; eid[0] (bar 5)
+    S_LDS               R41, RZ, 128, CTRL_WR(5, 1)     ; prob[0] (bar 5)
+    S_MOV_R             R8,  R56, CTRL_ALU(1)
+    S_MOV_R             R9,  R57, CTRL_ALU(1)
+    S_MOV_I             R38, 0, CTRL_ALU(4)             ; rank = 0
+
+    S_IMAD_R            R59, R59, R47, R1, CTRL_WAIT(32, 6) ; eid[0]*N + row
+    S_IMAD_WIDE_U32_R   R6,  R59, R45, R54, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R10, R39, 1, R6, CTRL_ALU(6)
+
+    ; Prologue: load expert 0 Stage A (blk 0) + x[0, 0]
+    S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
+    S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
+    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+
+.q4_512_lp:
+    ; 1. Issue Stage B (blk 1 of current expert at +144) overlapped with Stage A compute!
+    S_LDG_E_128         R48, R6,  Q4K_BLOCK_BYTES, CTRL_WR_RD_WAIT(2, 0, 0, 1)
+    S_LDG_E             R52, R10, Q4K_BLOCK_BYTES, CTRL_WR_RD_WAIT(2, 0, 0, 2)
+
+    ; 2. Compute Stage A (blk 0 -> R29 fresh)
+    EMIT_Q4K_COMPUTE_STAGE 12, 30, 2, 1
+
+    ; 3. Issue x[r, 1] (L1-resident) and advance R8:R9 by 512*4 = 2048 bytes (wait rd bar 0!)
+    S_LDG_E_128         R16, R8, 1024, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128         R20, R8, 1152, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    S_IMAD_WIDE_U32_I   R8,  R28, 2048, R8, CTRL_WAIT(1, 1)
+
+    ; 4. Advance rank and prefetch NEXT expert's Stage A (blk 0) overlapped with Stage B compute!
+    S_IADD3_I           R38, R38, 1, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R38, R40, CTRL_YLD(13)
+    S_SHL_I             R60, R38, 2, CTRL_ALU(6), PRED_P1
+    S_LDS               R59, R60, 0, CTRL_WR(5, 4), PRED_P1 ; eid[r+1] (bar 5)
+    S_IMAD_R            R59, R59, R47, R1,  CTRL_WAIT(32, 6), PRED_P1
+    S_IMAD_WIDE_U32_R   R6,  R59, R45, R54, CTRL_ALU(6), PRED_P1
+    S_IMAD_WIDE_U32_I   R10, R39, 1, R6,    CTRL_ALU(6), PRED_P1
+    S_LDG_E_128         R12, R6,  0, CTRL_WR_RD_WAIT(1, 0, 0, 1), PRED_P1
+    S_LDG_E             R30, R10, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), PRED_P1
+
+    ; 5. Compute Stage B (blk 1 -> accumulate into R29; hides next expert Stage A load!)
+    EMIT_Q4K_COMPUTE_STAGE 48, 52, 4, 0
+
+    ; 6. row_acc += prob[r] * dot_e (bar 5 clean for prob[r] from prev iter!)
+    S_FFMA_R            R37, R29, R41, R37, CTRL_ALU(4)
+    S_BRA               .q4dn_reduce, PRED_NP1, CTRL_ALU(5)
+
+    ; 7. Load prob[r+1] + x[r+1, 0] and loop!
+    S_LDS               R41, R60, 128, CTRL_WR(5, 1)
+    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    S_NOP               CTRL_WAIT(33, 1)
+    S_BRA               .q4_512_lp, PRED_PT, CTRL_ALU(5)
+
+.q4dn_gen:
+    ; General K % 256 == 0 path (e.g. K=256 in unit tests)
+    S_MOV_I             R38, 0, CTRL_ALU(1)             ; rank = 0
+    S_MOV_R             R8,  R56, CTRL_ALU(1)
+    S_MOV_R             R9,  R57, CTRL_ALU(4)
+    S_SHF_R_U32_I       R50, R58, 8, CTRL_ALU(6)        ; n_blks = K / 256
+.q4gen_rank_lp:
+    S_SHL_I             R60, R38, 2, CTRL_ALU(6)
+    S_LDS               R59, R60, 0,   CTRL_WR(5, 1)    ; eid
+    S_LDS               R41, R60, 128, CTRL_WR(5, 4)    ; prob
+    S_IMAD_R            R59, R59, R47, R1, CTRL_WAIT(32, 6)
+    S_IMAD_WIDE_U32_R   R6,  R59, R45, R54, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R10, R39, 1, R6, CTRL_ALU(6)
+    S_MOV_R             R3,  R50, CTRL_ALU(1)
+    S_MOV_I             R29, F32_ZERO, CTRL_ALU(4)
+.q4gen_blk_lp:
+    S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
+    S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
+    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
+    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
+    EMIT_Q4K_COMPUTE_STAGE 12, 30, 2, 0
+    S_BRA               .q4gen_blk_lp, PRED_P1, CTRL_ALU(5)
+
+    S_FFMA_R            R37, R29, R41, R37, CTRL_ALU(4)
+    S_IADD3_I           R38, R38, 1, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P0, R38, R40, CTRL_YLD(13)
+    S_BRA               .q4gen_rank_lp, PRED_P0, CTRL_ALU(5)
+
+.q4dn_reduce:
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R20, R37, _d, CTRL_WR(1, 4)
+        S_FADD_R        R37, R37, R20, CTRL_WAIT(2, 6)
+        %assign _d (_d >> 1)
+    %endrep
+
+    S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+
+    S_MOV_C0            R6,  0x170, CTRL_ALU(1)         ; y_va
+    S_MOV_C0            R7,  0x174, CTRL_ALU(1)
+    S_MOV_C0            R15, 0x198, CTRL_ALU(4)         ; add_res
+    S_IMAD_R            R12, R44, R47, R1, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R12, 4, R6, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P2, R15, 0, CTRL_YLD(13)
+    S_BRA               .q4_store, PRED_P2, CTRL_ALU(5)
+    S_LDG_E             R20, R6, 0, CTRL_WR(1, 4)
+    S_FADD_R            R37, R37, R20, CTRL_WAIT(2, 6)
+.q4_store:
+    S_STG_E             R6, 0, R37, CTRL_ALU(6)
+    FINISH
+
+; ============================================================================
 ; 9. k_gemv_q6k_1w (4 Rows/CTA, 128 Threads, 48 Regs, Zero-I2FP, LM Head)
 ;    grid = ((M + 3) / 4, batch, 1), block = 128, regs = 48, shmem = 0x400
 ;    c0[0x160] u64 w_va, c0[0x168] u64 x_va, c0[0x170] u64 y_va
