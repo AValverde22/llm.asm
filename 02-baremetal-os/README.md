@@ -176,6 +176,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `threads=N` | `0` | Limit active SMP cores (`0` = all online cores) |
 | `think=0\|1` | `0` | Enable or disable Qwen3 reasoning mode |
 | `raw=0\|1` | `0` | Skip Qwen3 chat template |
+| `ctx_shift=0..90` | `0` | `0`: when the context is full the whole chat is reset (unchanged). `P > 0`: drop only the oldest whole turns and keep the newest ones that fit in P% of the context (the first 4 tokens always stay). The KV-cache is moved in place, not recomputed, so it is instant; the kept turns are approximate. `raw=1` and the qwen35 kernel (its DeltaNet state cannot be rolled back) still reset |
 | `single_turn=0\|1` | `0` | Disable multi-turn KV-cache retention (`0` = multi-turn chat by default) |
 | `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy) |
 | `topp=F` | `0.95` | Top-p threshold |
