@@ -330,6 +330,12 @@ ga102_run_qwen35:
     rep movsb
     sfence
 
+    ; Zero shared HUD metrics struct
+    lea rdi,[q35_hud_metrics]
+    xor eax,eax
+    mov ecx,128/8
+    rep stosq
+
     ; Populate bm_env struct
     lea rbx,[q35_env]
     mov rax,[q35_gguf_pa]
@@ -362,6 +368,14 @@ ga102_run_qwen35:
     mov [rbx+104],rax
     movzx eax,word [timer_port]
     mov [rbx+112],rax
+    lea rax,[tui_draw_chrome]
+    mov [rbx+120],rax
+    lea rax,[tui_clear_chat]
+    mov [rbx+128],rax
+    lea rax,[tui_hud_refresh]
+    mov [rbx+136],rax
+    lea rax,[q35_hud_metrics]
+    mov [rbx+144],rax
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx
@@ -369,6 +383,7 @@ ga102_run_qwen35:
     call rax
 
     ; If user typed /shell, restore 1x console mode cleanly
+    mov byte [tui_active],0
     mov byte [font_scale],1
     mov dword [scroll_top],0
     mov dword [background],0x000a0f18

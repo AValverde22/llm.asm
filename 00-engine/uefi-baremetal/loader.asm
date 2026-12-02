@@ -480,6 +480,7 @@ crc32:
 %include "gpu/ga102_m2.inc"
 %ifdef QWEN35_ENGINE
 %include "gpu/ga102_qwen35.inc"
+%include "gpu/tui_hud.inc"
 %else
 %include "gpu/ga102_m3.inc"
 %endif

@@ -272,6 +272,28 @@ bm_sys_cur:     resq 1
 bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
-q35_env:        resq 16
+q35_env:        resq 20
+; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
+vp_x0:          resd 1
+vp_x1:          resd 1
+vp_y1:          resd 1
+tui_active:     resb 1
+hud_cur_gpu_pct: resb 1
+hud_idle_cnt:   resb 1
+resb 1
+hud_pcie_gen:   resd 1
+hud_pcie_width: resd 1
+hud_pstate_num: resd 1
+hud_temp_c:     resd 1
+hud_pm_last:    resd 1
+hud_idle_pm:    resd 1
+hud_uptime_ticks: resq 1
+hud_wait_busy:  resq 1
+hud_wait_tot:   resq 1
+hud_gpu_hist:   resb 40
+hud_tps_hist:   resb 32
+hud_str_buf:    resb 32
+reserve_align 64
+q35_hud_metrics: resb 128
 reserve_align 4096
 q35_sb_buf:     resb 4096

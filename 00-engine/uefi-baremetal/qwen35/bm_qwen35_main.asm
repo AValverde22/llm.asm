@@ -61,6 +61,25 @@ extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 %define ENV_REBOOT          96
 %define ENV_POWEROFF        104
 %define ENV_TIMER_PORT      112
+%define ENV_TUI_INIT        120
+%define ENV_TUI_CLEAR       128
+%define ENV_HUD_REFRESH     136
+%define ENV_HUD_METRICS     144
+
+; Shared HUD metrics struct offsets (matches gpu/tui_hud.inc)
+%define HM_CTX_POS          0
+%define HM_CTX_MAX          8
+%define HM_CUR_TPS10        16
+%define HM_PEAK_TPS10       24
+%define HM_TOTAL_GEN        32
+%define HM_TURNS            40
+%define HM_LAYERS           48
+%define HM_EXPERTS          56
+%define HM_WTS_MB           64
+%define HM_KV_MB            72
+%define HM_INFERRING        80
+%define HM_THINK_ON         84
+%define HM_IS_35B           88
 
 global bm_qwen35_entry
 global sys_write_all
@@ -82,11 +101,11 @@ bm_qwen35_entry:
     mov [bm_saved_rsp],rsp
     fninit
 
-    ; Default engine configuration (8K FP16 KV, IMMA Tensor Cores, greedy decode, no-think)
+    ; Default engine configuration (64K FP16 KV, IMMA Tensor Cores, greedy decode, no-think)
     mov byte [use_imma],1
     mov byte [kv_half],1
     mov dword [device],0
-    mov qword [max_seq],8192
+    mov qword [max_seq],65536
     mov qword [gen_count],192
     mov byte [no_think],1
     mov byte [raw_mode],0
@@ -114,16 +133,38 @@ bm_qwen35_entry:
     lea rdi,[k_bm_ready]
     call sys_write_str
 
-    ; Enter crisp 1280x800 GOP Chat UI (select header for 35B MoE vs 0.8B Dense)
-    lea rdi,[k_hdr_08b]
-    cmp qword [experts],0
-    je .enter_ui
-    lea rdi,[k_hdr_35b]
-.enter_ui:
-    mov rax,[bm_env_ptr]
-    call [rax+ENV_UI_ENTER]
+    ; Populate shared HUD metrics struct (exact geometry + VRAM breakdown + 64K ctx)
+    mov rbx,[bm_env_ptr]
+    mov rbx,[rbx+ENV_HUD_METRICS]
+    mov qword [rbx+HM_CTX_POS],0
+    mov rax,[max_seq]
+    mov [rbx+HM_CTX_MAX],rax
+    mov rax,[nlayer]
+    mov [rbx+HM_LAYERS],rax
+    mov rcx,[experts]
+    mov [rbx+HM_EXPERTS],rcx
+    xor edx,edx
+    test rcx,rcx
+    setnz dl
+    mov [rbx+HM_IS_35B],edx
+    mov rax,[data_bytes]
+    shr rax,20
+    mov [rbx+HM_WTS_MB],rax
+    ; Exact FP16 KV MiB = (nlayer - nlinear) * 2 * kv_bytes / 1 MiB
+    mov rax,[nlayer]
+    sub rax,[nlinear]
+    shl rax,1
+    imul rax,[kv_bytes]
+    shr rax,20
+    mov [rbx+HM_KV_MB],rax
+    mov dword [rbx+HM_INFERRING],0
+    mov dword [rbx+HM_THINK_ON],0
 
-    mov edi,0x003fb950
+    ; Launch full 1280x800 llm.asm split-pane TUI + live nvtop GPU HUD!
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_TUI_INIT]
+
+    mov edi,0x004ade80
     call bm_set_fg
     lea rdi,[k_banner_08b]
     cmp qword [experts],0
@@ -131,7 +172,7 @@ bm_qwen35_entry:
     lea rdi,[k_banner_35b]
 .ban_go:
     call sys_write_str
-    mov edi,0x008b949e
+    mov edi,0x007d8ea3
     call bm_set_fg
     lea rdi,[k_banner_sub]
     call sys_write_str
@@ -141,7 +182,7 @@ bm_qwen35_entry:
     call sys_write_str
 
     ; Automatic 1-prompt boot smoke test on real RTX 3090!
-    mov edi,0x003fb950
+    mov edi,0x004ade80
     call bm_set_fg
     lea rdi,[k_ui_you]
     call sys_write_str
@@ -157,7 +198,7 @@ bm_qwen35_entry:
 
     ; Interactive multi-turn Chat Loop (PS/2 keyboard in noVNC + COM1 serial!)
 .chat_lp:
-    mov edi,0x003fb950
+    mov edi,0x004ade80
     call bm_set_fg
     lea rdi,[k_ui_you]
     call sys_write_str
@@ -180,13 +221,10 @@ bm_qwen35_entry:
     test eax,eax
     jz .chk_think
     call clear_state
-    lea rdi,[k_hdr_08b]
-    cmp qword [experts],0
-    je .re_ui
-    lea rdi,[k_hdr_35b]
-.re_ui:
-    mov rax,[bm_env_ptr]
-    call [rax+ENV_UI_ENTER]
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    mov qword [rcx+HM_CTX_POS],0
+    call [rbx+ENV_TUI_CLEAR]
     jmp .chat_lp
 
 .chk_think:
@@ -196,7 +234,15 @@ bm_qwen35_entry:
     test eax,eax
     jz .chk_stats
     xor byte [no_think],1
-    mov edi,0x008b949e
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    xor eax,eax
+    cmp byte [no_think],0
+    sete al
+    mov [rcx+HM_THINK_ON],eax
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+    mov edi,0x007d8ea3
     call bm_set_fg
     lea rdi,[k_think_off]
     cmp byte [no_think],0
@@ -376,10 +422,26 @@ bm_run_turn:
     mov edi,0x00e6edf3
     call bm_set_fg
 
+    ; Mark HUD state = PREFILL (1) & refresh live nvtop telemetry!
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    mov dword [rcx+HM_INFERRING],1
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+
     ; Batched Tensor Core prefill in chunks of up to 512 tokens!
     lea rsi,[text_ids]
     mov rdx,[processed]
     call bm_prefill_ids
+
+    ; Mark HUD state = DECODE (2) & refresh before decode timing starts!
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [rcx+HM_CTX_POS],rax
+    mov dword [rcx+HM_INFERRING],2
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
 
     ; Start ACPI PM timer right before greedy head + decode loop!
     mov qword [rsp+8],0
@@ -413,6 +475,39 @@ bm_run_turn:
     add [rsp+8],rcx
     mov [rsp+16],eax
 .no_t1:
+    ; Live HUD refresh every 12 tokens (excluding HUD draw time from tok/s!)
+    mov rax,[rsp+24]
+    xor edx,edx
+    mov ecx,12
+    div rcx
+    test edx,edx
+    jnz .no_live_hud
+    mov rbx,[bm_env_ptr]
+    mov r14,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [r14+HM_CTX_POS],rax
+    mov rcx,[rsp+8]
+    test rcx,rcx
+    jz .do_live_hud
+    mov rax,[rsp+24]
+    mov rdx,35795450
+    mul rdx
+    div rcx
+    mov [r14+HM_CUR_TPS10],rax
+    cmp rax,[r14+HM_PEAK_TPS10]
+    jbe .do_live_hud
+    mov [r14+HM_PEAK_TPS10],rax
+.do_live_hud:
+    xor edi,edi
+    call [rbx+ENV_HUD_REFRESH]
+    ; Re-anchor ACPI PM timer so HUD redraw never penalizes tok/s!
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    test dx,dx
+    jz .no_live_hud
+    in eax,dx
+    mov [rsp+16],eax
+.no_live_hud:
     mov rax,[rsp+24]
     cmp rax,[rsp+0]
     jae .commit_last
@@ -435,7 +530,36 @@ bm_run_turn:
 .gen_end:
     lea rdi,[newline]
     call sys_write_str
-    ; Print amber metrics: [XX tok | XXX.X tok/s | ctx=YYY/8192]
+    ; Compute final tenths of tok/s & update HUD metrics + sparklines!
+    xor r14d,r14d                       ; final tps10
+    mov rcx,[rsp+8]
+    test rcx,rcx
+    jz .upd_hud_fin
+    mov rax,[rsp+24]
+    mov rdx,35795450
+    mul rdx
+    div rcx
+    mov r14,rax
+.upd_hud_fin:
+    mov rbx,[bm_env_ptr]
+    mov r15,[rbx+ENV_HUD_METRICS]
+    mov rax,[position]
+    mov [r15+HM_CTX_POS],rax
+    mov rax,[rsp+24]
+    add [r15+HM_TOTAL_GEN],rax
+    inc qword [r15+HM_TURNS]
+    mov dword [r15+HM_INFERRING],0
+    test r14,r14
+    jz .hud_ref_fin
+    mov [r15+HM_CUR_TPS10],r14
+    cmp r14,[r15+HM_PEAK_TPS10]
+    jbe .hud_ref_fin
+    mov [r15+HM_PEAK_TPS10],r14
+.hud_ref_fin:
+    mov edi,3                           ; bit0=query_pstate, bit1=push_tps_hist
+    call [rbx+ENV_HUD_REFRESH]
+
+    ; Print amber metrics: [XX tok | XXX.X tok/s | ctx=YYY/65536]
     mov edi,0x00f59e0b
     call bm_set_fg
     lea rdi,[k_ui_stat0]
@@ -444,13 +568,9 @@ bm_run_turn:
     call sys_print_u64
     lea rdi,[k_ui_stat1]
     call sys_write_str
-    mov rcx,[rsp+8]
-    test rcx,rcx
+    test r14,r14
     jz .no_tps
-    mov rax,[rsp+24]
-    mov rdx,35795450
-    mul rdx
-    div rcx                             ; tenths of tok/s
+    mov rax,r14
     xor edx,edx
     mov rcx,10
     div rcx
@@ -721,9 +841,9 @@ k_bm_alloc:   db 'M3-Qwen3.5: Packing IMMA Q8 views, DeltaNet/KV states & decode
 k_bm_ready:   db '*** Qwen3.5 BARE-METAL ENGINE READY ON REAL RTX 3090 (ZERO LINUX!) ***',10,0
 k_hdr_35b:    db 'ZERO LINUX  |  RTX 3090 GA102 24GB  |  PURE NASM + SM86 SASS  |  Qwen3.5-35B-A3B Q4_K_M  |  /help',0
 k_hdr_08b:    db 'ZERO LINUX  |  RTX 3090 GA102 24GB  |  PURE NASM + SM86 SASS  |  Qwen3.5-0.8B Q8_0  |  /help',0
-k_banner_35b: db 'Qwen3.5-35B-A3B MoE Online on RTX 3090 (Zero Linux, Zero nvidia.ko, Zero CUDA, Zero C)',10,0
-k_banner_08b: db 'Qwen3.5-0.8B Online on RTX 3090 (Zero Linux, Zero nvidia.ko, Zero CUDA, Zero C)',10,0
-k_banner_sub: db 'Gated DeltaNet + 256-Expert MoE + IMMA/HMMA/DP4A SM86 SASS | /clear /think /stats /help',10,0
+k_banner_35b: db 'llm.asm :: Qwen3.5-35B-A3B Online (RTX 3090)',10,0
+k_banner_08b: db 'llm.asm :: Qwen3.5-0.8B Online (RTX 3090)',10,0
+k_banner_sub: db '64K FP16 KV + Gated DeltaNet + 256-MoE SASS',10,0
 k_ui_you:     db 'You> ',0
 k_ui_qwen:    db 'Qwen3.5> ',0
 k_ui_stat0:   db '[',0

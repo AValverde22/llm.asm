@@ -296,6 +296,65 @@ block_io_guid: dd 0x964e5b21
 k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
 k_q35_mib:     db ` MiB `,0
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
+; --- llm.asm TUI & nvtop GPU HUD Strings ---
+k_tui_brand:   db `llm.asm`,0
+k_tui_badge:   db `BARE-METAL OS`,0
+k_tui_m35b:    db `MODEL: Qwen3.5-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
+k_tui_m08b:    db `MODEL: Qwen3.5-0.8B Q8_0  |  24L  Dense  DeltaNet`,0
+k_tui_sub:     db `ZERO LINUX * ZERO nvidia.ko * ZERO CUDA * ZERO C * SM86 SASS`,0
+k_tui_chat35:  db ` CHAT :: Qwen3.5-35B-A3B `,0
+k_tui_chat08:  db ` CHAT :: Qwen3.5-0.8B `,0
+k_chip_th_off: db ` 64K CTX | THINK:OFF `,0
+k_chip_th_on:  db ` 64K CTX | THINK:ON  `,0
+k_st_online:   db `GPU ONLINE`,0
+k_st_prefill:  db `PREFILLING`,0
+k_st_decode:   db `INFERRING `,0
+k_hud_c1:      db ` GPU 0 :: RTX 3090 GA102 `,0
+k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
+k_hud_c3:      db ` GDDR6X MEMORY (24 GB) `,0
+k_hud_c4:      db ` INFERENCE & CONTEXT `,0
+k_hud_c5:      db ` RING-0 RUNTIME `,0
+k_hud_pcie:    db `PCIe : Gen`,0
+k_hud_x:       db ` x`,0
+k_hud_devid:   db `ID: 10DE:2204`,0
+k_hud_arch:    db `ARCH : Ampere SM86 | GSP R610`,0
+k_hud_pstat:   db `PSTAT: P`,0
+k_hud_boost:   db `(BOOST 2X | 350W)`,0
+k_hud_temp:    db `TEMP : `,0
+k_hud_degc:    db `C`,0
+k_hud_95c:     db `95C`,0
+k_hud_core:    db `CORE `,0
+k_hud_pct:     db `%`,0
+k_ax_100:      db `100`,0
+k_ax_50:       db ` 50`,0
+k_ax_0:        db `  0`,0
+k_ax_250:      db `250`,0
+k_ax_125:      db `125`,0
+k_hud_gr_idle: db `GR: IDLE     |  0xC7C0 SM86 SASS  `,0
+k_hud_gr_busy: db `GR: ACTIVE   |  QMD TENSOR GRAPH  `,0
+k_hud_vram:    db `VRAM `,0
+k_hud_used:    db `USED : `,0
+k_hud_slash:   db `/ `,0
+k_hud_mib:     db `MiB`,0
+k_hud_free:    db `FREE : `,0
+k_hud_huge:    db `MiB (2M HUGE PAGES)`,0
+k_leg_wts:     db `WTS 20.5G`,0
+k_leg_kv:      db `KV 64K`,0
+k_leg_imma:    db `IMMA+ACT+GSP`,0
+k_hud_tps:     db `tok/s`,0
+k_hud_peak:    db `PEAK `,0
+k_hud_ctx:     db `CTX  `,0
+k_hud_toks:    db `TOKS : `,0
+k_hud_fp16:    db `(FP16 KV)`,0
+k_hud_gen:     db `GEN  : `,0
+k_hud_turns:   db `tok  | TURNS:`,0
+k_hud_host:    db `HOST : x86-64 Ring0 (ZERO OS)`,0
+k_hud_uptm:    db `UPTM : `,0
+k_hud_64k:     db `| 64K NATIVE`,0
+k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
+k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
+k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal RTX 3090 Inference OS`,0
+k_tui_foot_r:  db `/clear  /think  /stats  /help  /reboot  /shutdown`,0
 align 256, db 0
 q35_engine_bin:
     incbin "qwen35/build/qwen35_bm.bin"

@@ -494,11 +494,27 @@ m2_wait_u64:
     shl rdx,32
     or rax,rdx
     mov r15,rax
+%ifdef QWEN35_ENGINE
+    xor r11d,r11d
+%endif
     lfence
 .spin:
     mov rax,[rdi]
     cmp rax,rsi
     jae .ok
+%ifdef QWEN35_ENGINE
+    inc r11d
+    test r11d,0xff
+    jnz .no_gr_s
+    mov rcx,[gpu_bar0]
+    test rcx,rcx
+    jz .no_gr_s
+    inc qword [hud_wait_tot]
+    test dword [rcx+0x400700],1
+    jz .no_gr_s
+    inc qword [hud_wait_busy]
+.no_gr_s:
+%endif
     pause
     rdtsc
     shl rdx,32

@@ -63,8 +63,13 @@ emit:
     ret
 
 ; Scroll framebuffer region [scroll_top .. height) up by edx pixels, fill bottom with [background]
+; When [tui_active] != 0, clips strictly to left chat viewport [vp_x0-4 .. vp_x1+8] x [scroll_top .. vp_y1]!
 scroll_up_px:
     push rbx
+%ifdef QWEN35_ENGINE
+    cmp byte [tui_active],0
+    jne .vp_scroll
+%endif
     mov eax,[height]
     sub eax,[scroll_top]
     sub eax,edx
@@ -89,6 +94,60 @@ scroll_up_px:
     imul rcx,r10
     shr rcx,2
     rep stosd
+    jmp .done
+%ifdef QWEN35_ENGINE
+.vp_scroll:
+    push r12
+    push r13
+    push r14
+    mov eax,[vp_y1]
+    sub eax,[scroll_top]
+    sub eax,edx
+    jbe .vp_done
+    mov r12d,eax                        ; copy_rows
+    mov r13d,edx                        ; fill_rows
+    mov r10d,[stride]
+    shl r10,2                           ; pitch_bytes
+    mov r14d,[vp_x1]
+    sub r14d,[vp_x0]
+    add r14d,16                         ; copy_width_px = (vp_x1 - vp_x0) + 16
+    mov eax,[scroll_top]
+    imul rax,r10
+    mov ecx,[vp_x0]
+    sub ecx,4
+    shl rcx,2
+    add rax,rcx
+    add rax,[fb]                        ; dst_row = fb + scroll_top*pitch + (vp_x0-4)*4
+    mov ebx,edx
+    imul rbx,r10
+    lea r11,[rax+rbx]                   ; src_row = dst_row + edx*pitch
+.vp_cp:
+    mov rdi,rax
+    mov rsi,r11
+    mov ecx,r14d
+    rep movsd
+    add rax,r10
+    add r11,r10
+    dec r12d
+    jnz .vp_cp
+    mov ebx,[background]
+.vp_fl:
+    mov rdi,rax
+    mov eax,ebx
+    mov ecx,r14d
+    rep stosd
+    mov rax,rdi
+    mov ecx,r14d
+    shl rcx,2
+    sub rax,rcx
+    add rax,r10
+    dec r13d
+    jnz .vp_fl
+.vp_done:
+    pop r14
+    pop r13
+    pop r12
+%endif
 .done:
     pop rbx
     ret
@@ -206,6 +265,18 @@ glyph:
     dec edx
     jnz .row2
     add dword [cursor_x],16
+%ifdef QWEN35_ENGINE
+    cmp byte [tui_active],0
+    je .def_w2
+    mov eax,[vp_x1]
+    sub eax,16
+    cmp [cursor_x],eax
+    jbe .done
+    mov eax,[vp_x0]
+    mov [cursor_x],eax
+    jmp .lf2
+.def_w2:
+%endif
     mov eax,[width]
     sub eax,32
     cmp [cursor_x],eax
@@ -213,6 +284,19 @@ glyph:
     mov dword [cursor_x],16
 .lf2:
     add dword [cursor_y],18
+%ifdef QWEN35_ENGINE
+    cmp byte [tui_active],0
+    je .def_h2
+    mov eax,[vp_y1]
+    sub eax,18
+    cmp [cursor_y],eax
+    jbe .done
+    mov edx,18
+    call scroll_up_px
+    sub dword [cursor_y],18
+    ret
+.def_h2:
+%endif
     mov eax,[height]
     sub eax,24
     cmp [cursor_y],eax
@@ -222,12 +306,31 @@ glyph:
     sub dword [cursor_y],18
     ret
 .cr2:
+%ifdef QWEN35_ENGINE
+    cmp byte [tui_active],0
+    je .def_cr2
+    mov eax,[vp_x0]
+    mov [cursor_x],eax
+    ret
+.def_cr2:
+%endif
     mov dword [cursor_x],16
     ret
 .bs2:
     mov eax,[cursor_x]
+%ifdef QWEN35_ENGINE
+    cmp byte [tui_active],0
+    je .def_bs2
+    mov edx,[vp_x0]
+    add edx,16
+    cmp eax,edx
+    jb .done
+    jmp .do_bs2
+.def_bs2:
+%endif
     cmp eax,32
     jb .done
+.do_bs2:
     sub eax,16
     mov [cursor_x],eax
     ; Erase 16x16 cell with [background]
@@ -402,6 +505,9 @@ read_key_dual:
     in al,0x60
     jmp .poll
 .idle:
+%ifdef QWEN35_ENGINE
+    call tui_hud_idle_tick
+%endif
     pause
     jmp .poll
 .done:
