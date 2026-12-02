@@ -37,6 +37,9 @@ section .multiboot align=4
     dd MB_HEADER_MAGIC
     dd MB_HEADER_FLAGS
     dd MB_HEADER_CHECKSUM
+    dd 0, 0, 0, 0, 0            ; address fields (unused: flags bit 16 clear, ELF used)
+    dd 0                        ; mode_type: linear graphics (GRUB-EFI answers with the GOP)
+    dd 1024, 768, 32            ; width, height, depth
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap

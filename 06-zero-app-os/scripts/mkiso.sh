@@ -32,6 +32,14 @@ terminal_output console serial
 set timeout=1
 set default=0
 
+# Graphics for the kernel: on UEFI the GOP framebuffer (the Bochs VGA card does not exist
+# on real hardware); on BIOS GRUB sets the VBE mode the Multiboot header asks for.
+if [ "\$grub_platform" = "efi" ]; then
+    insmod efi_gop
+fi
+set gfxmode=1024x768x32
+set gfxpayload=keep
+
 menuentry "Zero-App Ephemeral OS (Bare-Metal MiniCPM5-2B + Ring 3 Sandbox)" {
     multiboot /boot/zero-app-os.elf
 ${MOD_LINE}
