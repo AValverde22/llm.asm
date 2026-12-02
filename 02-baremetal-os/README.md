@@ -182,6 +182,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `seed=N` | `42` | PRNG seed |
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
+| `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 
