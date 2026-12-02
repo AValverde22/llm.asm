@@ -1,8 +1,8 @@
-# Phase 1: Qwen3-0.6B Inference in a 29 KB Pure x86-64 ELF
+# Phase 1: Qwen3-0.6B Inference in a 33 KB Pure x86-64 ELF
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **29,424 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 18,381 B, `.rodata` = 10,443 B, `.bss` = 37,816 B) or **26,472 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **33,248 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 22,127 B, `.rodata` = 10,525 B, `.bss` = 631,872 B) or **26,680 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -78,7 +78,7 @@ python3 scripts/export_weights.py   --model-dir models/qwen3-0.6b-bf16   --out m
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (29,424 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (33,248 B)
 make inference test-math FAST_Q8=1
 make check
 

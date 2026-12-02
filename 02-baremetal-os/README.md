@@ -1,8 +1,8 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 35 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 39 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **35,412 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 25,341 B, `.rodata` = 5,741 B, `.bss` = 2.2 MiB `NOBITS`, zero dynamic dependencies), or **32,204 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
+- **39,188 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 29,101 B, `.rodata` = 5,741 B, `.bss` = 2.8 MiB `NOBITS`, zero dynamic dependencies), or **32,332 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
 - **74-94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales), v1 (`649 MiB` FP32 scales), or v4 Q4_0 / Q4_K model bound zero-copy from physical RAM on 2 MiB huge pages. The banner prints `Q8_0`, `Q4_0`, or `Q4_K` (and `-mix` / `-all` when some tensors stay Q8 or the embedding is Q4).
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
 - **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores).
@@ -88,7 +88,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 35 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
+Packages the 39 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
