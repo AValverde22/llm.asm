@@ -17,6 +17,7 @@ OBJS := \
 	$(BUILD)/main.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
 .PHONY: all clean test-hello test-gguf-cpu test-sampling
@@ -53,6 +54,9 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
+$(BUILD)/pretok.o: $(SHARED)/pretok.asm $(SHARED)/unicode.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
@@ -63,7 +67,7 @@ $(BUILD)/asm-llm-gpu: $(OBJS)
 $(BUILD)/test_gguf_loader.o: test_gguf_loader.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o $(BUILD)/tokenizer.o $(BUILD)/syscalls.o
+$(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/syscalls.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
 test-gguf-cpu: $(BUILD)/test_gguf_loader
