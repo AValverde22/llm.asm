@@ -556,7 +556,7 @@ kernel_main:
     lea     rsi, [rel cmd_more]
     call    str_eq
     test    eax, eax
-    jz      .run_user_prompt
+    jz      .chk_tokens
     mov     rax, [rel g_chat_pos]
     test    rax, rax
     jz      .more_none
@@ -576,6 +576,42 @@ kernel_main:
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_more_none]
+    call    write_cstr
+    jmp     .repl_loop
+
+.chk_tokens:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_tokens]
+    mov     ecx, cmd_tokens_len
+    repe cmpsb
+    jne     .run_user_prompt
+    cmp     byte [rdi], 0
+    je      .tokens_usage
+    cmp     byte [rdi], ' '
+    je      .tokens_skip_space
+    cmp     byte [rdi], 9
+    jne     .run_user_prompt            ; /tokensXYZ is still ordinary input
+.tokens_skip_space:
+    inc     rdi
+    cmp     byte [rdi], ' '
+    je      .tokens_skip_space
+    cmp     byte [rdi], 9
+    je      .tokens_skip_space
+    call    encode_turn_prompt
+    mov     r12, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_token_count]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r12
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    jmp     .repl_loop
+.tokens_usage:
+    mov     edi, 1
+    lea     rsi, [rel msg_tokens_usage]
     call    write_cstr
     jmp     .repl_loop
 
@@ -674,6 +710,14 @@ close_trunc_turn:
     pop     rbx
     ret
 
+; Encode rdi into the reusable prompt buffer without advancing model state.
+encode_turn_prompt:
+    mov     rsi, [rel g_ctx + CTX_BUF_PROMPT]
+    mov     edx, MAX_PROMPT_TOKENS
+    mov     ecx, [rel opt_raw]
+    mov     r8d, [rel opt_think]
+    jmp     tok_build_chat_prompt
+
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
 ; Exact same Qwen3 BPE + prefill + streaming decode loop as Phase 1!
@@ -701,11 +745,7 @@ run_inference:
     call    close_trunc_turn
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
-    mov     rsi, [rbp + CTX_BUF_PROMPT]
-    mov     rdx, MAX_PROMPT_TOKENS
-    mov     ecx, [rel opt_raw]
-    mov     r8d, [rel opt_think]
-    call    tok_build_chat_prompt
+    call    encode_turn_prompt
     mov     r12, rax                    ; r12 = n_prompt
     test    r12, r12
     jz      .done
@@ -2085,7 +2125,7 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 %endif
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -2136,6 +2176,10 @@ cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
+cmd_tokens:      db "/tokens"
+cmd_tokens_len   equ $ - cmd_tokens
+msg_token_count: db "Prompt tokens: ", 0
+msg_tokens_usage: db "Usage: /tokens <text>", 10, 0
 cmd_status:     db "/status", 0
 msg_status:     db 'LLM_STATUS {"version":1,"ready":true,"cores":', 0
 msg_used:       db ',"context_used":', 0
