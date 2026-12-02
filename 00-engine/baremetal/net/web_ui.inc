@@ -45,16 +45,17 @@ db '</header>',10
 db '<main id="log"><div class="msg asst"><div class="role">LLM.ASM :: RING-0 OS</div>',10
 db 'Connected straight to bare-metal x86-64 NASM over Intel e1000 LAN. No Linux kernel, no nvidia.ko, no CUDA, no C.</div></main>',10
 db '<footer><div class="bar">',10
-db '<textarea id="in" rows="1" placeholder="Ask Qwen3.5-35B-A3B running bare-metal on RTX 3090... (Enter to send)"></textarea>',10
+db '<textarea id="in" rows="1" placeholder="Ask bare-metal LLM running on RTX 3090... (Enter to send)"></textarea>',10
 db '<select id="mt"><option value="256">256 tok</option><option value="512" selected>512 tok</option><option value="1024">1024 tok</option></select>',10
 db '<button id="clr" title="Reset conversation">Clear</button>',10
 db '<button id="go" class="pri">Send</button>',10
 db '</div></footer>',10
 db '<script>',10
 db 'const log=document.getElementById("log"),inp=document.getElementById("in"),go=document.getElementById("go"),clr=document.getElementById("clr"),mt=document.getElementById("mt"),hw=document.getElementById("hw");',10
-db 'let msgs=[],busy=false,hwBusy=false;',10
+db 'let msgs=[],busy=false,hwBusy=false,curModel="Qwen3.6-35B-A3B";',10
 db 'function addMsg(cls,lbl,txt){const d=document.createElement("div");d.className="msg "+cls;const r=document.createElement("div");r.className="role";r.textContent=lbl;const b=document.createElement("div");b.textContent=txt;d.append(r,b);log.append(d);log.scrollTop=log.scrollHeight;return {d,b};}',10
 db 'async function pollHw(){if(busy||hwBusy)return;hwBusy=true;try{const r=await fetch("/health");const j=await r.json();',10
+db 'if(j.model){curModel=j.model.replace(/-Q4_K_M|-Q8_0/i,"");inp.placeholder="Ask "+curModel+" running bare-metal on RTX 3090... (Enter to send)";}',10
 db 'hw.innerHTML=`<span class="stat"><b>${j.gpu}</b> ${j.temp_c}C P${j.pstate}</span>`+',10
 db '`<span class="stat">VRAM <span class="cy">${(j.vram_used_mib/1024).toFixed(1)}/${(j.vram_total_mib/1024).toFixed(0)}G</span></span>`+',10
 db '`<span class="stat">CTX <span class="cy">${j.ctx_used}/${j.ctx_max}</span></span>`+',10
@@ -63,9 +64,9 @@ db '`<span class="stat">${j.ip}:${j.port}</span>`;}catch(e){}finally{hwBusy=fals
 db 'pollHw();setInterval(pollHw,5000);',10
 db 'async function send(){const t=inp.value.trim();if(!t||busy)return;busy=true;go.disabled=true;inp.value="";',10
 db 'msgs.push({role:"user",content:t});addMsg("user","YOU",t);',10
-db 'const ui=addMsg("asst","QWEN3.5-35B-A3B","");const t0=performance.now();let acc="",toks=0;',10
+db 'const ui=addMsg("asst",curModel.toUpperCase(),"");const t0=performance.now();let acc="",toks=0;',10
 db 'try{const res=await fetch("/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},',10
-db 'body:JSON.stringify({model:"qwen3.5-35b-a3b",messages:msgs,max_tokens:parseInt(mt.value,10),stream:true})});',10
+db 'body:JSON.stringify({model:curModel.toLowerCase(),messages:msgs,max_tokens:parseInt(mt.value,10),stream:true})});',10
 db 'const rd=res.body.getReader(),dec=new TextDecoder();let buf="";',10
 db 'while(true){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});',10
 db 'let nl;while((nl=buf.indexOf("\n"))>=0){const ln=buf.slice(0,nl).trim();buf=buf.slice(nl+1);',10

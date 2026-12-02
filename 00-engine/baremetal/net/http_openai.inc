@@ -988,6 +988,10 @@ http_sse_emit_bytes:
     lea rdi,[http_sse_buf]
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
     lea rsi,[k_sse_pre]
+    cmp dword [q35_hud_metrics+88],2
+    jne .sse_m_ok
+    lea rsi,[k_sse_pre_36]
+.sse_m_ok:
     call http_buf_puts
     mov rsi,r12
     mov edx,r13d
@@ -1188,10 +1192,16 @@ http_send_health:
     lea rsi,[k_hlth_0]
     call http_buf_puts
     ; model name
-    lea rsi,[k_hlth_m35]
-    cmp dword [q35_hud_metrics+88],0
-    jne .hm
+    mov eax,[q35_hud_metrics+88]
     lea rsi,[k_hlth_m08]
+    cmp eax,1
+    je .hm35
+    cmp eax,2
+    jne .hm
+    lea rsi,[k_hlth_m36]
+    jmp .hm
+.hm35:
+    lea rsi,[k_hlth_m35]
 .hm:
     call http_buf_puts
     lea rsi,[k_hlth_gpu]
@@ -1399,12 +1409,22 @@ http_handle_chat:
     ; Emit final finish_reason chunk + data: [DONE]\n\n
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .log_chat
+    cmp dword [q35_hud_metrics+88],2
+    je .sse_fin_36
     lea rsi,[k_sse_done_stop]
     mov edx,K_SSE_DONE_STOP_LEN
     cmp qword [http_gen_stats+HSTAT_FINISH],1
     jne .send_fin_sse
     lea rsi,[k_sse_done_len]
     mov edx,K_SSE_DONE_LEN_LEN
+    jmp .send_fin_sse
+.sse_fin_36:
+    lea rsi,[k_sse_done_stop_36]
+    mov edx,K_SSE_DONE_STOP_36_LEN
+    cmp qword [http_gen_stats+HSTAT_FINISH],1
+    jne .send_fin_sse
+    lea rsi,[k_sse_done_len_36]
+    mov edx,K_SSE_DONE_LEN_36_LEN
 .send_fin_sse:
     mov rdi,rbx
     call tcp_send
@@ -1423,6 +1443,10 @@ http_handle_chat:
     lea rdi,[http_resp_buf]
     lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
     lea rsi,[k_cmpl_0]
+    cmp dword [q35_hud_metrics+88],2
+    jne .cmpl_m_ok
+    lea rsi,[k_cmpl_0_36]
+.cmpl_m_ok:
     call http_buf_puts
     lea rsi,[http_gen_buf]
     mov edx,[http_gen_len]
@@ -1716,6 +1740,11 @@ http_try_handle:
     lea rdx,[k_ct_json]
     lea rcx,[k_models_json]
     mov r8d,K_MODELS_JSON_LEN
+    cmp dword [q35_hud_metrics+88],2
+    jne .models_go
+    lea rcx,[k_models_json_36]
+    mov r8d,K_MODELS_JSON_36_LEN
+.models_go:
     call http_send_simple
     jmp .finish_conn
 

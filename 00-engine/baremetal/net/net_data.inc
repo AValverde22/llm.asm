@@ -78,8 +78,10 @@ k_http_sse_hdr:  db `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache
 K_HTTP_SSE_HDR_LEN equ ($ - k_http_sse_hdr)
 
 ; Static JSON responses & fragments
-k_models_json:   db `{"object":"list","data":[{"id":"qwen3.5-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
+k_models_json:      db `{"object":"list","data":[{"id":"qwen3.5-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
 K_MODELS_JSON_LEN equ ($ - k_models_json)
+k_models_json_36:   db `{"object":"list","data":[{"id":"qwen3.6-35b-a3b","object":"model","created":1735689600,"owned_by":"llm.asm"}]}`
+K_MODELS_JSON_36_LEN equ ($ - k_models_json_36)
 
 k_err_badreq:    db `{"error":{"message":"Bad HTTP request","type":"invalid_request_error"}}`
 K_ERR_BADREQ_LEN equ ($ - k_err_badreq)
@@ -95,6 +97,7 @@ K_ERR_NOENG_LEN  equ ($ - k_err_noeng)
 ; /health JSON fragments
 k_hlth_0:        db `{"status":"ok","engine":"llm.asm","model":"`,0
 k_hlth_m35:      db `Qwen3.5-35B-A3B-Q4_K_M`,0
+k_hlth_m36:      db `Qwen3.6-35B-A3B-Q4_K_M`,0
 k_hlth_m08:      db `Qwen3.5-0.8B-Q8_0`,0
 k_hlth_gpu:      db `","gpu":"RTX 3090 GA102","temp_c":`,0
 k_hlth_ps:       db `,"pstate":`,0
@@ -109,17 +112,23 @@ k_hlth_tx:       db `,"tx_pkts":`,0
 k_hlth_end:      db `}`,0
 
 ; SSE chunks
-k_sse_pre:       db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
-k_sse_post:      db `"},"finish_reason":null}]}\n\n`,0
+k_sse_pre:          db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
+k_sse_pre_36:       db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{"content":"`,0
+k_sse_post:         db `"},"finish_reason":null}]}\n\n`,0
 
-k_sse_done_stop: db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
+k_sse_done_stop:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
 K_SSE_DONE_STOP_LEN equ ($ - k_sse_done_stop)
+k_sse_done_stop_36: db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`
+K_SSE_DONE_STOP_36_LEN equ ($ - k_sse_done_stop_36)
 
-k_sse_done_len:  db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
+k_sse_done_len:     db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.5-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
 K_SSE_DONE_LEN_LEN equ ($ - k_sse_done_len)
+k_sse_done_len_36:  db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"qwen3.6-35b-a3b","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
+K_SSE_DONE_LEN_36_LEN equ ($ - k_sse_done_len_36)
 
 ; Non-streaming OpenAI chat.completion JSON fragments
-k_cmpl_0:        db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.5-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
+k_cmpl_0:           db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.5-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
+k_cmpl_0_36:        db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"qwen3.6-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
 k_cmpl_1:        db `"},"finish_reason":"`,0
 k_fin_stop:      db `stop`,0
 k_fin_length:    db `length`,0

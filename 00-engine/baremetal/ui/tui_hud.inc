@@ -940,13 +940,19 @@ tui_draw_chrome:
     mov r8d,0x001a2639
     call fb_text1x
 
-    ; Header model subtitle (select 35B vs 0.8B from hud_metrics)
+    ; Header model subtitle (select 3.5-35B / 3.6-35B / 0.8B from hud_metrics)
     mov edi,278
     mov esi,12
-    lea rdx,[k_tui_m35b]
-    cmp dword [q35_hud_metrics+HM_IS_35B],0
-    jne .hdr_m
+    mov eax,[q35_hud_metrics+HM_IS_35B]
     lea rdx,[k_tui_m08b]
+    cmp eax,1
+    je .hdr_35
+    cmp eax,2
+    jne .hdr_m
+    lea rdx,[k_tui_m36b]
+    jmp .hdr_m
+.hdr_35:
+    lea rdx,[k_tui_m35b]
 .hdr_m:
     mov ecx,TUI_TEXT
     mov r8d,TUI_BG_BAR
@@ -971,10 +977,16 @@ tui_draw_chrome:
     ; Left pane top-left title chip embedded on border
     mov edi,26
     mov esi,54
-    lea rdx,[k_tui_chat35]
-    cmp dword [q35_hud_metrics+HM_IS_35B],0
-    jne .ch_t
+    mov eax,[q35_hud_metrics+HM_IS_35B]
     lea rdx,[k_tui_chat08]
+    cmp eax,1
+    je .ch_35
+    cmp eax,2
+    jne .ch_t
+    lea rdx,[k_tui_chat36]
+    jmp .ch_t
+.ch_35:
+    lea rdx,[k_tui_chat35]
 .ch_t:
     mov ecx,TUI_CYAN
     mov r8d,TUI_BG_CANVAS

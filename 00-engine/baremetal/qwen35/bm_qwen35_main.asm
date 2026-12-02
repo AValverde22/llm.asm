@@ -202,9 +202,37 @@ bm_qwen35_entry:
     mov [rbx+HM_LAYERS],rax
     mov rcx,[experts]
     mov [rbx+HM_EXPERTS],rcx
+    ; Detect Qwen3.5-0.8B (0), Qwen3.5-35B-A3B (1), or Qwen3.6-35B-A3B (2) from GGUF general.name
     xor edx,edx
     test rcx,rcx
-    setnz dl
+    jz .set_mflag
+    mov edx,1
+    lea rdi,[k_meta_name]
+    call gg_meta
+    test rax,rax
+    jz .set_mflag
+    cmp dword [rax],8
+    jne .set_mflag
+    mov rcx,[rax+4]
+    cmp rcx,3
+    jb .set_mflag
+    sub rcx,2
+    lea rsi,[rax+12]
+.chk_36:
+    cmp byte [rsi],'3'
+    jne .chk_36_n
+    cmp byte [rsi+1],'.'
+    jne .chk_36_n
+    cmp byte [rsi+2],'6'
+    je .is_36
+.chk_36_n:
+    inc rsi
+    dec rcx
+    jnz .chk_36
+    jmp .set_mflag
+.is_36:
+    mov edx,2
+.set_mflag:
     mov [rbx+HM_IS_35B],edx
     mov rax,[data_bytes]
     shr rax,20
@@ -237,9 +265,17 @@ bm_qwen35_entry:
 
     mov edi,0x004ade80
     call bm_set_fg
+    mov rax,[bm_env_ptr]
+    mov rax,[rax+ENV_HUD_METRICS]
+    mov eax,[rax+HM_IS_35B]
     lea rdi,[k_banner_08b]
-    cmp qword [experts],0
-    je .ban_go
+    cmp eax,1
+    je .ban_35
+    cmp eax,2
+    jne .ban_go
+    lea rdi,[k_banner_36b]
+    jmp .ban_go
+.ban_35:
     lea rdi,[k_banner_35b]
 .ban_go:
     call sys_write_str
@@ -499,10 +535,16 @@ bm_run_turn:
     test rdi,rdi
     jz .done
 
-    ; Print cyan Qwen3.5> prefix
+    ; Print cyan Qwen3.5> or Qwen3.6> prefix
     mov edi,0x0038bdf8
     call bm_set_fg
+    mov rax,[bm_env_ptr]
+    mov rax,[rax+ENV_HUD_METRICS]
     lea rdi,[k_ui_qwen]
+    cmp dword [rax+HM_IS_35B],2
+    jne .qpref_go
+    lea rdi,[k_ui_qwen36]
+.qpref_go:
     call sys_write_str
     mov edi,0x00e6edf3
     call bm_set_fg
@@ -1216,10 +1258,13 @@ k_bm_ready:   db '*** Qwen3.5 BARE-METAL ENGINE READY ON REAL RTX 3090 (ZERO LIN
 k_hdr_35b:    db 'ZERO LINUX  |  RTX 3090 GA102 24GB  |  PURE NASM + SM86 SASS  |  Qwen3.5-35B-A3B Q4_K_M  |  /help',0
 k_hdr_08b:    db 'ZERO LINUX  |  RTX 3090 GA102 24GB  |  PURE NASM + SM86 SASS  |  Qwen3.5-0.8B Q8_0  |  /help',0
 k_banner_35b: db 'llm.asm :: Qwen3.5-35B-A3B Online (RTX 3090)',10,0
+k_banner_36b: db 'llm.asm :: Qwen3.6-35B-A3B Online (RTX 3090)',10,0
 k_banner_08b: db 'llm.asm :: Qwen3.5-0.8B Online (RTX 3090)',10,0
 k_banner_sub: db '64K FP16 KV + Gated DeltaNet + 256-MoE SASS',10,0
 k_ui_you:     db 'You> ',0
 k_ui_qwen:    db 'Qwen3.5> ',0
+k_ui_qwen36:  db 'Qwen3.6> ',0
+k_meta_name:  db 'general.name',0
 k_ui_stat0:   db '[',0
 k_ui_stat1:   db ' tok | ',0
 k_ui_stat2:   db ' tok/s | ctx=',0
