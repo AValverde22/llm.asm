@@ -23,6 +23,9 @@ global gdt64_ptr
 global tss64
 global idt64
 global idt64_ptr
+global pdpt_win
+global pd_win
+global pt_win
 global g_mb_magic
 global g_mb_info
 global g_boot_tsc
@@ -459,6 +462,12 @@ pdpt_table:         resb 4096
 pd_tables:          resb 12 * 4096
 pdpt_phys:          resb 4096
 pd_phys0:           resb 4096
+
+; Model window (PML4[2], VA 1 TiB): maps a model that GRUB loaded as several Multiboot
+; modules into one contiguous range with 4 KiB pages. Room for 3 GiB (zapp_ai.asm fills it).
+pdpt_win:           resb 4096
+pd_win:             resb 3 * 4096
+pt_win:             resb 1536 * 4096
 
 alignb 16
 idt64:              resb 256 * 16
