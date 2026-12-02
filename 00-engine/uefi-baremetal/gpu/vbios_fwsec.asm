@@ -165,15 +165,25 @@ api vbios_fwsec
     lea rax,[rbx+26]
     cmp rax,r13
     ja .bad
-    cmp word [r12+rbx],0xaa55
+    mov ax,[r12+rbx]
+    cmp ax,0xaa55
+    je .sig_ok
+    test rbx,rbx
+    jz .bad
+    cmp ax,0x4e56               ; 'VN' NVIDIA expansion subimage
     jne .bad
+.sig_ok:
     movzx edx,word [r12+rbx+24]
     add rdx,rbx
     lea rax,[rdx+24]
     cmp rax,r13
     ja .bad
-    cmp dword [r12+rdx],'PCIR'
+    mov eax,[r12+rdx]
+    cmp eax,'PCIR'
+    je .pcir_ok
+    cmp eax,'NPDS'              ; NVIDIA PCI Data Structure
     jne .bad
+.pcir_ok:
     movzx esi,word [r12+rdx+16]
     movzx r8d,byte [r12+rdx+21]
     movzx ecx,word [r12+rdx+10]

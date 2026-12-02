@@ -211,6 +211,9 @@ scan_pci:
     cmp eax,0x220410de
     jne .record
     inc dword [ga102_count]
+    cmp qword [gpu_ecam],0
+    jne .record
+    mov [gpu_ecam],rsi
 .record:
     mov ax,[r13+8]
     mov [rdi+2],ax

@@ -22,7 +22,7 @@ serial_init:
     out dx,al
     ret
 ; Emit preserves all integer registers. The exception path uses UART alone.
-emit:
+emit_serial_only:
     push rdx
     push rax
     mov dx,0x3fd
@@ -34,6 +34,10 @@ emit:
     mov dx,0x3f8
     out dx,al
     pop rdx
+    ret
+
+emit:
+    call emit_serial_only
     cmp byte [draw_enabled],0
     je .ret
     push rax
@@ -43,7 +47,11 @@ emit:
     push rsi
     push r8
     push r9
+    push r10
+    push r11
     call glyph
+    pop r11
+    pop r10
     pop r9
     pop r8
     pop rsi
@@ -53,7 +61,41 @@ emit:
     pop rax
 .ret:
     ret
+
+; Scroll framebuffer region [scroll_top .. height) up by edx pixels, fill bottom with [background]
+scroll_up_px:
+    push rbx
+    mov eax,[height]
+    sub eax,[scroll_top]
+    sub eax,edx
+    jbe .done
+    mov ecx,[stride]
+    mov r10d,ecx
+    shl r10,2                           ; pitch_bytes = stride * 4
+    mov r11d,[scroll_top]
+    imul r11,r10
+    add r11,[fb]                        ; dst = fb + scroll_top * pitch_bytes
+    mov ebx,edx
+    imul rbx,r10
+    lea rsi,[r11+rbx]                   ; src = dst + edx * pitch_bytes
+    mov rdi,r11
+    imul rax,r10                        ; copy_bytes = (height - scroll_top - edx) * pitch_bytes
+    mov rcx,rax
+    shr rcx,3
+    rep movsq
+    ; Fill bottom edx rows with [background]
+    mov eax,[background]
+    mov ecx,edx
+    imul rcx,r10
+    shr rcx,2
+    rep stosd
+.done:
+    pop rbx
+    ret
+
 glyph:
+    cmp byte [font_scale],2
+    je .glyph_2x
     cmp al,13
     je .cr
     cmp al,10
@@ -82,12 +124,11 @@ glyph:
     mov r8,rdi
 .pixel:
     shr al,1
-    mov dword [r8],0
+    mov r10d,[background]
+    mov [r8],r10d
     jnc .black
-    push rax
-    mov eax,[foreground]
-    mov [r8],eax
-    pop rax
+    mov r10d,[foreground]
+    mov [r8],r10d
 .black:
     add r8,4
     dec ecx
@@ -107,11 +148,312 @@ glyph:
     sub eax,8
     cmp [cursor_y],eax
     jbe .done
-    mov dword [cursor_y],0
+    mov edx,8
+    call scroll_up_px
+    sub dword [cursor_y],8
     ret
 .cr:
     mov dword [cursor_x],0
 .done:
+    ret
+
+; 2x scaled crisp 16x16 font with 16px left margin & 18px line pitch for Chat UI
+.glyph_2x:
+    cmp al,13
+    je .cr2
+    cmp al,10
+    je .lf2
+    cmp al,8
+    je .bs2
+    cmp al,32
+    jb .done
+    cmp al,126
+    ja .done
+    movzx esi,al
+    sub esi,32
+    lea rax,[font]
+    lea rsi,[rax+rsi*8]
+    mov eax,[cursor_y]
+    mov edi,[stride]
+    imul rax,rdi
+    mov edx,[cursor_x]
+    add rax,rdx
+    mov rdi,[fb]
+    lea rdi,[rdi+rax*4]
+    mov r9d,[stride]
+    shl r9,2                            ; pitch_bytes
+    mov edx,8
+.row2:
+    lodsb
+    mov ecx,8
+    mov r8,rdi
+    lea r11,[rdi+r9]                    ; second scanline of 2x2 pixel block
+.pix2:
+    shr al,1
+    mov r10d,[background]
+    jnc .put2
+    mov r10d,[foreground]
+.put2:
+    mov [r8],r10d
+    mov [r8+4],r10d
+    mov [r11],r10d
+    mov [r11+4],r10d
+    add r8,8
+    add r11,8
+    dec ecx
+    jnz .pix2
+    lea rdi,[rdi+r9*2]
+    dec edx
+    jnz .row2
+    add dword [cursor_x],16
+    mov eax,[width]
+    sub eax,32
+    cmp [cursor_x],eax
+    jbe .done
+    mov dword [cursor_x],16
+.lf2:
+    add dword [cursor_y],18
+    mov eax,[height]
+    sub eax,24
+    cmp [cursor_y],eax
+    jbe .done
+    mov edx,18
+    call scroll_up_px
+    sub dword [cursor_y],18
+    ret
+.cr2:
+    mov dword [cursor_x],16
+    ret
+.bs2:
+    mov eax,[cursor_x]
+    cmp eax,32
+    jb .done
+    sub eax,16
+    mov [cursor_x],eax
+    ; Erase 16x16 cell with [background]
+    mov eax,[cursor_y]
+    mov edi,[stride]
+    imul rax,rdi
+    mov edx,[cursor_x]
+    add rax,rdx
+    mov rdi,[fb]
+    lea rdi,[rdi+rax*4]
+    mov r9d,[stride]
+    shl r9,2
+    mov r10d,[background]
+    mov edx,16
+.bs_row:
+    mov r8,rdi
+    mov ecx,16
+.bs_px:
+    mov [r8],r10d
+    add r8,4
+    dec ecx
+    jnz .bs_px
+    add rdi,r9
+    dec edx
+    jnz .bs_row
+    ret
+
+; print_dec(rax = unsigned u64) -> emits decimal ASCII
+print_dec:
+    push rbx
+    push rcx
+    push rdx
+    sub rsp,32
+    lea rbx,[rsp+31]
+    mov byte [rbx],0
+    test rax,rax
+    jnz .div_lp
+    dec rbx
+    mov byte [rbx],'0'
+    jmp .emit_str
+.div_lp:
+    test rax,rax
+    jz .emit_str
+    xor edx,edx
+    mov rcx,10
+    div rcx
+    add dl,'0'
+    dec rbx
+    mov [rbx],dl
+    jmp .div_lp
+.emit_str:
+    mov rdi,rbx
+    call puts
+    add rsp,32
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; ui_enter_chat() -> crisp 1280x800 dark slate Bare-Metal LLM Terminal UI
+ui_enter_chat:
+    push rbx
+    push r12
+    mov dword [background],0x000d1117
+    mov dword [foreground],0x00e6edf3
+    mov byte [font_scale],2
+    ; Fill full framebuffer with #0d1117
+    mov rdi,[fb]
+    mov rcx,[fb_size]
+    shr rcx,2
+    mov eax,0x000d1117
+    rep stosd
+    ; Draw 38px dark-slate header bar (#161b22)
+    mov r12d,[stride]
+    mov rdi,[fb]
+    mov ecx,38
+    imul rcx,r12
+    mov eax,0x00161b22
+    rep stosd
+    ; Draw 2px electric-cyan accent stripe (#38bdf8) at y=38..39
+    mov ecx,2
+    imul rcx,r12
+    mov eax,0x0038bdf8
+    rep stosd
+    ; Draw header title text in 1x font centered vertically (y=15) inside header bar
+    mov byte [font_scale],1
+    mov dword [background],0x00161b22
+    mov dword [foreground],0x0038bdf8
+    mov dword [cursor_x],16
+    mov dword [cursor_y],15
+    ; Draw header directly to GOP (avoid duplicating banner spam over serial on /clear)
+    lea rbx,[k_ui_hdr]
+.hdr_lp:
+    mov al,[rbx]
+    inc rbx
+    test al,al
+    jz .hdr_done
+    call glyph
+    jmp .hdr_lp
+.hdr_done:
+    ; Configure 2x scrolling chat viewport below header bar
+    mov byte [font_scale],2
+    mov dword [background],0x000d1117
+    mov dword [foreground],0x00e6edf3
+    mov dword [scroll_top],48
+    mov dword [cursor_x],16
+    mov dword [cursor_y],48
+    pop r12
+    pop rbx
+    ret
+
+; read_key_dual() -> polls COM1 serial AND PS/2 keyboard (scancode set 1), returns ASCII in al
+read_key_dual:
+    push rbx
+    push rdx
+.poll:
+    ; 1. Check COM1 UART RX ready
+    mov dx,0x3fd
+    in al,dx
+    test al,1
+    jz .chk_ps2
+    mov dx,0x3f8
+    in al,dx
+    jmp .done
+.chk_ps2:
+    ; 2. Check PS/2 keyboard output buffer full (bit 0 = 1, bit 5 AUX/mouse = 0)
+    in al,0x64
+    test al,1
+    jz .idle
+    test al,0x20
+    jnz .drain_aux
+    in al,0x60
+    cmp al,0xe0
+    je .poll
+    cmp al,0x2a                         ; Left Shift press
+    je .sh_on
+    cmp al,0x36                         ; Right Shift press
+    je .sh_on
+    cmp al,0xaa                         ; Left Shift release
+    je .sh_off
+    cmp al,0xb6                         ; Right Shift release
+    je .sh_off
+    test al,0x80                        ; Ignore other key releases
+    jnz .poll
+    cmp al,0x3a
+    jae .poll
+    movzx ebx,al
+    lea rdx,[ps2_map_lo]
+    cmp byte [ps2_shift],0
+    je .lookup
+    lea rdx,[ps2_map_hi]
+.lookup:
+    mov al,[rdx+rbx]
+    test al,al
+    jz .poll
+    jmp .done
+.sh_on:
+    mov byte [ps2_shift],1
+    jmp .poll
+.sh_off:
+    mov byte [ps2_shift],0
+    jmp .poll
+.drain_aux:
+    in al,0x60
+    jmp .poll
+.idle:
+    pause
+    jmp .poll
+.done:
+    pop rdx
+    pop rbx
+    ret
+
+; read_line_dual(rdi=buf, esi=max_len) -> rax=len (NUL-terminated)
+read_line_dual:
+    push rbx
+    push r12
+    push r13
+    mov r12,rdi
+    mov r13d,esi
+    xor ebx,ebx
+.rd:
+    call read_key_dual
+    cmp al,13
+    je .enter
+    cmp al,10
+    je .enter
+    cmp al,8
+    je .back
+    cmp al,127
+    je .back
+    cmp al,32
+    jb .rd
+    cmp al,126
+    ja .rd
+    cmp ebx,r13d
+    jae .rd
+    mov [r12+rbx],al
+    inc ebx
+    call emit
+    jmp .rd
+.back:
+    test ebx,ebx
+    jz .rd
+    dec ebx
+    ; Erase on COM1 ("\b \b") and on GOP (single backspace glyph)
+    mov al,8
+    call emit_serial_only
+    mov al,' '
+    call emit_serial_only
+    mov al,8
+    call emit_serial_only
+    cmp byte [draw_enabled],0
+    je .rd
+    mov al,8
+    push rbx
+    call glyph
+    pop rbx
+    jmp .rd
+.enter:
+    mov byte [r12+rbx],0
+    call nl
+    mov rax,rbx
+    pop r13
+    pop r12
+    pop rbx
     ret
 puts:
     push rdi
@@ -393,10 +735,20 @@ shell:
     command c_payload,report_payload
     command c_pat,report_pat
     command c_selftest,guest_test
+    command c_gpu,gpu_probe
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown
     jmp shell
+clear_screen:
+    mov rdi,[fb]
+    mov rcx,[fb_size]
+    shr rcx,2
+    mov eax,0x000a0f18
+    rep stosd
+    mov dword [cursor_x],0
+    mov dword [cursor_y],0
+    ret
 show_help:
     say help_msg
     ret

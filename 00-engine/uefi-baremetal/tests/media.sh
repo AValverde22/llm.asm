@@ -11,6 +11,7 @@ truncate -s 768M optical/esp.img
 mkfs.fat -F 32 -n M0OPTICAL optical/esp.img
 populate optical/esp.img
 xorriso -as mkisofs -quiet -V M0OPTICAL -e esp.img -no-emul-boot -o baremetal-m0.iso optical
+cp -f baremetal-m0.iso baremetal-llm.iso
 truncate -s 768M esp-usb.img
 mkfs.fat -F 32 -n M0USB esp-usb.img
 populate esp-usb.img

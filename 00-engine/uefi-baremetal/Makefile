@@ -11,8 +11,10 @@ build:
 	mkdir -p $@
 build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 	python3 $< "$(MODEL)" "$(FIRMWARE)"
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc gpu/* tests/*.inc) build/manifest.inc
-	nasm -Wall -Werror -f bin $< -o $@
+build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
+	python3 $< "$(NVIDIA)" $@
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc gpu/* tests/*.inc) build/manifest.inc build/ga102_blobs.inc
+	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
 build/%.o: gpu/%.asm gpu/r610_structs.inc | build
 	nasm -Wall -Werror -f elf64 $< -o $@
 build/libgpu.so: $(OBJECTS)

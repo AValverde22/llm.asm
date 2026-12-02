@@ -337,6 +337,13 @@ build_tables:
     dec r14d
     jmp .device
 .framebuffer:
+    ; Map MCFG ECAM base (16 MiB UC) so PCIe config access works post-ExitBootServices
+    mov rsi,[mcfg]
+    mov rdi,[rsi+44]
+    mov rsi,rdi
+    mov r8d,4096
+    mov r9d,UC_BITS
+    call map_pages
     mov rdi,[fb]
     mov r8,[fb_size]
     add r8,rdi

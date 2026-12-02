@@ -69,11 +69,17 @@ entry:
     mov rax,[rdi+8]
     call efi_call
     checked
+    call find_payload_volume
     lea r12,[manifest]
     lea r13,[payloads]
     mov ebx,2
 .next_file:
+%ifdef FAST_DEV
+    cmp ebx,2
+    je .skip_file
+%endif
     call load_file
+.skip_file:
     ; Each manifest entry includes a variable-length UTF-16 name.
     lea r12,[r12+16]
 .name_end:
@@ -210,8 +216,10 @@ entry:
     call report_acpi
     call report_gop
     call init_allocator
+    call clear_screen
     mov byte [draw_enabled],1
     say console_ready
+    call gpu_probe
     jmp shell
 fail:
     push rax
@@ -223,6 +231,71 @@ halt:
     cli
     hlt
     jmp halt
+
+; Check whether current [volume] has MODEL.DAT; if not (e.g. fast 2-disk boot),
+; scan all EFI SimpleFileSystem handles to find the volume carrying MODEL.DAT.
+find_payload_volume:
+    mov rdi,[volume]
+    lea rsi,[file_handle]
+    lea rdx,[manifest+16]
+    mov ecx,1
+    xor r8d,r8d
+    mov rax,[rdi+8]
+    call efi_call
+    test rax,rax
+    js .scan_fs
+    mov rdi,[file_handle]
+    mov rax,[rdi+16]
+    call efi_call
+    ret
+.scan_fs:
+    mov rdi,[volume]
+    mov rax,[rdi+16]
+    call efi_call
+    mov edi,2                       ; ByProtocol
+    lea rsi,[fs_guid]
+    xor edx,edx
+    lea rcx,[fs_count]
+    lea r8,[fs_handles]
+    boot_call 312                   ; LocateHandleBuffer
+    checked
+    xor ebx,ebx
+.try_h:
+    cmp rbx,[fs_count]
+    jae fail
+    mov rax,[fs_handles]
+    mov rdi,[rax+rbx*8]
+    lea rsi,[fs_guid]
+    lea rdx,[protocol]
+    boot_call 152                   ; HandleProtocol
+    test rax,rax
+    js .next_h
+    mov rdi,[protocol]
+    lea rsi,[volume]
+    mov rax,[rdi+8]                 ; OpenVolume
+    call efi_call
+    test rax,rax
+    js .next_h
+    mov rdi,[volume]
+    lea rsi,[file_handle]
+    lea rdx,[manifest+16]
+    mov ecx,1
+    xor r8d,r8d
+    mov rax,[rdi+8]                 ; Open
+    call efi_call
+    test rax,rax
+    js .close_vol
+    mov rdi,[file_handle]
+    mov rax,[rdi+16]
+    call efi_call
+    ret
+.close_vol:
+    mov rdi,[volume]
+    mov rax,[rdi+16]
+    call efi_call
+.next_h:
+    inc rbx
+    jmp .try_h
 
 load_file:
     mov rdi,[volume]
@@ -261,7 +334,7 @@ load_file:
     mov rcx,r14
     sub rcx,r15
     jz .done
-    mov eax,65536
+    mov eax,1048576
     cmp rcx,rax
     cmova rcx,rax
     mov [io_len],rcx
@@ -398,6 +471,10 @@ crc32:
 %include "gpu/radix3.asm"
 %include "gpu/vbios_fwsec.asm"
 %include "gpu/gmmu_v2.asm"
+%include "gpu/ga102_probe.inc"
+%include "gpu/ga102_m1.inc"
+%include "gpu/ga102_m2.inc"
+%include "gpu/ga102_m3.inc"
 %include "tests/shared.inc"
 align 4096, db 0
 reloc_page:
@@ -410,6 +487,7 @@ align 8,db 0
 manifest:
 %include "build/manifest.inc"
 %include "data.inc"
+%include "build/ga102_blobs.inc"
 align 512, db 0
 data_end:
 absolute data_end
