@@ -96,9 +96,13 @@ def main():
         with open(tokenizer_path, "r", encoding="utf-8") as f:
             tokenizer = json.load(f)
         vocab = tokenizer.get("model", {}).get("vocab", {})
+        added = tokenizer.get("added_tokens", [])
         merges = tokenizer.get("model", {}).get("merges", [])
-        if len(vocab) != c["vocab_size"]:
-            raise ExportError(f"tokenizer vocab entries={len(vocab)}, config vocab_size={c['vocab_size']}")
+        if not isinstance(vocab, dict) or not isinstance(added, list):
+            raise ExportError("tokenizer.json has an unexpected vocab/added_tokens structure")
+        token_ids = list(vocab.values()) + [item["id"] for item in added]
+        if not token_ids or min(token_ids) < 0 or max(token_ids) >= c["vocab_size"]:
+            raise ExportError("tokenizer contains token IDs outside config vocab_size")
         tok_blob = build_tokenizer_blob(tokenizer_path, c["vocab_size"])
         output_bytes = asmbin_size(c, len(tok_blob), scale_dtype="fp16")
         input_bytes = sum(os.path.getsize(p) for p in ck.files)
@@ -107,9 +111,10 @@ def main():
 
         print("PASS official Qwen3-8B config and untied lm_head")
         print(f"PASS {len(expected)} required tensor names and shapes")
-        print(f"PASS all required tensors are BF16")
+        print("PASS all required tensors are BF16")
         print(f"PASS index maps {len(weight_map)} tensors across {len(actual_shards)} shards")
-        print(f"PASS tokenizer vocab={len(vocab)} and merges={len(merges)}")
+        print(f"PASS tokenizer IDs within vocab_size={c['vocab_size']} "
+              f"(base={len(vocab)}, added={len(added)}, merges={len(merges)})")
         print(f"Input shards : {input_bytes:,} bytes ({input_bytes / 1024**3:.2f} GiB)")
         print(f"Output Q8_0  : {output_bytes:,} bytes ({output_bytes / 1024**3:.2f} GiB)")
         print(f"Free space   : {disk.free:,} bytes ({disk.free / 1024**3:.2f} GiB)")
