@@ -2755,7 +2755,17 @@ transformer_forward_batch:
     mov     eax, [rsp + 112]
     or      rdx, rax
     mov     rcx, [rbx + CTX_N_HEADS]
+    ; an even GQA ratio: each item is two query heads of one KV head, as
+    ; transformer_forward (the same bytes as one head at a time)
+    mov     eax, [rsp + 116]
+    not     eax
+    and     eax, 1                      ; 1: pairs
+    mov     [rel ga_pair], rax
+    jz      .att_single
+    shr     rcx, 1
+.att_single:
     call    tp_gqa_attn
+    mov     qword [rel ga_pair], 0
 
     inc     qword [rsp + 144]
     jmp     .att_tok_lp
