@@ -333,8 +333,10 @@ patch_qmd_kernel:
     mov     [rdi + 8*4], eax
     shr     rax, 32
     and     eax, 0x1ff
-    or      eax, ((BATCH_PREFETCH_BYTES >> 8) << 9) | (QMD_SASS_SM86 << 24)
+    or      eax, ((BATCH_PREFETCH_BYTES >> 8) << 9)
     mov     [rdi + 51*4], eax
+    mov     al, [rel g_gpu + GPU_SASS_VERSION]
+    mov     [rdi + 51*4 + 3], al
     mov     [rdi + 12*4], edx
     mov     [rdi + 13*4], ecx
     mov     [rdi + 17*4], r8d

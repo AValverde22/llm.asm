@@ -1,11 +1,12 @@
 ; ============================================================================
-; test_hello.asm - Proof-of-Life: Pure x86-64 NASM -> RTX 3090 (Ampere GA102)
+; test_hello.asm - Proof-of-Life: Pure x86-64 NASM -> NVIDIA Ampere/Ada GPU
 ;                  Zero libc, Zero libcuda.so, Zero nvcc, Zero ptxas!
 ;
-; Launches a hand-assembled SM86 SASS kernel on 256 GPU threads:
+; Launches a hand-assembled SM86/SM89 SASS kernel on 256 GPU threads:
 ;   out[tid] = tid * 3 + 0x1000
 ; using raw NVRM/UVM ioctls, GPFIFO pushbuffer, QMDv03_00, BAR0 doorbell,
 ; and verifies all 256 uint32 outputs + DMA copy engine roundtrip.
+; Usage: ./test_hello [gpu_index]
 ; ============================================================================
 
 bits 64
@@ -25,6 +26,10 @@ extern sys_write_str
 extern sys_print_u64
 extern sys_print_hex64
 
+%ifndef GPU_INDEX
+%define GPU_INDEX           0
+%endif
+
 %define GPU_ALLOC_SYSMEM    1
 %define GPU_ALLOC_CPU       2
 %define GPU_ALLOC_CONTIG    4
@@ -32,19 +37,20 @@ extern sys_print_hex64
 %define GPU_ALLOC_WC        16
 
 section .rodata
-msg_banner: db "=== llm.asm Phase 07: Pure NASM + Hand-Assembled SM86 SASS (0 libcuda) ===", 10, 0
-msg_initok: db "[OK] NVRM/UVM + Ampere GPFIFO + Compute(0xC7C0) + Copy(0xC7B5) online!", 10, 0
-msg_initfl: db "[FAIL] gpu_init failed with step=", 0
-msg_rmstat: db " rmStatus=", 0
-msg_nl:     db 10, 0
-msg_launch: db "[..] Launching hand-assembled SM86 SASS kernel (256 threads) via QMDv03_00 + BAR0 doorbell...", 10, 0
-msg_done:   db "[OK] GPU QMD semaphore signaled! Verifying 256 outputs from RTX 3090 VRAM...", 10, 0
-msg_pass:   db "[PASS] ALL 256/256 GPU threads matched exact expected values! out[0]=", 0
-msg_out255: db " out[255]=", 0
-msg_fail:   db "[FAIL] Mismatch at tid=", 0
-msg_got:    db " got=", 0
-msg_exp:    db " exp=", 0
-msg_dmaok:  db "[PASS] Ampere DMA Copy Engine (0xC7B5) VRAM<->Sysmem roundtrip verified!", 10, 0
+msg_banner:      db "=== llm.asm Phase 07: Pure NASM + Hand-Assembled SM86/SM89 SASS (0 libcuda) ===", 10, 0
+msg_initok_sm86: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC7C0 / SM86) + Copy(0xC7B5) online!", 10, 0
+msg_initok_sm89: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC9C0 / SM89) + Copy(0xC7B5) online!", 10, 0
+msg_initfl:      db "[FAIL] gpu_init failed with step=", 0
+msg_rmstat:      db " rmStatus=", 0
+msg_nl:          db 10, 0
+msg_launch:      db "[..] Launching hand-assembled SASS kernel (256 threads) via QMDv03_00 + BAR0 doorbell...", 10, 0
+msg_done:        db "[OK] GPU QMD semaphore signaled! Verifying 256 outputs from GPU VRAM...", 10, 0
+msg_pass:        db "[PASS] ALL 256/256 GPU threads matched exact expected values! out[0]=", 0
+msg_out255:      db " out[255]=", 0
+msg_fail:        db "[FAIL] Mismatch at tid=", 0
+msg_got:         db " got=", 0
+msg_exp:         db " exp=", 0
+msg_dmaok:       db "[PASS] DMA Copy Engine (0xC7B5) VRAM<->Sysmem roundtrip verified!", 10, 0
 
 ; ============================================================================
 ; Hand-assembled NVIDIA Ampere SM86 (GA102) SASS Kernel!
@@ -77,11 +83,29 @@ section .text
 global _start
 
 _start:
+    ; Optional CLI arg: argv[1] = decimal GPU index (defaults to GPU_INDEX)
+    mov     ebp, GPU_INDEX
+    cmp     qword [rsp], 2
+    jb      .gpu_idx_ready
+    mov     rsi, [rsp + 16]
+    xor     eax, eax
+.parse_idx:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .parse_done
+    imul    eax, eax, 10
+    add     eax, ecx
+    inc     rsi
+    jmp     .parse_idx
+.parse_done:
+    mov     ebp, eax
+.gpu_idx_ready:
     lea     rdi, [rel msg_banner]
     call    sys_write_str
 
-    ; 1. Initialize GPU 0 (RTX 3090) via raw NVRM/UVM syscalls
-    xor     edi, edi
+    ; 1. Initialize target GPU via raw NVRM/UVM syscalls (auto-detects SM86/SM89 & R610/R595)
+    mov     edi, ebp
     call    gpu_init
     test    rax, rax
     jns     .init_ok
@@ -104,7 +128,12 @@ _start:
     syscall
 
 .init_ok:
-    lea     rdi, [rel msg_initok]
+    lea     rdi, [rel msg_initok_sm86]
+    lea     rax, [rel g_gpu]
+    cmp     dword [rax + GPU_COMPUTE_CLASS], ADA_COMPUTE_A
+    jne     .print_initok
+    lea     rdi, [rel msg_initok_sm89]
+.print_initok:
     call    sys_write_str
 
     ; 2. Allocate VRAM buffer for SASS code (64KB, CPU accessible so we copy right in)
