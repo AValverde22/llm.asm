@@ -145,3 +145,9 @@ Building an external port, language binding, or downstream OS on `llm.asm`? Host
 We keep `main` strictly focused on zero-bloat x86-64 assembly, bare-metal OSes, hypervisors, and in-kernel ML with hard numerical verification. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
 
 **License:** [MIT](LICENSE)
+
+---
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=alesha-pro/llm.asm&type=Date)](https://star-history.com/#alesha-pro/llm.asm&Date)
