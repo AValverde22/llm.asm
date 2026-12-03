@@ -698,8 +698,18 @@ model_init:
 
     ; Paged KV-cache geometry. Only the block table lives in this arena; the
     ; blocks themselves come from the global pool on demand (kv_reserve).
+    ; Linux lays the whole context out as one mapping instead (see
+    ; kv_reserve): there the stride between kv heads is a full context of
+    ; positions, so a head's positions stay contiguous across blocks.
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    add     rax, KV_BLOCK_MASK
+    shr     rax, KV_BLOCK_SHIFT
+    mov     [rbx + CTX_KV_MAX_BLOCKS], rax
     mov     rax, [rbx + CTX_HEAD_DIM]
     shl     rax, KV_BLOCK_SHIFT + 2     ; head_dim * 4 * KV_BLOCK_TOKENS
+%ifndef BARE_METAL
+    imul    rax, [rbx + CTX_KV_MAX_BLOCKS]
+%endif
     mov     [rbx + CTX_KV_HEAD_BYTES], rax
     imul    rax, [rbx + CTX_N_KV_HEADS]
     mov     [rbx + CTX_KV_LAYER_BYTES], rax
@@ -710,11 +720,12 @@ model_init:
 %endif
     mov     [rbx + CTX_KV_V_OFF], rax
     shl     rax, 1
+%ifndef BARE_METAL
+    xor     edx, edx
+    div     qword [rbx + CTX_KV_MAX_BLOCKS] ; bytes one block of positions holds
+%endif
     mov     [rbx + CTX_KV_BLOCK_BYTES], rax
-    mov     rax, [rbx + CTX_MAX_SEQ]
-    add     rax, KV_BLOCK_MASK
-    shr     rax, KV_BLOCK_SHIFT
-    mov     [rbx + CTX_KV_MAX_BLOCKS], rax
+    mov     rax, [rbx + CTX_KV_MAX_BLOCKS]
     mov     qword [rbx + CTX_KV_NBLK], 0
     shl     rax, 3                      ; max_blocks * 8
     ALLOC_BUF CTX_KV_TABLE, rax
@@ -1431,6 +1442,19 @@ model_free:
     mov     rdi, [rbx + CTX_ARENA_BASE]
     test    rdi, rdi
     jz      .unmap_model
+%ifndef BARE_METAL
+    mov     rax, [rbx + CTX_KV_TABLE]   ; Linux: the KV mapping (kv_reserve)
+    mov     rdi, [rax]
+    test    rdi, rdi
+    jz      .no_kv
+    mov     qword [rax], 0
+    mov     qword [rbx + CTX_KV_NBLK], 0
+    mov     rsi, [rbx + CTX_KV_V_OFF]
+    shl     rsi, 1
+    call    sys_munmap
+.no_kv:
+    mov     rdi, [rbx + CTX_ARENA_BASE]
+%endif
     mov     rsi, [rbx + CTX_ARENA_SIZE]
     call    sys_munmap
 .unmap_model:
@@ -1444,7 +1468,7 @@ model_free:
     ret
 
 ; ----------------------------------------------------------------------------
-; Paged KV-cache block pool.
+; Paged KV-cache block pool (bare metal).
 ;
 ; All contexts share one pool of fixed-size blocks (CTX_KV_BLOCK_BYTES each).
 ; Blocks are carved from the arena allocator on first use and recycled
@@ -1458,6 +1482,7 @@ model_free:
 ;
 ; NOT thread-safe: call only from the main thread while no forward pass runs.
 ; ----------------------------------------------------------------------------
+%ifdef BARE_METAL
 
 ; int64 kv_reserve(uint64 n_tokens) -> 0 on success, -1 if the pool is empty.
 ; Maps blocks into g_ctx's table until positions [0, n_tokens) are backed.
@@ -1541,6 +1566,126 @@ kv_trim:
     jmp     .lp
 .done:
     ret
+%else
+; ----------------------------------------------------------------------------
+; Paged KV-cache on Linux.
+;
+; Linux has one context and virtual memory, so g_ctx's block table gets one
+; anonymous mapping for the whole context, laid out
+; [K|V][layer][kv_head][pos][head_dim] f32. Entry i of the table points at
+; position i * KV_BLOCK_TOKENS of the first strip, and the usual in-block
+; offsets (layer_off, kv_h * CTX_KV_HEAD_BYTES, CTX_KV_V_OFF) reach every
+; other strip, so the code that walks the table is the same as on bare metal
+; while each head's positions stay contiguous across blocks. The kernel backs
+; pages on first write, so memory still grows with the conversation; kv_trim
+; hands it back. The table keeps every entry once mapped (entry 0 is the
+; mapping's address); CTX_KV_NBLK counts the blocks in use.
+; ----------------------------------------------------------------------------
+
+; int64 kv_reserve(uint64 n_tokens) -> 0 on success, -1 if the mapping fails.
+; Maps blocks into g_ctx's table until positions [0, n_tokens) are backed.
+; n_tokens is clamped to max_seq.
+kv_reserve:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    lea     rbx, [rel g_ctx]
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    cmp     rdi, rax
+    jbe     .n_ok
+    mov     rdi, rax
+.n_ok:
+    lea     r12, [rdi + KV_BLOCK_MASK]
+    shr     r12, KV_BLOCK_SHIFT          ; blocks needed
+    mov     rdx, [rbx + CTX_KV_TABLE]
+    cmp     qword [rdx], 0
+    jne     .mapped
+    mov     rdi, [rbx + CTX_KV_V_OFF]
+    shl     rdi, 1                       ; K and V of the whole context
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .oom
+    mov     rcx, [rbx + CTX_KV_MAX_BLOCKS]
+    add     [rel g_kv_pool_blocks], rcx
+    mov     rdx, [rbx + CTX_KV_TABLE]
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    shl     r8, KV_BLOCK_SHIFT + 2       ; bytes of one block inside a strip
+    xor     ecx, ecx
+.fill:
+    mov     [rdx + rcx*8], rax
+    add     rax, r8
+    inc     rcx
+    cmp     rcx, [rbx + CTX_KV_MAX_BLOCKS]
+    jb      .fill
+.mapped:
+    cmp     [rbx + CTX_KV_NBLK], r12
+    jae     .ok
+    mov     [rbx + CTX_KV_NBLK], r12
+.ok:
+    xor     eax, eax
+    jmp     .ret
+.oom:
+    mov     rax, -1
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; void kv_trim(uint64 n_tokens)
+; Drops g_ctx's blocks beyond those needed for positions [0, n_tokens) and
+; gives their pages in every strip back to the kernel (madvise
+; MADV_DONTNEED: they read back as zeros). The mapping and the table stay.
+kv_trim:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    lea     rbx, [rel g_ctx]
+    lea     r12, [rdi + KV_BLOCK_MASK]
+    shr     r12, KV_BLOCK_SHIFT          ; blocks to keep
+    mov     r13, [rbx + CTX_KV_NBLK]
+    cmp     r13, r12
+    jbe     .done
+    mov     [rbx + CTX_KV_NBLK], r12
+    mov     rbp, [rbx + CTX_KV_TABLE]
+    mov     rbp, [rbp]                   ; the mapping
+    test    rbp, rbp
+    jz      .done
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, KV_BLOCK_SHIFT + 2      ; bytes of one block inside a strip
+    mov     r14, r13
+    sub     r14, r12
+    imul    r14, rax                     ; bytes to drop per strip
+    mov     r15, [rbx + CTX_KV_V_OFF]
+    shl     r15, 1
+    add     r15, rbp                     ; end of the mapping
+    imul    rax, r12
+    add     rbp, rax                     ; first dropped byte of strip 0
+    mov     r13, [rbx + CTX_KV_HEAD_BYTES]
+.strip:
+    cmp     rbp, r15
+    jae     .done
+    mov     rdi, rbp
+    mov     rsi, r14
+    mov     edx, MADV_DONTNEED
+    mov     eax, SYS_madvise
+    syscall
+    add     rbp, r13
+    jmp     .strip
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void transformer_forward(uint32 token_id, uint64 pos, int compute_logits)
@@ -2610,7 +2755,17 @@ transformer_forward_batch:
     mov     eax, [rsp + 112]
     or      rdx, rax
     mov     rcx, [rbx + CTX_N_HEADS]
+    ; an even GQA ratio: each item is two query heads of one KV head, as
+    ; transformer_forward (the same bytes as one head at a time)
+    mov     eax, [rsp + 116]
+    not     eax
+    and     eax, 1                      ; 1: pairs
+    mov     [rel ga_pair], rax
+    jz      .att_single
+    shr     rcx, 1
+.att_single:
     call    tp_gqa_attn
+    mov     qword [rel ga_pair], 0
 
     inc     qword [rsp + 144]
     jmp     .att_tok_lp
@@ -3005,6 +3160,43 @@ deltanet_heads_range:
 %endif
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
+; KV_PF_ADDR skip[, extra]: rsi = the cached row t + KV_PF_ROWS (t = rcx) of
+; the strip at block offset r13 (+ extra), looked up in the block table; jumps
+; to skip when that row lies past the item's last position [rsp + 8]. The
+; hardware prefetchers cannot follow the table from one block to the next, so
+; attention asks for each row a few rows before it reads it (see KV_PF_ROWS).
+; Clobbers rax, rdx.
+; ----------------------------------------------------------------------------
+%macro KV_PF_ADDR 1-2
+    lea     rdx, [rcx + KV_PF_ROWS]
+    cmp     rdx, [rsp + 8]
+    ja      %1
+    mov     eax, edx
+    and     eax, KV_BLOCK_MASK
+    imul    rax, rbp
+    shr     rdx, KV_BLOCK_SHIFT
+    mov     rsi, [rbx + CTX_KV_TABLE]
+    mov     rsi, [rsi + rdx*8]
+    add     rsi, r13
+    add     rsi, rax
+%if %0 == 2
+    add     rsi, %2
+%endif
+%endmacro
+
+; KV_PF_ROW: prefetch the whole row at rsi (rbp bytes, a multiple of 128).
+; Clobbers rsi, rdi.
+%macro KV_PF_ROW 0
+    lea     rdi, [rsi + rbp]
+%%lp:
+    prefetcht0 [rsi]
+    prefetcht0 [rsi + 64]
+    add     rsi, 128
+    cmp     rsi, rdi
+    jb      %%lp
+%endmacro
+
+; ----------------------------------------------------------------------------
 ; void gqa_attn_range(uint64 layer_off, uint64 pos, uint64 scale_gqa_packed,
 ;                     uint64 h0, uint64 h1)
 ; rdi = layer_off (byte offset of layer l inside a KV block), rsi = pos, rdx = (gqa_ratio << 32) | att_scale_bits,
@@ -3087,6 +3279,9 @@ gqa_attn_range:
     mov     r15, [rax + rdx*8]
     add     r15, r13                    ; K ptr for first token of this block
 .sc_same_blk:
+    KV_PF_ADDR .sc_pf
+    KV_PF_ROW
+.sc_pf:
     push    rcx
     push    r11
     mov     rdi, r14
@@ -3148,6 +3343,9 @@ gqa_attn_range:
     add     r15, r13
     add     r15, [rbx + CTX_KV_V_OFF]   ; V ptr for first token of this block
 .v_same_blk:
+    KV_PF_ADDR .v_pf, [rbx + CTX_KV_V_OFF]
+    KV_PF_ROW
+.v_pf:
     vmovss  xmm0, [r11 + rcx*4]
     push    rcx
     push    r11
@@ -3204,6 +3402,9 @@ gqa_attn_range:
     mov     r15, [rax + rdx*8]
     add     r15, r13                    ; K ptr for first token of this block
 .p_sc_same_blk:
+    mov     rsi, r15                    ; no row ahead: touch the current one
+    KV_PF_ADDR .p_sc_pf
+.p_sc_pf:
     vxorps  ymm0, ymm0, ymm0
     vxorps  ymm1, ymm1, ymm1
     vxorps  ymm2, ymm2, ymm2
@@ -3214,6 +3415,8 @@ gqa_attn_range:
     vxorps  ymm7, ymm7, ymm7
     xor     eax, eax
 .p_c:
+    prefetcht0 [rsi + rax]
+    prefetcht0 [rsi + rax + 64]
     vmovups ymm12, [r15 + rax]
     vmovups ymm13, [r15 + rax + 32]
     vmovups ymm14, [r15 + rax + 64]
@@ -3288,6 +3491,10 @@ gqa_attn_range:
     add     r9, r13
     add     r9, r8                      ; V ptr (this column) for first token of this block
 .p_vt_same_blk:
+    KV_PF_ADDR .p_vt_pf
+    prefetcht0 [rsi + r8]
+    prefetcht0 [rsi + r8 + 64]
+.p_vt_pf:
     vbroadcastss ymm8, [r11 + rcx*4]
     vbroadcastss ymm9, [r10 + rcx*4]
     VFMADD231PS ymm0, ymm8, [r9], ymm10
