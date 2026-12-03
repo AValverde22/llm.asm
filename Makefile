@@ -153,7 +153,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean
+.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -311,9 +311,13 @@ train-check: $(TRAIN_TARGET)
 
 check-all: check os-check train-check
 
+# Compact Qwen3-8B shape/stride/untied-head contract; no large weights needed.
+qwen3-8b-check:
+	python3 scripts/test_qwen3_8b_geometry.py
+
 # Exporter on fabricated checkpoints (no real weights): single file vs shards,
 # tied lm_head.weight, untied lm_head (offset 112), engine loads the result.
-export-check: $(TARGET)
+export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
