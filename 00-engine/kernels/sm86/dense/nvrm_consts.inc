@@ -53,7 +53,7 @@
 %define IOCTL_UVM_MAP_EXTERNAL_ALLOCATION   0x00000021
 %define IOCTL_UVM_FREE                      0x00000022
 
-; --- NVRM Class IDs (Ampere GA102 / sm_86) ---
+; --- NVRM Class IDs (Ampere GA10x sm_86 / Ada AD10x sm_89) ---
 %define NV01_ROOT_CLIENT            0x00000041
 %define NV01_DEVICE_0               0x00000080
 %define NV20_SUBDEVICE_0            0x00002080
@@ -66,7 +66,12 @@
 %define TURING_USERMODE_A           0x0000c461
 %define AMPERE_CHANNEL_GPFIFO_A     0x0000c56f
 %define AMPERE_COMPUTE_B            0x0000c7c0
+%define ADA_COMPUTE_A               0x0000c9c0
 %define AMPERE_DMA_COPY_B           0x0000c7b5
+
+; --- NVRM Status Codes (subset used for runtime ABI/class fallback) ---
+%define NV_ERR_INVALID_ARGUMENT     0x0000001f
+%define NV_ERR_INVALID_PARAM_STRUCT 0x00000020
 
 ; --- NVRM Control Command IDs ---
 %define NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2          0x00000205
@@ -175,7 +180,9 @@
 %define NVCTXSHARE_HVASPACE     0
 %define NVCTXSHARE_FLAGS        4
 
-; NV_CHANNEL_ALLOC_PARAMS (376 bytes)
+; NV_CHANNEL_ALLOC_PARAMS
+;   R610+: 376 bytes (hHandleVASpace@32 shifts hUserdMemory/userdOffset/engineType)
+;   R595:  368 bytes (without hHandleVASpace; auto-detected at runtime in nvrm.asm)
 %define NVCHAN_SIZE             376
 %define NVCHAN_HOBJ_ERR         0
 %define NVCHAN_HOBJ_BUF         4
@@ -187,6 +194,11 @@
 %define NVCHAN_HUSERD_MEM       36
 %define NVCHAN_USERD_OFF        72
 %define NVCHAN_ENGINETYPE       136
+
+%define NVCHAN_R595_SIZE        368
+%define NVCHAN_R595_HUSERD_MEM  32
+%define NVCHAN_R595_USERD_OFF   64
+%define NVCHAN_R595_ENGINETYPE  128
 
 ; Control param sizes & offsets
 %define CTRL_IDINFO_SIZE        32
@@ -360,3 +372,9 @@
 %define QMD_DEP0_LINK           0x13
 %define QMD_DEP0_MASK           0x1f
 %define QMD_SASS_SM86           0x86
+%define QMD_SASS_SM89           0x89
+
+; --- Runtime-detected GPU architecture fields in g_gpu (appended after GPU_FB_SIZE) ---
+%define GPU_COMPUTE_CLASS       192     ; u32: AMPERE_COMPUTE_B (0xC7C0) or ADA_COMPUTE_A (0xC9C0)
+%define GPU_SASS_VERSION        196     ; u32: QMD_SASS_SM86 (0x86) or QMD_SASS_SM89 (0x89)
+%define GPU_CHAN_R595           200     ; u32: 0 = R610 376B channel params, 1 = R595 368B

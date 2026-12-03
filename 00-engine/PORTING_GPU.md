@@ -65,9 +65,14 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 
 ## 3. Architecture Notes by Upcoming Target
 
-### NVIDIA Ada Lovelace (`SM89` — RTX 4090 / 4080 / 4070 / L40S) — Easiest First Port!
-- **Boot & GSP:** Shares the exact same VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 `gsp_ga10x.bin` → Ampere/Ada GMMU v2 flow as `nvidia_ga10x`! Main deltas: Ada compute class (`0xC9C0` / `ADA_COMPUTE_A`), copy class (`0xC8B5`), and QMD v03_00→v04_00 minor field offsets (verifiable offline via `baremetal/tests/oracle.py` against `open-gpu-kernel-modules`).
-- **ISA (`SM89`):** Nearly identical to `SM86` encodings (already partially mapped in `tools/sass-toolchain/`).
+### NVIDIA Ada Lovelace (`SM89` — RTX 4090 / 4080 / 4070 / L40S) — Linux-Static Verified!
+- **Linux-Static NVRM Path (unified binary):** Already supported out of the box with zero compile-time flags (`make TARGET=nvidia-ad10x` or default `make`). `kernels/sm86/dense/nvrm.asm` auto-detects `ADA_COMPUTE_A` (`0xC9C0`, QMD DW51 `SASS_VERSION=0x89`) vs `AMPERE_COMPUTE_B` (`0xC7C0`, `SASS_VERSION=0x86`) and both R610 (376 B) and R595 (368 B) `NV_CHANNEL_ALLOC_PARAMS` at runtime. See [`PORTING_SM89.md`](PORTING_SM89.md) for live L40S verification and benchmarks.
+- **Exact `sm86 -> sm89` hardware delta (verified on L40S `10de:26b9`):**
+  - Compute class changes `0xC7C0` (`AMPERE_COMPUTE_B`) → `0xC9C0` (`ADA_COMPUTE_A`).
+  - Copy class stays `0xC7B5` (`AMPERE_DMA_COPY_B`) — `0xC8B5` (`HOPPER_DMA_COPY_A`) is Hopper-only and rejected on Ada with `NV_ERR_NOT_SUPPORTED` (`0x56`).
+  - QMD stays **QMD v03_00** (256 B, `QMD_MAJOR_VERSION=3`, zero offset changes) with DW51 `SASS_VERSION` `0x86` → `0x89` — QMD v04_00 (512 B) is Hopper-only (`0xCBC0`).
+- **Boot & GSP (Bare-Metal UEFI):** Shares the exact same VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 `gsp_ga10x.bin` → Ampere/Ada GMMU v2 flow as `nvidia_ga10x`. Remaining bare-metal delta is adding AD10x PCI IDs and switching compute class `0xC9C0` + DW51 `0x89` in `baremetal/drivers/nvidia_ad10x/`.
+- **ISA (`SM89`):** 100% binary-compatible with all 158 existing `SM86` kernels (verified 0 errors via `nvdisasm -b SM89`).
 
 ### NVIDIA Blackwell (`SM120` — RTX 5090 / 5080)
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), Blackwell compute class (`0xCD97` / `0xC7C0` successor), and QMD v05_00.

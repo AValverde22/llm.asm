@@ -69,7 +69,8 @@ default rel
 %define GPU_SEM_SEQ         160     ; u64 (monotonic semaphore counter)
 %define GPU_UUID            168     ; 16 bytes
 %define GPU_FB_SIZE         184     ; u64
-%define GPU_CTX_SIZE        200
+; GPU_COMPUTE_CLASS (192), GPU_SASS_VERSION (196), GPU_CHAN_R595 (200) defined in nvrm_consts.inc
+%define GPU_CTX_SIZE        208
 
 ; GPFIFO layout inside 3 MiB buffer:
 ;   Compute ring:  offset 0x000000 (0x10000 entries * 8B = 0x80000)
@@ -835,7 +836,13 @@ gpu_fill_qmd_base:
 .pf_ok:
     shl     ecx, 9
     or      eax, ecx
-    or      eax, (QMD_SASS_SM86 << 24)
+    mov     ecx, [rel g_gpu + GPU_SASS_VERSION]
+    test    ecx, ecx
+    jnz     .sass_ok
+    mov     ecx, QMD_SASS_SM86
+.sass_ok:
+    shl     ecx, 24
+    or      eax, ecx
     mov     [rbx + 51*4], eax
 
     ; Populate cbuf0 driver window headers at +0x18..+0x2c
@@ -845,6 +852,88 @@ gpu_fill_qmd_base:
     mov     [r12 + 0x20], rax
     mov     qword [r12 + 0x28], 0xfffdc0
 
+    pop     r12
+    pop     rbx
+    ret
+
+; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
+; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
+; NV_ERR_INVALID_ARGUMENT (0x1f) or NV_ERR_INVALID_PARAM_STRUCT (0x20),
+; retries with R595 368-byte layout and caches GPU_CHAN_R595 = 1.
+alloc_gpfifo_channel:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8
+    mov     r12d, edi
+    mov     r13, rsi
+    mov     r14, rdx
+    lea     rbx, [rel g_gpu]
+
+    cmp     dword [rbx + GPU_CHAN_R595], 0
+    jne     .try_r595
+
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, NVCHAN_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    mov     [rdx + NVCHAN_HOBJ_ERR], r12d
+    mov     eax, [rbx + GPU_GPFIFO_HMEM]
+    mov     [rdx + NVCHAN_HOBJ_BUF], eax
+    mov     [rdx + NVCHAN_HUSERD_MEM], eax
+    mov     rax, [rbx + GPU_GPFIFO_VA]
+    add     rax, r13
+    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
+    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
+    mov     eax, [rbx + GPU_HCTXSHARE]
+    mov     [rdx + NVCHAN_HCTXSHARE], eax
+    mov     [rdx + NVCHAN_USERD_OFF], r14
+
+    mov     edi, [rbx + GPU_HCHGRP]
+    mov     esi, AMPERE_CHANNEL_GPFIFO_A
+    mov     ecx, NVCHAN_SIZE
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jnz     .done
+
+    mov     ecx, [rbx + GPU_LAST_ERR]
+    cmp     ecx, NV_ERR_INVALID_ARGUMENT
+    je      .try_r595
+    cmp     ecx, NV_ERR_INVALID_PARAM_STRUCT
+    jne     .done
+
+.try_r595:
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, NVCHAN_R595_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    mov     [rdx + NVCHAN_HOBJ_ERR], r12d
+    mov     eax, [rbx + GPU_GPFIFO_HMEM]
+    mov     [rdx + NVCHAN_HOBJ_BUF], eax
+    mov     [rdx + NVCHAN_R595_HUSERD_MEM], eax
+    mov     rax, [rbx + GPU_GPFIFO_VA]
+    add     rax, r13
+    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
+    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
+    mov     eax, [rbx + GPU_HCTXSHARE]
+    mov     [rdx + NVCHAN_HCTXSHARE], eax
+    mov     [rdx + NVCHAN_R595_USERD_OFF], r14
+
+    mov     edi, [rbx + GPU_HCHGRP]
+    mov     esi, AMPERE_CHANNEL_GPFIFO_A
+    mov     ecx, NVCHAN_R595_SIZE
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .done
+    mov     dword [rbx + GPU_CHAN_R595], 1
+
+.done:
+    add     rsp, 8
+    pop     r14
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -1229,34 +1318,29 @@ gpu_init:
     jz      .err22
     mov     r13d, edx                   ; r13d = hMem_notifier_comp
 
-    ; Create Compute GPFIFO channel (AMPERE_CHANNEL_GPFIFO_A = 0xC56F)
-    lea     rdi, [rel g_tmp_params]
-    mov     rcx, NVCHAN_SIZE
-    call    zero_mem
-    lea     rdx, [rel g_tmp_params]
-    mov     [rdx + NVCHAN_HOBJ_ERR], r13d
-    mov     eax, [rbx + GPU_GPFIFO_HMEM]
-    mov     [rdx + NVCHAN_HOBJ_BUF], eax
-    mov     [rdx + NVCHAN_HUSERD_MEM], eax
-    mov     rax, [rbx + GPU_GPFIFO_VA]
-    add     rax, GPFIFO_COMP_OFF
-    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
-    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
-    mov     eax, [rbx + GPU_HCTXSHARE]
-    mov     [rdx + NVCHAN_HCTXSHARE], eax
-    mov     qword [rdx + NVCHAN_USERD_OFF], GPFIFO_COMP_USERD
-
-    mov     edi, [rbx + GPU_HCHGRP]
-    mov     esi, AMPERE_CHANNEL_GPFIFO_A
-    mov     ecx, NVCHAN_SIZE
-    mov     r8d, [rbx + GPU_HROOT]
-    call    rm_alloc
+    ; Create Compute GPFIFO channel (AMPERE_CHANNEL_GPFIFO_A = 0xC56F, R610/R595 auto-detect)
+    mov     edi, r13d
+    mov     esi, GPFIFO_COMP_OFF
+    mov     edx, GPFIFO_COMP_USERD
+    call    alloc_gpfifo_channel
     test    eax, eax
     jz      .err23
     mov     [rbx + GPU_HCH_COMP], eax
 
-    ; Attach AMPERE_COMPUTE_B (0xC7C0) to Compute channel
-    mov     edi, eax
+    ; Attach compute class: try ADA_COMPUTE_A (0xC9C0, SM89) then fallback to AMPERE_COMPUTE_B (0xC7C0, SM86)
+    mov     edi, [rbx + GPU_HCH_COMP]
+    mov     esi, ADA_COMPUTE_A
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .try_sm86_comp
+    mov     dword [rbx + GPU_COMPUTE_CLASS], ADA_COMPUTE_A
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM89
+    jmp     .comp_ok
+.try_sm86_comp:
+    mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, AMPERE_COMPUTE_B
     xor     edx, edx
     xor     ecx, ecx
@@ -1264,6 +1348,9 @@ gpu_init:
     call    rm_alloc
     test    eax, eax
     jz      .err24
+    mov     dword [rbx + GPU_COMPUTE_CLASS], AMPERE_COMPUTE_B
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM86
+.comp_ok:
     mov     [rbx + GPU_HOBJ_COMP], eax
 
     ; Get work submit token for Compute channel
@@ -1320,27 +1407,10 @@ gpu_init:
     jz      .err27
     mov     r13d, edx
 
-    lea     rdi, [rel g_tmp_params]
-    mov     rcx, NVCHAN_SIZE
-    call    zero_mem
-    lea     rdx, [rel g_tmp_params]
-    mov     [rdx + NVCHAN_HOBJ_ERR], r13d
-    mov     eax, [rbx + GPU_GPFIFO_HMEM]
-    mov     [rdx + NVCHAN_HOBJ_BUF], eax
-    mov     [rdx + NVCHAN_HUSERD_MEM], eax
-    mov     rax, [rbx + GPU_GPFIFO_VA]
-    add     rax, GPFIFO_COPY_OFF
-    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
-    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
-    mov     eax, [rbx + GPU_HCTXSHARE]
-    mov     [rdx + NVCHAN_HCTXSHARE], eax
-    mov     qword [rdx + NVCHAN_USERD_OFF], GPFIFO_COPY_USERD
-
-    mov     edi, [rbx + GPU_HCHGRP]
-    mov     esi, AMPERE_CHANNEL_GPFIFO_A
-    mov     ecx, NVCHAN_SIZE
-    mov     r8d, [rbx + GPU_HROOT]
-    call    rm_alloc
+    mov     edi, r13d
+    mov     esi, GPFIFO_COPY_OFF
+    mov     edx, GPFIFO_COPY_USERD
+    call    alloc_gpfifo_channel
     test    eax, eax
     jz      .err28
     mov     [rbx + GPU_HCH_COPY], eax
@@ -1435,10 +1505,11 @@ gpu_init:
     mov     r10, [rbx + GPU_SEM_SEQ]
 
     xor     ecx, ecx
-    ; SET_OBJECT(AMPERE_COMPUTE_B = 0xC7C0)
+    ; SET_OBJECT(detected compute class: 0xC9C0 on Ada or 0xC7C0 on Ampere)
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC7C0_SET_OBJECT, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], AMPERE_COMPUTE_B
+    mov     eax, [rbx + GPU_COMPUTE_CLASS]
+    mov     [r8 + rcx*4], eax
     inc     ecx
 
     ; SET_SHADER_LOCAL_MEMORY_WINDOW_A/B
