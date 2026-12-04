@@ -287,7 +287,7 @@ k_web_app_url0:  db 'Open: http://',0
 k_web_app_url1:  db ':8080/apps/',0
 k_app_flt_hdr:   db 'APP SANDBOX FAULT (OS SAFE):',0
 k_wm_foot_l:     db 'TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat',0
-k_wm_foot_r:     db '/clear /effort /tools /apps /focus /net /help',0
+k_wm_foot_r:     db '/reset /clear /effort /tools /apps /net /help',0
 
 ; ============================================================================
 ; 4. App-FS Diagnostics & Starter Built-In C App ("sysmon")
@@ -497,6 +497,8 @@ k_os_eff_usage:    db 'Usage: /effort off|low|high|xhigh',10,0
 k_os_think_hdr:    db '[THINK] ',0
 k_os_coding_s:     db '[coding',0
 k_os_coding_e:     db ']',10,0
+k_os_reset_msg:    db '[OS reset to factory defaults]',10,0
+k_os_len_lim:      db 10,'[token limit reached]',0
 k_os_tls_on:       db '[Agent Tools: ON]',10,0
 k_os_tls_off:      db '[Agent Tools: OFF]',10,0
 k_os_st_0:         db '[model=',0
@@ -505,8 +507,9 @@ k_os_st_2:         db ' | ctx=',0
 k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
 k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(Chat) [live during gen!]',10
-                   db 'Cmds: /clear /effort off|low|high|xhigh /think /tools /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
+                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /tools /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
+k_os_c_reset:      db '/reset',0
 k_os_c_clear:      db '/clear',0
 k_os_c_effort:     db '/effort',0
 k_os_c_think:      db '/think',0

@@ -2054,6 +2054,23 @@ agent_run_steps:
     jmp .inject_tr
 .len_lim_plain:
     call ag_flush_tag
+    ; If we hit max_toks while still inside <think>, close </think> in KV so next turn stays clean!
+    cmp byte [ag_in_think],0
+    je .llp_not_thk
+    mov edi,[llm_info_cur+LLM_INFO_TOK_THINK_E]
+    test edi,edi
+    jz .llp_not_thk
+    call llm_hal_commit_last
+.llp_not_thk:
+    cmp dword [rsp+40],0
+    jne .llp_no_ui
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_len_lim]
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+.llp_no_ui:
     mov qword [ag_finish_reason],1
     mov byte [agent_need_im_end],1
     jmp .fin_all
@@ -2532,6 +2549,37 @@ os_main_run:
 
     ; Slash commands
     lea rdi,[agent_input_buf]
+    lea rsi,[k_os_c_reset]
+    call tc_streq
+    test eax,eax
+    jz .chk_clear
+    ; Full factory reset: KV, theme, all RAM-FS apps & Web UI, effort/tools, HUD, chat!
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    mov byte [agent_need_im_end],0
+    mov byte [agent_effort],1
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    mov byte [agent_tools_on],1
+    call os_theme_init
+    call app_fs_init
+    mov byte [wm_right_mode],WM_MODE_HUD
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    mov dword [wm_apps_sel],0
+    call wm_clear_chat
+    call wm_redraw_all
+    mov edi,1
+    call tui_hud_refresh
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_reset_msg]
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+    jmp .os_lp
+
+.chk_clear:
+    lea rdi,[agent_input_buf]
     lea rsi,[k_os_c_clear]
     call tc_streq
     test eax,eax
@@ -2792,7 +2840,7 @@ os_main_run:
 
 .run_prompt:
     lea rdi,[agent_input_buf]
-    mov esi,6144
+    mov esi,12288
     movzx edx,byte [agent_tools_on]
     call agent_run_tui_turn
     jmp .os_lp
