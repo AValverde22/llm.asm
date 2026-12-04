@@ -373,7 +373,7 @@ db 'int n=0;',10
 db 'void on_init(){n=0;}',10
 db 'void on_key(int k){if(k==43)n++; if(k==45)n--;}',10
 db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4ade80);}',10
-db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write clean, complete Standard C (no structs, use globals/arrays) and fix any compiler line error if reported.',0
+db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write concise, complete C using ONLY int/char/void/bool (NO float, NO double, NO struct, NO typedef; use int arrays and fixed-point math for 3D) and fix any compiler line error if reported.',0
 K_AGENT_SYS_PROMPT_LEN equ ($ - k_agent_sys_prompt - 1)
 
 ; Tool names & argument JSON keys
@@ -408,7 +408,8 @@ k_ar_ok_false:     db '{"ok":false,"error":"',0
 k_ar_close_q:      db '"}',0
 k_ar_close:        db '}',0
 k_ar_unknown_tool: db '{"ok":false,"error":"Unknown tool"}',0
-k_ar_bad_args:     db '{"ok":false,"error":"Invalid tool arguments"}',0
+k_ar_bad_args:     db '{"ok":false,"error":"Invalid or malformed tool call; retry with valid JSON and closing </tool_call>."}',0
+k_ar_tc_trunc:     db '{"ok":false,"error":"Tool call truncated at token limit before </tool_call>. Make the C code shorter and retry."}',0
 k_ar_step_limit:   db '{"ok":false,"error":"Tool step limit reached; reply to the user in plain text now."}',0
 k_ar_not_found:    db '{"ok":false,"error":"App not found"}',0
 k_ar_find_nf:      db '{"ok":false,"error":"find substring not found in web_ui"}',0
@@ -470,6 +471,9 @@ k_os_tool_pre:     db '[TOOL] ',0
 k_os_tool_ok:      db ' -> OK',10,0
 k_os_tool_hot:     db ' -> OK (hot-reloaded)',10,0
 k_os_tool_err:     db ' -> ERR: ',0
+k_os_tc_parse:     db 'tool_call',0
+k_os_tc_bad_err:   db 'malformed/unclosed <tool_call>, retrying',0
+k_os_tc_trunc_err: db 'truncated at token limit, retrying',0
 k_os_keys_suf:     db ' keys)',0
 k_os_stat0:        db '[',0
 k_os_stat1:        db ' tok | ',0

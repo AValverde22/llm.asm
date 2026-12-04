@@ -1867,6 +1867,7 @@ agent_run_steps:
     ; Commit last token (end of </tool_call>) into KV cache!
     mov edi,r13d
     call llm_hal_commit_last
+.handle_tool_nocommit:
 
     ; Check tool step cap (max 10): NEVER exit silently with a dangling <tool_call>!
     ; Inject a clean <tool_response>, disable tool interception, and run ONE final
@@ -1897,6 +1898,18 @@ agent_run_steps:
     mov r14,rdi
     jmp .inject_tr
 .bad_tc_json:
+    ; Log parse error visibly in TUI so malformed/unclosed tool_calls never vanish silently
+    lea rdi,[ag_tool_name]
+    lea r14,[rdi+60]
+    lea rsi,[k_os_tc_parse]
+    call http_buf_puts
+    mov byte [rdi],0
+    mov dword [ag_arg_name_len],0
+    mov dword [ag_arg_key_len],0
+    mov dword [ag_kv_cnt],0
+    xor edi,edi
+    lea rsi,[k_os_tc_bad_err]
+    call ag_log_tool_ui
     lea rdi,[agent_tool_resp]
     lea r14,[rdi+AGENT_RESP_CAP-4]
     lea rsi,[k_ar_bad_args]
@@ -1922,12 +1935,56 @@ agent_run_steps:
 .step_len_lim:
     mov edi,r13d
     call llm_hal_commit_last
+    ; If we hit max_gen_per_step mid-<tool_call>, NEVER drop it silently!
+    cmp byte [ag_tc_state],0
+    je .len_lim_plain
+    mov byte [ag_tc_state],0
+    mov dword [ag_tag_len],0
+    lea rdi,[ag_tool_name]
+    lea r14,[rdi+60]
+    lea rsi,[k_os_tc_parse]
+    call http_buf_puts
+    mov byte [rdi],0
+    mov dword [ag_arg_name_len],0
+    mov dword [ag_arg_key_len],0
+    mov dword [ag_kv_cnt],0
+    xor edi,edi
+    lea rsi,[k_os_tc_trunc_err]
+    call ag_log_tool_ui
+    ; If KV still has headroom and tool steps remain, inject truncation feedback so model retries concisely!
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    add rax,512
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    jae .len_lim_plain
+    mov eax,[rsp+28]
+    cmp eax,AGENT_MAX_TOOL_STEPS
+    jae .step_cap_reply
+    inc dword [rsp+28]
+    lea rdi,[agent_tool_resp]
+    lea r14,[rdi+AGENT_RESP_CAP-4]
+    lea rsi,[k_ar_tc_trunc]
+    call http_buf_puts
+    mov byte [rdi],0
+    lea rax,[agent_tool_resp]
+    sub rdi,rax
+    mov r14,rdi
+    jmp .inject_tr
+.len_lim_plain:
     call ag_flush_tag
     mov qword [ag_finish_reason],1
     mov byte [agent_need_im_end],1
     jmp .fin_all
 
 .step_eos:
+    ; If model emitted <|im_end|> while still inside <tool_call> (forgot </tool_call>),
+    ; attempt to parse & execute agent_tc_buf instead of silently discarding the turn!
+    cmp byte [ag_tc_state],0
+    je .eos_plain
+    mov byte [ag_tc_state],0
+    mov dword [ag_tag_len],0
+    cmp dword [agent_tc_len],0
+    jne .handle_tool_nocommit
+.eos_plain:
     call ag_flush_tag
     mov qword [ag_finish_reason],0
     mov byte [agent_need_im_end],1
@@ -2168,6 +2225,7 @@ agent_http_generate:
     inc rcx
     jmp .chk_sys
 .chk_sys_done:
+    mov [rsp+16],r14d                   ; save has_sys (disable OS tools when caller provides custom system prompt)
     ; If no caller system message AND agent_tools_on==1 -> prepend OS System Prompt!
     test r14d,r14d
     jnz .enc_msgs
@@ -2221,7 +2279,11 @@ agent_http_generate:
     mov rsi,[rax+HREQ_MAX_TOKENS]
     mov rdx,[rax+HREQ_STREAM_CB]
     mov rcx,[rax+HREQ_CB_CTX]
+    xor r8d,r8d
+    cmp dword [rsp+16],0                ; caller supplied custom system prompt -> keep OS tools off
+    jne .http_run
     movzx r8d,byte [agent_tools_on]
+.http_run:
     mov r9d,1                           ; is_http = 1
     call agent_run_steps
 
@@ -2518,7 +2580,7 @@ os_main_run:
 
 .run_prompt:
     lea rdi,[agent_input_buf]
-    mov esi,3072
+    mov esi,6144
     movzx edx,byte [agent_tools_on]
     call agent_run_tui_turn
     jmp .os_lp

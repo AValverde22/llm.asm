@@ -5610,7 +5610,7 @@ k_tc_err_semi:       db "Expected ';'",0
 k_tc_err_colon:      db "Expected ':'",0
 k_tc_err_while:      db "Expected 'while'",0
 k_tc_err_ident:      db 'Expected identifier',0
-k_tc_err_decl:       db 'Expected type declaration',0
+k_tc_err_decl:       db 'Expected type declaration (int/char/void/bool only; no float/double/struct/typedef)',0
 k_tc_err_undef:      db 'Undefined identifier',0
 k_tc_err_undeffn:    db 'Undefined function',0
 k_tc_err_nargs:      db 'Wrong argument count for',0
