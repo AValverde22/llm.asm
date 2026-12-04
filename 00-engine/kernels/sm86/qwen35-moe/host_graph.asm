@@ -1069,9 +1069,11 @@ emit_fast_gemv:
     OP_EX k_gemv_q8_4w,rsi,128,48,1024
     jmp .done
 .q8_1w:
-    mov edi,k_gemv_q8_1w
     cmp qword [rbx+tensor.imma],0
-    je .q8_layout
+    jne .q8_has_imma
+    mov edi,k_gemv_q8_1w
+    jmp .q8_layout
+.q8_has_imma:
     ARG64_AT 0x00,[rbx+tensor.imma]
     mov edi,k_gemv_q8_planar
     cmp qword [batch],1
@@ -1182,12 +1184,17 @@ emit_fast_gemv:
     add esi,3
     shr esi,2
     mov dword [grid_z],1
-    cmp qword [batch],4
-    jne .q5_1w
-    cmp dword [rbx+tensor.n],4096
+    cmp dword [rbx+tensor.n],256
     jb .q5_1w
+    mov edi,k_gemv_q5k_b4
+    cmp qword [batch],4
+    je .q5_bn_go
+    mov edi,k_gemv_q5k_b2
+    cmp qword [batch],2
+    jne .q5_1w
+.q5_bn_go:
     mov dword [grid_y],1
-    OP_EX k_gemv_q5k_b4,rsi,128,64,1024
+    OP_EX edi,rsi,128,64,1024
     jmp .done
 .q5_1w:
     mov eax,[batch]
@@ -1274,12 +1281,17 @@ emit_fast_gemv:
     add esi,3
     shr esi,2
     mov dword [grid_z],1
-    cmp qword [batch],4
-    jne .q6_1w
-    cmp dword [rbx+tensor.n],8192
+    cmp dword [rbx+tensor.n],256
     jb .q6_1w
+    mov edi,k_gemv_q6k_b4
+    cmp qword [batch],4
+    je .q6_bn_go
+    mov edi,k_gemv_q6k_b2
+    cmp qword [batch],2
+    jne .q6_1w
+.q6_bn_go:
     mov dword [grid_y],1
-    OP_EX k_gemv_q6k_b4,rsi,128,64,1024
+    OP_EX edi,rsi,128,64,1024
     jmp .done
 .q6_1w:
     mov eax,[batch]
@@ -1345,7 +1357,7 @@ emit_fast_gemv:
     jmp .done
 
 .try_bf16:
-    cmp qword [batch],16
+    cmp qword [batch],2
     jb .fallback
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -1979,19 +1991,23 @@ emit_one_layer:
     jmp .fa_wo
 
 .fa_attn_dec:
-    cmp qword [batch],1
-    jne .fa_vector
-    cmp qword [position],1024
+    cmp qword [batch],4
+    ja .fa_vector
+    cmp qword [position],512
     jb .fa_vector
     cmp qword [hdim],256
     jne .fa_vector
     cmp byte [kv_half],0
     je .fa_vector
     ; The V projection is already cached. Reuse its CHUNK-row arena for stripes.
+    ; For batch=1..4: 4 * 16 * 32 * 1056 = 2.16 MiB <= sv (8 MiB at CHUNK=512).
     ARG64_AT 0x40,[sv]
-    mov dword [grid_y],1
+    mov eax,[batch]
+    mov [grid_y],eax
     mov dword [grid_z],8
     OP_EX k_attn_gate_256_stripes,[nhead],128,56,1024
+    mov eax,[batch]
+    mov [grid_y],eax
     mov dword [grid_z],1
     OP_EX k_attn_merge_stripes,[nhead],256,40,1024
     jmp .fa_wo

@@ -91,6 +91,7 @@ mtp_draft_cnt1: resq 1
 mtp_rst_cnts:   resq 4
 mtp_graphs_ready: resb 1
 mtp_draft_long: resb 1
+mtp_verify_long: resb 1
 alignb 8
 hc_count:       resq 1
 hc_lr:          resq 1
@@ -1508,7 +1509,7 @@ build_mtp_draft_graphs:
     push r13
     push r14
     push qword [batch]
-    cmp qword [mtp_pos],1024
+    cmp qword [mtp_pos],512
     setae byte [mtp_draft_long]
 
     ; Helper inline: bake draft0 (R_in = s_mtp_R_last) then draft1 (R_in = sR)
@@ -1608,13 +1609,11 @@ build_mtp_draft_graphs:
     pop rbx
     ret
 
-build_mtp_graphs:
-    cmp byte [mtp_graphs_ready],0
-    jne .bmg_done
+build_mtp_verify_graph:
     push rbx
     push qword [batch]
-
-    ; 1. Bake mtp_verify_pool (batch=4 trunk + snapshots + R_snap + batched head + 4 argmaxes)
+    cmp qword [position],512
+    setae byte [mtp_verify_long]
     mov rax,[mtp_verify_pool]
     mov [target_pool],rax
     mov qword [pending],0
@@ -1658,6 +1657,20 @@ build_mtp_graphs:
     mov rdi,[mtp_verify_pool]
     call bake_static_pool
     mov [mtp_verify_cnt],rax
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    pop qword [batch]
+    pop rbx
+    ret
+
+build_mtp_graphs:
+    cmp byte [mtp_graphs_ready],0
+    jne .bmg_done
+    push rbx
+    push qword [batch]
+
+    ; 1. Bake mtp_verify_pool (batch=4 trunk + snapshots + R_snap + batched head + 4 argmaxes)
+    call build_mtp_verify_graph
 
     ; 2. Bake mtp_rst_pools[0..2] (restore snap[slot]) and mtp_rst_pools[3] (sR[3] -> s_mtp_R_last)
     xor ebx,ebx
@@ -1705,8 +1718,8 @@ mtp_run_static_draft:
     push qword [batch]
     mov ebx,edx
     mov r12,rsi
-    ; Rebake draft pools once if kv_pos crosses 1024
-    cmp r12,1024
+    ; Rebake draft pools once if kv_pos crosses 512
+    cmp r12,512
     setae al
     cmp al,[mtp_draft_long]
     je .msd_ready
@@ -1824,6 +1837,13 @@ mtp_decode_step_and_head:
     call qwen4_ple_stage
 
     ; 4. Trunk verify batch = K + 1 (= 4) via pre-baked mtp_verify_pool (ONE doorbell ring!)
+    ; Rebake verify pool once if position crosses 512 (activates 8-way split-K stripes!)
+    cmp qword [position],512
+    setae al
+    cmp al,[mtp_verify_long]
+    je .mtp_ver_ready
+    call build_mtp_verify_graph
+.mtp_ver_ready:
     mov rdi,[token_ids_va]
     lea rsi,[mtp_vtoks]
     mov ecx,MTP_K+1
