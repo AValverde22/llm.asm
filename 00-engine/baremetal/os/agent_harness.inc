@@ -2612,9 +2612,8 @@ os_main_run:
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     lea rbx,[k_os_eff_xhigh]
 .eff_apply:
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    ; Keep live KV conversation intact when toggling /effort or /think!
+    ; (<think> vs <think></think> applies immediately on the next turn; /clear starts fresh.)
     call wm_draw_chat_mode_chip
     xor edi,edi
     call tui_hud_refresh

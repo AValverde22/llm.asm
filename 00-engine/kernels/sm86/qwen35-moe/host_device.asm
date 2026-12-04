@@ -406,6 +406,7 @@ bake_static_pool:
     call stream_to_gpu
     pop rax
     mov qword [pending],0
+    mov byte [dec_inv_all],1
     pop r12
     pop rbx
     ret
