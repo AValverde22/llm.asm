@@ -16,9 +16,9 @@ Boots straight onto an RTX 3090 from UEFI with **zero Linux, zero CUDA, zero NVI
 [Flagship OS](#beyond-the-os-self-evolving-bare-metal-ai) · [Performance](#verified-bare-metal-performance) · [Architecture](#boot-to-gpu-to-app-architecture) · [Quick Start](#quick-start) · [What Else Is in This Repo](#what-else-is-in-this-repo) · [Ecosystem](#ecosystem) · [Contributing](#contributing)
 
 <!-- Drop upcoming bare-metal Qwen4-35B-A3B live coding & hot-reload demo video/GIF here -->
-<img src="assets/llm-asm-baremetal-35b.png" alt="llm.asm booting a 35B-A3B MoE model bare-metal on RTX 3090 with split-pane TUI and live nvtop GPU HUD" width="900" />
+<img src="assets/llm-asm-qwen4-cyberpunk.png" alt="llm.asm running Qwen4-35B-A3B bare-metal on RTX 3090 with live cyberpunk theme and nvtop GPU HUD" width="900" />
 
-<sub><i>Live <code>1280x800</code> UEFI GOP framebuffer of <code>llm.asm</code> running a 35B-A3B MoE model straight on an RTX 3090 with real-time BAR0 thermal/P-state/VRAM telemetry, split-pane workspace, and zero operating system underneath.</i></sub>
+<sub><i>Live <code>1280x800</code> UEFI GOP framebuffer of <code>llm.asm</code> running <code>Qwen4-35B-A3B</code> at <b>149.0 tok/s</b> (<code>PEAK 150.6</code>) with live <code>set_theme(preset=cyberpunk)</code> + <code>nvtop</code> GPU HUD, <code>22398 / 24576 MiB</code> VRAM, <code>x86-64 Ring0 (ZERO OS)</code>, and <code>192.168.1.204:8080 [e1000]</code>.</i></sub>
 
 </div>
 
@@ -46,6 +46,21 @@ Modern AI stacks pull in gigabytes of Linux, Python, PyTorch, CUDA runtime, and 
 - **Non-Blocking Split-Pane UI (~22 Hz Live Loop):** Left pane holds persistent chat; right pane hosts the `nvtop` GPU HUD (`F1`), RAM-FS App Launcher (`F2`), or running C/Web apps (`F3`, `464x664`). [`wm_bg_pump`](00-engine/baremetal/os/wm_split.inc) ticks active apps at **~22 Hz** and dispatches keys **while Qwen4 generates tokens**.
 - **Live Themes, Reasoning & Ring-0 `:8080` API:** `set_theme` repaints `1280x800` in `<2 ms`; `/effort off|low|high|xhigh` switches visible `[THINK]` reasoning **without wiping KV cache**; pure-NASM Intel `e1000`/`e1000e` TCP/IPv4 serves an OpenAI HTTP/SSE API + editable Web UI on `:8080`.
 
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td align="center" width="50%">
+<img src="assets/llm-asm-qwen4-cube3d.png" alt="Live 3D wireframe and golden inner cube hot-reloaded in Ring-0 by Qwen4-35B-A3B" width="440" />
+<br />
+<sub>Live 3D wireframe + golden inner cube hot-reloaded in Ring-0 at <b>138.8 tok/s</b> (<code>9.4K</code> ctx)</sub>
+</td>
+<td align="center" width="50%">
+<img src="assets/llm-asm-qwen4-arkanoid.png" alt="Live 3-ball neon Arkanoid with dual lasers compiled by Tiny C in Ring-0" width="440" />
+<br />
+<sub>Live 3-ball neon Arkanoid with dual lasers compiled by Tiny C at <b>143.2 tok/s</b> (<code>6.5K</code> ctx)</sub>
 </td>
 </tr>
 </table>
