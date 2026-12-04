@@ -11,7 +11,7 @@ extern sass_begin,sass_end
 extern k_profile_marker
 %endif
 %macro DECLARE_TYPES 1
-extern %1 %+ _f32,%1 %+ _f16,%1 %+ _q8,%1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
+extern %1 %+ _f32,%1 %+ _f16,%1 %+ _q8,%1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k,%1 %+ _iq4xs,%1 %+ _bf16
 %endmacro
 DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
@@ -39,6 +39,10 @@ extern k_attn_gate_256_stripes,k_attn_merge_stripes
 extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_grouped_q4k_down_hmma,k_moe_scatter_add
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
+extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write
+extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combine,k_rmsnorm_sigmoid_heads
+extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
+extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
@@ -56,6 +60,8 @@ half_opt: db '--kv-fp16',0
 single_opt: db '--kv-fp32',0
 m_opt: db '-m',0
 model_opt: db '--model',0
+ple_gguf_opt: db '--ple-gguf',0
+no_mtp_opt: db '--no-mtp',0
 serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
 inspect_opt: db '--inspect',0
@@ -79,6 +85,7 @@ ids_opt: db '--tokens',0
 newline: db 10,0
 section .bss
 model_path: resq 1
+ple_path: resq 1
 inspect: resb 1
 device: resd 1
 kv_half: resb 1
@@ -123,6 +130,8 @@ _start:
     OPTION single_opt,.single
     OPTION m_opt,.model
     OPTION model_opt,.model
+    OPTION ple_gguf_opt,.ple_gguf
+    OPTION no_mtp_opt,.no_mtp
     OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
     OPTION inspect_opt,.inspect
@@ -244,6 +253,13 @@ _start:
     call next_option
     mov [model_path],rdi
     jmp .options
+.ple_gguf:
+    call next_option
+    mov [ple_path],rdi
+    jmp .options
+.no_mtp:
+    mov byte [mtp_disabled],1
+    jmp .options
 .serve_abi:
     mov byte [serve_abi_mode],1
     jmp .options
@@ -263,6 +279,11 @@ _start:
     test rdi,rdi
     jz usage_error
     call gg_open
+    mov rdi,[ple_path]
+    test rdi,rdi
+    jz .no_ple
+    call gg_open_ple
+.no_ple:
     cmp byte [inspect],1
     jne .configure
     call graph_init

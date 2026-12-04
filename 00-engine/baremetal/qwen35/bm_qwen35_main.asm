@@ -12,13 +12,14 @@ bits 64
 default rel
 
 %define CHUNK 512
+%define BAREMETAL_BRIDGE 1
 %include "nvrm_consts.inc"
 
 extern exp_f64
 extern sass_begin,sass_end
 
 %macro DECLARE_TYPES 1
-extern %1 %+ _f32,%1 %+ _f16,%1 %+ _q8,%1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
+extern %1 %+ _f32,%1 %+ _f16,%1 %+ _q8,%1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k,%1 %+ _iq4xs,%1 %+ _bf16
 %endmacro
 DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
@@ -46,6 +47,10 @@ extern k_attn_gate_256_stripes,k_attn_merge_stripes
 extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_grouped_q4k_down_hmma,k_moe_scatter_add
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
+extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write
+extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combine,k_rmsnorm_sigmoid_heads
+extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
+extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4
 
 ; Bare-metal environment table passed by BOOTX64.EFI in RDI
 %define ENV_GGUF_BASE       0
@@ -76,6 +81,8 @@ extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 %define ENV_NET_INIT        200
 %define ENV_LLM_OPS         208
 %define ENV_OS_RUN          216
+%define ENV_PLE_BASE        224
+%define ENV_PLE_SIZE        232
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -154,6 +161,15 @@ bm_qwen35_entry:
     call sys_write_str
     lea rdi,[k_dummy_path]
     call gg_open
+    mov rax,[bm_env_ptr]
+    mov rdi,[rax+ENV_PLE_BASE]
+    mov rsi,[rax+ENV_PLE_SIZE]
+    test rdi,rdi
+    jz .bm_no_ple
+    test rsi,rsi
+    jz .bm_no_ple
+    call gg_parse_ple_mem
+.bm_no_ple:
 
     lea rdi,[k_bm_init]
     call sys_write_str
@@ -165,6 +181,12 @@ bm_qwen35_entry:
     mov rbx,[rax+ENV_VRAM_FREE]
     mov rcx,[data_bytes]
     add rcx,260*1024*1024               ; activations + DeltaNet + alignment headroom
+    cmp byte [is_qwen4],0
+    je .bm_q35_est
+    add rcx,320*1024*1024               ; Qwen4 HC/PLE/MTP activation + rollback buffers
+    mov rdx,800*1024*1024               ; ~690 MiB IMMA Q8 planar views on Qwen4-35B-A3B
+    jmp .imma_est
+.bm_q35_est:
     mov rdx,350*1024*1024
     cmp qword [experts],0
     je .imma_est
@@ -176,11 +198,13 @@ bm_qwen35_entry:
     jbe .ctx_floor
     mov r8,rbx
     sub r8,rcx
-    ; bytes_per_token = (nlayer - nlinear) * 2 (K+V) * kvwidth * 2 (FP16)
+    ; bytes_per_token = (nlayer - nlinear + mtp_ready) * 2 (K+V) * kvwidth * 2 (FP16)
     mov rax,[nlayer]
     sub rax,[nlinear]
+    movzx edx,byte [mtp_ready]
+    add rax,rdx
     shl rax,2
-    imul rax,[kvwidth]                  ; rax = bytes_per_tok (20 KiB on 35B!)
+    imul rax,[kvwidth]                  ; rax = bytes_per_tok (20-22 KiB on 35B!)
     mov rcx,65536
 .ctx_try:
     mov rdx,rax
@@ -250,9 +274,11 @@ bm_qwen35_entry:
     shr rax,20
     mov [rbx+HM_WTS_MB],rax
     mov [bm_wts_mb],rax
-    ; Exact FP16 KV MiB = (nlayer - nlinear) * 2 * kv_bytes / 1 MiB
+    ; Exact FP16 KV MiB = (nlayer - nlinear + mtp_ready) * 2 * kv_bytes / 1 MiB
     mov rax,[nlayer]
     sub rax,[nlinear]
+    movzx edx,byte [mtp_ready]
+    add rax,rdx
     shl rax,1
     imul rax,[kv_bytes]
     shr rax,20

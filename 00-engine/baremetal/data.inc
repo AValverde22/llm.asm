@@ -300,6 +300,8 @@ block_io_guid: dd 0x964e5b21
 k_q35_loading: db `Loading GGUF via UEFI BlockIO: `,0
 k_q35_mib:     db ` MiB `,0
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
+k_q35_ple_load: db `Loading PLE N-gram shard via UEFI BlockIO: `,0
+k_q35_ple_ok:   db `PLE N-gram shard loaded into RAM OK!\r\n`,0
 ; --- llm.asm TUI & nvtop GPU HUD Strings ---
 k_tui_brand:   db `llm.asm`,0
 k_tui_badge:   db `BARE-METAL OS`,0
