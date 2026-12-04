@@ -306,9 +306,11 @@ k_q35_ple_ok:   db `PLE N-gram shard loaded into RAM OK!\r\n`,0
 k_tui_brand:   db `llm.asm`,0
 k_tui_badge:   db `BARE-METAL OS`,0
 k_tui_m35b:    db `MODEL: Qwen3.5-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
+k_tui_m36b:    db `MODEL: Qwen3.6-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
 k_tui_m08b:    db `MODEL: Qwen3.5-0.8B Q8_0  |  24L  Dense  DeltaNet`,0
 k_tui_sub:     db `ZERO LINUX * ZERO nvidia.ko * ZERO CUDA * ZERO C * SM86 SASS`,0
 k_tui_chat35:  db ` CHAT :: Qwen3.5-35B-A3B `,0
+k_tui_chat36:  db ` CHAT :: Qwen3.6-35B-A3B `,0
 k_tui_chat08:  db ` CHAT :: Qwen3.5-0.8B `,0
 k_chip_th_off: db ` 64K CTX | THINK:OFF `,0
 k_chip_th_on:  db ` 64K CTX | THINK:ON  `,0

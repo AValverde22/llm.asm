@@ -19,6 +19,7 @@ OBJS := \
 	$(BUILD)/pid1_gpu_os.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
 MODEL     ?= /mnt/ssd/models/qwen3-0.6b/gguf/Qwen3-0.6B-Q8_0.gguf
@@ -57,6 +58,9 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/pretok.o: $(SHARED)/pretok.asm $(SHARED)/unicode.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)

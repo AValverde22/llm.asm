@@ -215,6 +215,7 @@ scan_pci:
     cmp qword [gpu_ecam],0
     jne .chk_nic
     mov [gpu_ecam],rsi
+    mov [gpu_pci_record],rdi
 .chk_nic:
     mov eax,[rdi+4]
     call net_match_pci_id

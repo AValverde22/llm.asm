@@ -70,6 +70,7 @@ guest_workspace: resb 32*4096
 fw_tables: resb 43*4096
 fw_frames: resq 20563
 gpu_ecam: resq 1
+gpu_pci_record: resq 1
 gpu_bar0: resq 1
 gpu_bar1: resq 1
 gpu_bar3: resq 1

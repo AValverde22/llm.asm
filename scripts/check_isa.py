@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Scan a built binary for instruction forms outside the AVX1 (Sandy Bridge) ISA.
+"""Scan a built binary for instruction forms outside a baseline ISA profile.
 
-Usage: python3 scripts/check_isa.py build/asm-llm [build/asm-llm-os.elf ...]
+Usage: python3 scripts/check_isa.py [--profile avx1|sse2] build/asm-llm [build/asm-llm-os.elf ...]
 
-Flags the forms listed below, not every possible extension:
+--profile avx1 (default): the AVX1 (Sandy Bridge) build, `make AVX1=1`.
+--profile sse2          : the x86-64 baseline build, `make SSE2=1 os`. Every VEX form, SSE3 and
+                          later (SSSE3, SSE4.x, popcnt, crc32), XSAVE/XGETBV, BMI/ADX and
+                          FMA/F16C are rejected; only SSE2 and older remain.
+
+avx1 profile: flags the forms listed below, not every possible extension:
   - FMA and F16C;
   - AVX2: 256-bit integer ops (vp* on ymm, vmovntdqa / vmpsadbw on ymm),
     vpbroadcast*, register-source vbroadcastss/sd, lane-crossing permutes,
@@ -11,6 +16,7 @@ Flags the forms listed below, not every possible extension:
   - AVX-512: any zmm or mask (k0..k7) register;
   - BMI1/BMI2/LZCNT and other post-Sandy-Bridge scalar extensions
     (movbe, rdrand, rdseed, adcx/adox, rd/wr fs/gs base, invpcid, clflushopt, clwb).
+sse2 profile: a deny list over the mnemonics, so any v* instruction fails.
 Exit status 1 if anything is found.
 """
 
@@ -31,6 +37,19 @@ ALWAYS_BAD = re.compile(
 )
 AVX512_REG = re.compile(r"\b(zmm\d+|k[0-7])\b")
 
+# sse2 profile: everything newer than SSE2, by mnemonic
+SSE2_DENY = re.compile(
+    r"^(v[a-z0-9]+|xgetbv|xsetbv|xsave\w*|xrstor\w*"
+    r"|haddp[sd]|hsubp[sd]|addsubp[sd]|movddup|movshdup|movsldup|lddqu|fisttp|monitor|mwait"
+    r"|pshufb|phadd\w*|phsub\w*|pmaddubsw|pmulhrsw|psign\w*|pabs[bwd]|palignr"
+    r"|blendp[sd]|blendvp[sd]|pblend\w*|round[ps][sd]|pmovsx\w*|pmovzx\w*"
+    r"|pm(in|ax)(sb|uw|ud|sd)|pextr[bdq]|pinsr[bdq]|ptest|pcmpeqq|pcmpgtq|pmulld|pmuldq|packusdw"
+    r"|dpp[sd]|insertps|extractps|movntdqa|popcnt|crc32|pcmp[ei]str\w*|mpsadbw|phminposuw"
+    r"|andn|bextr|blsi|blsmsk|blsr|bzhi|tzcnt|lzcnt|mulx|rorx|sarx|shlx|shrx|adcx|adox|pdep|pext"
+    r"|movbe|rdrand|rdseed|rd[fg]sbase|wr[fg]sbase|invpcid|clflushopt|clwb)$"
+)
+PREFIXES = {"lock", "rep", "repz", "repnz", "bnd", "notrack", "data16", "cs", "ds", "es"}
+
 
 def disassemble(path):
     head = subprocess.run(["objdump", "-f", path], capture_output=True, text=True, check=True).stdout
@@ -43,13 +62,25 @@ def disassemble(path):
     ).stdout
 
 
-def scan(path):
+def scan(path, profile="avx1"):
     bad = []
+    count = 0
     for line in disassemble(path).splitlines():
         m = re.match(r"\s*([0-9a-f]+):\s+(\S+)\s*(.*)", line)
         if not m:
             continue
         addr, mnem, ops = m.groups()
+        if profile == "sse2":
+            # a prefix may be the first token: the instruction is the next one
+            while mnem in PREFIXES and ops:
+                mnem, _, ops = ops.partition(" ")
+                ops = ops.strip()
+            if mnem == "(bad)":  # the 32-bit entry stub, decoded as 64-bit
+                continue
+            count += 1
+            if SSE2_DENY.match(mnem):
+                bad.append(f"{path}: {addr}: {mnem} {ops}   [beyond SSE2]")
+            continue
         reason = None
         if ALWAYS_BAD.match(mnem):
             reason = "FMA/F16C/AVX2/BMI or later"
@@ -61,15 +92,26 @@ def scan(path):
             reason = "AVX2 register-source broadcast"
         if reason:
             bad.append(f"{path}: {addr}: {mnem} {ops}   [{reason}]")
-    return bad
+    return (bad, count) if profile == "sse2" else bad
 
 
 def main():
-    paths = sys.argv[1:] or ["build/asm-llm"]
+    args = sys.argv[1:]
+    profile = "avx1"
+    if args[:1] == ["--profile"]:
+        if len(args) < 2 or args[1] not in ("avx1", "sse2"):
+            sys.exit("usage: check_isa.py [--profile avx1|sse2] binary...")
+        profile = args[1]
+        args = args[2:]
+    paths = args or ["build/asm-llm"]
     bad = []
     for p in paths:
-        found = scan(p)
-        print(f"{p}: {len(found)} non-AVX1 instruction(s)")
+        if profile == "sse2":
+            found, count = scan(p, "sse2")
+            print(f"{p}: {count} instructions, {len(found)} beyond SSE2")
+        else:
+            found = scan(p)
+            print(f"{p}: {len(found)} non-AVX1 instruction(s)")
         bad += found
     for b in bad[:200]:
         print("  " + b)

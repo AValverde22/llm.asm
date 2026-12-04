@@ -898,7 +898,15 @@ ga102_run_fwsec_frts:
     mov rax,[gpu_bar3]
     mov [rdi+16],rax                    ; gpuPhysInstAddr
     mov qword [rdi+24],0                ; gpuPhysIoAddr
-    mov qword [rdi+32],0x0100           ; nvDomainBusDeviceFunc (01:00.0)
+    ; R610 gpuEncodeDomainBusDevice: domain[63:32], bus[15:8], slot[7:0].
+    ; The ECAM record stores device/function together in its low byte.
+    mov rbx,[gpu_pci_record]
+    movzx eax,word [rbx+2]
+    shl rax,32
+    movzx edx,word [rbx]
+    shr dl,3
+    or rax,rdx
+    mov [rdi+32],rax                    ; nvDomainBusDeviceFunc
     lea rax,[gsp_notify_buf]
     mov [rdi+48],rax                    ; notifyOpSharedSurfacePhysAddr
     mov rax,0x00007ffffffff000
