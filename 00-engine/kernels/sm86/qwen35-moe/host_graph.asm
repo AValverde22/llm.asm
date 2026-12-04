@@ -914,6 +914,8 @@ emit_fast_gemv:
     jnz .fallback                   ; F32/F16/Q5K with add_res -> fallback
     cmp eax,0
     je .try_f32
+    cmp eax,30
+    je .try_bf16
     jmp .fallback
 
 .try_q8:
@@ -1124,6 +1126,43 @@ emit_fast_gemv:
     jmp .done
 
 .try_q5k:
+    cmp qword [batch],16
+    jb .try_q5k_gemv
+    mov eax,[rbx+tensor.n]
+    test eax,63
+    jnz .try_q5k_gemv
+    test ecx,255
+    jnz .try_q5k_gemv
+    mov rdx,[rbx+tensor.offset]
+    add rdx,[weights]
+    test edx,15
+    jnz .try_q5k_gemv
+    mov [args+0x00],r13             ; Y_va
+    mov [args+0x08],rdx             ; W_va
+    mov [args+0x10],r12             ; X_va
+    mov [args+0x18],r15             ; scale_va
+    mov [args+0x20],eax             ; M
+    mov [args+0x24],ecx             ; K
+    mov rdx,[rbx+tensor.row]
+    mov [args+0x28],edx             ; W_row_stride
+    mov [args+0x2c],r14d            ; flags
+    mov edx,[batch]
+    mov [args+0x30],edx             ; B
+    lea r8d,[edx+63]
+    shr r8d,6
+    mov [grid_y],r8d
+    mov dword [grid_z],1
+    mov dword [k_block_x],128
+    mov dword [k_regs],128
+    mov dword [k_shmem],0x4000
+    mov dword [k_smem_cfg],17
+    mov dword [k_prefetch],4096
+    mov esi,eax
+    shr esi,6
+    mov edi,k_gemm_q5k_hmma_sm86
+    call launch_ex
+    jmp .done
+.try_q5k_gemv:
     test r14d,2
     jnz .fallback
     test ecx,255
@@ -1157,6 +1196,43 @@ emit_fast_gemv:
     jmp .done
 
 .try_q6k:
+    cmp qword [batch],16
+    jb .try_q6k_dec
+    mov eax,[rbx+tensor.n]
+    test eax,63
+    jnz .try_q6k_dec
+    test ecx,255
+    jnz .try_q6k_dec
+    mov rdx,[rbx+tensor.offset]
+    add rdx,[weights]
+    test edx,1
+    jnz .try_q6k_dec
+    mov [args+0x00],r13             ; Y_va
+    mov [args+0x08],rdx             ; W_va
+    mov [args+0x10],r12             ; X_va
+    mov [args+0x18],r15             ; scale_va
+    mov [args+0x20],eax             ; M
+    mov [args+0x24],ecx             ; K
+    mov rdx,[rbx+tensor.row]
+    mov [args+0x28],edx             ; W_row_stride
+    mov [args+0x2c],r14d            ; flags
+    mov edx,[batch]
+    mov [args+0x30],edx             ; B
+    lea r8d,[edx+63]
+    shr r8d,6
+    mov [grid_y],r8d
+    mov dword [grid_z],1
+    mov dword [k_block_x],128
+    mov dword [k_regs],128
+    mov dword [k_shmem],0x4000
+    mov dword [k_smem_cfg],17
+    mov dword [k_prefetch],4096
+    mov esi,eax
+    shr esi,6
+    mov edi,k_gemm_q6k_hmma_sm86
+    call launch_ex
+    jmp .done
+.try_q6k_dec:
     cmp byte [use_imma],0
     je .q6_f32
     cmp qword [batch],1
@@ -1266,6 +1342,44 @@ emit_fast_gemv:
     mov dword [grid_z],1
     mov esi,[rbx+tensor.n]
     OP_EX k_gemv_f32_4w,rsi,128,48,1024
+    jmp .done
+
+.try_bf16:
+    cmp qword [batch],16
+    jb .fallback
+    mov eax,[rbx+tensor.n]
+    test eax,63
+    jnz .fallback
+    test ecx,31
+    jnz .fallback
+    mov rdx,[rbx+tensor.offset]
+    add rdx,[weights]
+    test edx,15
+    jnz .fallback
+    mov [args+0x00],r13             ; Y_va
+    mov [args+0x08],rdx             ; W_va
+    mov [args+0x10],r12             ; X_va
+    mov [args+0x18],r15             ; scale_va
+    mov [args+0x20],eax             ; M
+    mov [args+0x24],ecx             ; K
+    mov rdx,[rbx+tensor.row]
+    mov [args+0x28],edx             ; W_row_stride
+    mov [args+0x2c],r14d            ; flags
+    mov edx,[batch]
+    mov [args+0x30],edx             ; B
+    lea r8d,[edx+63]
+    shr r8d,6
+    mov [grid_y],r8d
+    mov dword [grid_z],1
+    mov dword [k_block_x],128
+    mov dword [k_regs],128
+    mov dword [k_shmem],0x4000
+    mov dword [k_smem_cfg],17
+    mov dword [k_prefetch],4096
+    mov esi,eax
+    shr esi,6
+    mov edi,k_gemm_bf16_hmma_sm86
+    call launch_ex
     jmp .done
 
 .fallback:
@@ -2128,11 +2242,10 @@ emit_one_layer:
     ARG 5,[expert_scale]
     OP k_moe_router_topk_sm86,1
 .moe_gu:
-    cmp byte [is_qwen4],0
-    jne .moe_decode_gu
     ; Check if Grouped MoE Tensor Core HMMA Prefill applies!
     ; Conditions: batch >= 16, experts <= 256, topk in [1..32],
-    ;             EG & EU are Q4_K (12), ED is Q5_K (13), ffwidth % 256 == 0, dim % 256 == 0.
+    ;             EG & EU are Q4_K (12) or IQ4_XS (23), ED is Q5_K (13) or Q4_K (12),
+    ;             ffwidth % 256 == 0, dim % 256 == 0.
     cmp qword [batch],16
     jb .moe_decode_gu
     cmp qword [experts],256
@@ -2148,10 +2261,16 @@ emit_one_layer:
     mov rax,[r13+EG]
     mov rbx,[r13+EU]
     mov rcx,[r13+ED]
-    cmp dword [rax+tensor.type],12
+    mov edx,[rax+tensor.type]
+    cmp edx,[rbx+tensor.type]
     jne .moe_decode_gu
-    cmp dword [rbx+tensor.type],12
+    cmp edx,12
+    je .moe_hmma_gu_ok
+    cmp edx,13
+    je .moe_hmma_gu_ok
+    cmp edx,23
     jne .moe_decode_gu
+.moe_hmma_gu_ok:
     cmp dword [rcx+tensor.type],13
     je .moe_hmma_down_ok
     cmp dword [rcx+tensor.type],12
@@ -2235,6 +2354,13 @@ emit_one_layer:
     mov rsi,[ffwidth]
     shr rsi,6
     mov edi,k_moe_grouped_q4k_hmma
+    mov eax,k_moe_grouped_q5k_gu_hmma
+    cmp dword [rbx+tensor.type],13
+    cmove edi,eax
+    mov eax,k_moe_grouped_iq4xs_hmma
+    cmp dword [rbx+tensor.type],23
+    cmove edi,eax
+.moe_gu_hmma_go:
     call launch_ex
 
     ; 2d. Grouped Down Q5_K HMMA + Prob + Scatter -> s_moe_out
@@ -2272,11 +2398,13 @@ emit_one_layer:
     cmove edi,eax
     call launch_ex
 
-    ; 2e. Deterministic 128-bit Vectorized Scatter-Add: sx += sum_r s_moe_out[b*topk+r]
+    ; 2e. Deterministic 128-bit Vectorized Scatter-Add: sx += (or = for Qwen4) sum_r s_moe_out[b*topk+r]
     ARG64_AT 0x00,[sx]
     ARG64_AT 0x08,[s_moe_out]
     ARG32_AT 0x10,[dim]
     ARG32_AT 0x14,[topk]
+    movzx eax,byte [is_qwen4]
+    mov [args+0x18],eax
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
