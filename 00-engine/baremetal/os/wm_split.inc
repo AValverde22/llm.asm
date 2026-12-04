@@ -397,13 +397,24 @@ wm_draw_focus_borders:
 wm_draw_chat_mode_chip:
     push r14
     lea rdi,[wm_str_buf]
-    lea r14,[rdi+40]
+    lea r14,[rdi+44]
     lea rsi,[k_wm_chip_pre]
     call http_buf_puts
     lea rsi,[k_wm_off]
-    cmp byte [agent_no_think],0
+    movzx eax,byte [agent_effort]
+    cmp al,1
+    jne .ef_chk2
+    lea rsi,[k_wm_eff_low]
+    jmp .th_ok
+.ef_chk2:
+    cmp al,2
+    jne .ef_chk3
+    lea rsi,[k_wm_eff_high]
+    jmp .th_ok
+.ef_chk3:
+    cmp al,3
     jne .th_ok
-    lea rsi,[k_wm_on]
+    lea rsi,[k_wm_eff_xhigh]
 .th_ok:
     call http_buf_puts
     lea rsi,[k_wm_chip_mid]
@@ -418,7 +429,7 @@ wm_draw_chat_mode_chip:
     call http_buf_puts
     mov byte [rdi],0
 
-    mov edi,520
+    mov edi,496
     mov esi,50
     lea rdx,[wm_str_buf]
     mov ecx,[os_theme+TH_MUTED]
@@ -1489,6 +1500,161 @@ wm_read_chat_line:
     call wm_draw_focus_borders
     call wm_render_right_pane
     jmp .rd
+
+; ----------------------------------------------------------------------------
+; wm_bg_pump() - Non-blocking interactive input + ~22 Hz live app tick DURING
+; active LLM generation! Lets the user press TAB/F1-F3/ESC, play live C apps
+; in the Right Pane, or switch apps while Qwen4 streams tokens & hot-reloads!
+; ----------------------------------------------------------------------------
+wm_bg_pump:
+    cmp byte [tui_active],0
+    je .ret
+    push rbx
+    push r12
+    push r13
+    mov r12d,8                          ; drain up to 8 queued keys per token
+.k_lp:
+    call try_read_key_dual
+    test eax,eax
+    jz .do_tick
+    movzx ebx,al
+
+    ; Global hotkeys (work regardless of focus!)
+    cmp ebx,KEY_TAB
+    je .bg_tab
+    cmp ebx,KEY_CTRL_W
+    je .bg_tab
+    cmp ebx,KEY_F1
+    je .bg_f1
+    cmp ebx,KEY_F2
+    je .bg_f2
+    cmp ebx,KEY_F3
+    je .bg_f3
+
+    ; Right-pane keys when focused on App / Launcher
+    cmp byte [wm_focus],WM_FOCUS_RIGHT
+    jne .k_next
+    cmp ebx,KEY_ESC
+    je .bg_esc
+    cmp byte [wm_right_mode],WM_MODE_APPS
+    je .bg_launcher
+    cmp byte [wm_right_mode],WM_MODE_APP
+    jne .k_next
+    mov edi,[wm_active_app]
+    cmp edi,0
+    jl .k_next
+    mov esi,ebx
+    call app_fs_dispatch_key
+    jmp .k_next
+
+.bg_tab:
+    call wm_toggle_focus
+    jmp .k_next
+.bg_f1:
+    mov byte [wm_right_mode],WM_MODE_HUD
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+    jmp .k_next
+.bg_f2:
+    mov byte [wm_right_mode],WM_MODE_APPS
+    mov byte [wm_focus],WM_FOCUS_RIGHT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+    jmp .k_next
+.bg_f3:
+    cmp dword [wm_active_app],0
+    jl .k_next
+    mov byte [wm_right_mode],WM_MODE_APP
+    mov byte [wm_focus],WM_FOCUS_RIGHT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+    jmp .k_next
+.bg_esc:
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    jmp .k_next
+
+.bg_launcher:
+    cmp ebx,KEY_UP
+    je .bgl_up
+    cmp ebx,'k'
+    je .bgl_up
+    cmp ebx,KEY_DOWN
+    je .bgl_dn
+    cmp ebx,'j'
+    je .bgl_dn
+    cmp ebx,13
+    je .bgl_run
+    cmp ebx,10
+    je .bgl_run
+    cmp ebx,'1'
+    jb .k_next
+    cmp ebx,'9'
+    ja .k_next
+    sub ebx,'1'
+    mov edi,ebx
+    call wm_launcher_nth_slot
+    cmp eax,0
+    jl .k_next
+    jmp .bgl_launch
+.bgl_up:
+    cmp dword [wm_apps_sel],0
+    jle .k_next
+    dec dword [wm_apps_sel]
+    call wm_draw_apps_launcher
+    jmp .k_next
+.bgl_dn:
+    mov edi,[wm_apps_sel]
+    inc edi
+    call wm_launcher_nth_slot
+    cmp eax,0
+    jl .k_next
+    inc dword [wm_apps_sel]
+    call wm_draw_apps_launcher
+    jmp .k_next
+.bgl_run:
+    mov edi,[wm_apps_sel]
+    call wm_launcher_nth_slot
+    cmp eax,0
+    jl .k_next
+.bgl_launch:
+    mov [wm_active_app],eax
+    mov byte [wm_right_mode],WM_MODE_APP
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+
+.k_next:
+    dec r12d
+    jnz .k_lp
+
+.do_tick:
+    ; Drive live C app on_tick() at ~22 Hz (every 45 ms) while GPU decodes!
+    cmp byte [wm_right_mode],WM_MODE_APP
+    jne .done
+    mov edi,[wm_active_app]
+    cmp edi,0
+    jl .done
+    call net_now_ms
+    mov r13,rax
+    sub rax,[wm_last_tick_ms]
+    cmp rax,45
+    jb .done
+    mov [wm_last_tick_ms],r13
+    mov edi,[wm_active_app]
+    call app_fs_dispatch_tick
+
+.done:
+    pop r13
+    pop r12
+    pop rbx
+.ret:
+    ret
 
 ; ============================================================================
 ; Strictly Clipped <os.h> Drawing Primitives & tc_os_call() Backend for tiny_c

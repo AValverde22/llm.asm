@@ -243,10 +243,13 @@ k_nc_drk:  db 'dark',0
 k_wm_chat_pre:   db ' CHAT :: ',0
 k_wm_def_model:  db 'llm.asm',0
 k_wm_sp:         db ' ',0
-k_wm_chip_pre:   db ' 64K | THK:',0
+k_wm_chip_pre:   db ' 64K | EFF:',0
 k_wm_chip_mid:   db ' | TOOLS:',0
 k_wm_on:         db 'ON',0
 k_wm_off:        db 'OFF',0
+k_wm_eff_low:    db 'LOW',0
+k_wm_eff_high:   db 'HIGH',0
+k_wm_eff_xhigh:  db 'XHIGH',0
 k_tb_gpu:        db 'GPU ',0
 k_tb_cp:         db 'C P',0
 k_tb_bar:        db ' | ',0
@@ -284,7 +287,7 @@ k_web_app_url0:  db 'Open: http://',0
 k_web_app_url1:  db ':8080/apps/',0
 k_app_flt_hdr:   db 'APP SANDBOX FAULT (OS SAFE):',0
 k_wm_foot_l:     db 'TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat',0
-k_wm_foot_r:     db '/clear /think /tools /apps /focus /net /help',0
+k_wm_foot_r:     db '/clear /effort /tools /apps /focus /net /help',0
 
 ; ============================================================================
 ; 4. App-FS Diagnostics & Starter Built-In C App ("sysmon")
@@ -339,6 +342,10 @@ K_APP_SYSMON_CODE_LEN equ ($ - k_app_sysmon_code - 1)
 ; ============================================================================
 ; 5. Agent Harness System Prompt, Tool Names, JSON Keys, & TUI Strings
 ; ============================================================================
+k_q4_eff_off:    db 'Reasoning effort is set to off.',10,0
+k_q4_eff_low:    db 'Reasoning effort is set to low.',10,0
+k_q4_eff_high:   db 'Reasoning effort is set to high.',10,0
+k_q4_eff_xhigh:  db 'Reasoning effort is set to xhigh.',10,0
 k_agent_sys_prompt:
 db 'You are llm.asm, a self-evolving bare-metal OS running directly on RTX 3090 (Zero Linux).',10
 db 'Left pane = Chat. Right pane (464x664 px) = HUD / Apps / Live C App.',10
@@ -480,8 +487,16 @@ k_os_stat1:        db ' tok | ',0
 k_os_stat2:        db ' tok/s | ctx=',0
 k_os_stat3:        db ']',10,0
 k_os_slash:        db '/',0
-k_os_thk_on:       db '[Thinking: ON]',10,0
-k_os_thk_off:      db '[Thinking: OFF]',10,0
+k_os_thk_on:       db '[Thinking: ON (effort=low)]',10,0
+k_os_thk_off:      db '[Thinking: OFF (effort=off)]',10,0
+k_os_eff_off:      db '[Reasoning effort: OFF]',10,0
+k_os_eff_low:      db '[Reasoning effort: LOW]',10,0
+k_os_eff_high:     db '[Reasoning effort: HIGH]',10,0
+k_os_eff_xhigh:    db '[Reasoning effort: XHIGH]',10,0
+k_os_eff_usage:    db 'Usage: /effort off|low|high|xhigh',10,0
+k_os_think_hdr:    db '[THINK] ',0
+k_os_coding_s:     db '[coding',0
+k_os_coding_e:     db ']',10,0
 k_os_tls_on:       db '[Agent Tools: ON]',10,0
 k_os_tls_off:      db '[Agent Tools: OFF]',10,0
 k_os_st_0:         db '[model=',0
@@ -489,11 +504,16 @@ k_os_st_1:         db ' | fam=',0
 k_os_st_2:         db ' | ctx=',0
 k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
-k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(Chat)',10
-                   db 'Cmds: /clear /think /tools /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
+k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(Chat) [live during gen!]',10
+                   db 'Cmds: /clear /effort off|low|high|xhigh /think /tools /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
 k_os_c_clear:      db '/clear',0
+k_os_c_effort:     db '/effort',0
 k_os_c_think:      db '/think',0
+k_os_eff_k_off:    db 'off',0
+k_os_eff_k_low:    db 'low',0
+k_os_eff_k_high:   db 'high',0
+k_os_eff_k_xhigh:  db 'xhigh',0
 k_os_c_tools:      db '/tools',0
 k_os_c_apps:       db '/apps',0
 k_os_c_hud:        db '/hud',0

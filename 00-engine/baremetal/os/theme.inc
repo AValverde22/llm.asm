@@ -42,6 +42,7 @@
 %define CTAG_LIME           6
 %define CTAG_RED            7
 %define CTAG_ACCENT         8
+%define CTAG_VIOLET         9
 
 ; Right-Pane display modes (shared across tui_hud.inc, app_fs.inc, wm_split.inc, agent_harness.inc)
 %define WM_MODE_HUD         0
@@ -79,6 +80,8 @@ os_theme_tag_color:
     je .red
     cmp edi,CTAG_ACCENT
     je .acc
+    cmp edi,CTAG_VIOLET
+    je .vio
     mov eax,[rcx+TH_TEXT]
     ret
 .you:  mov eax,[rcx+TH_YOU_FG]
@@ -96,6 +99,8 @@ os_theme_tag_color:
 .red:  mov eax,[rcx+TH_RED]
     ret
 .acc:  mov eax,[rcx+TH_ACCENT]
+    ret
+.vio:  mov eax,[rcx+TH_VIOLET]
     ret
 
 ; Case-insensitive bounded slice vs zstr equality:

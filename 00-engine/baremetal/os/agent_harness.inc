@@ -1727,6 +1727,7 @@ agent_run_steps:
     mov [ag_out_ctx],rcx
     mov [ag_step_tools],r8b
     mov [rsp+40],r9d
+    mov [ag_step_http],r9b
 
     mov [ag_tot_prompt_toks],rdi
     mov qword [ag_tot_comp_toks],0
@@ -1756,6 +1757,8 @@ agent_run_steps:
 .step_lp:
     mov byte [ag_tc_state],0
     mov byte [ag_tc_found],0
+    mov byte [ag_in_think],0
+    mov byte [ag_coding_shown],0
     mov dword [ag_tag_len],0
     mov dword [agent_tc_len],0
     mov qword [rsp+32],0
@@ -1782,10 +1785,48 @@ agent_run_steps:
     call llm_hal_greedy_head
     mov r13d,eax
 
+    ; In TUI with thinking enabled, show live violet [THINK] header if model didn't immediately close </think>
+    cmp dword [rsp+40],0
+    jne .dec_lp
+    cmp byte [agent_no_think],0
+    jne .dec_lp
+    mov eax,[llm_info_cur+LLM_INFO_TOK_THINK_E]
+    test eax,eax
+    jz .dec_lp
+    cmp r13d,eax
+    je .dec_lp
+    cmp r13d,[llm_info_cur+LLM_INFO_TOK_IM_END]
+    je .dec_lp
+    mov byte [ag_in_think],1
+    mov edi,CTAG_VIOLET
+    call wm_chat_set_tag
+    lea rdi,[k_os_think_hdr]
+    call wm_chat_puts
+
 .dec_lp:
     cmp r13d,[llm_info_cur+LLM_INFO_TOK_IM_END]
     je .step_eos
 
+    ; In TUI mode: cleanly close visible violet [THINK] block on </think> token!
+    cmp dword [rsp+40],0
+    jne .dec_emit
+    mov eax,[llm_info_cur+LLM_INFO_TOK_THINK_E]
+    test eax,eax
+    jz .dec_emit
+    cmp r13d,eax
+    jne .dec_emit
+    cmp byte [ag_in_think],0
+    je .dec_skip_thke
+    mov byte [ag_in_think],0
+    call wm_chat_nl
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+.dec_skip_thke:
+    inc qword [rsp+32]
+    inc qword [ag_tot_comp_toks]
+    jmp .cb_ok
+
+.dec_emit:
     ; Decode token bytes via HAL
     mov edi,r13d
     call llm_hal_decode_piece           ; rax=bytes_ptr, rdx=len
@@ -1801,7 +1842,33 @@ agent_run_steps:
     jmp .fin_all
 
 .cb_ok:
-    ; Keep bare-metal LAN ARP/ICMP alive during TUI generation
+    ; Show live "[coding...]" indicator in TUI while model writes code inside <tool_call>
+    cmp dword [rsp+40],0
+    jne .no_coding_ui
+    cmp byte [ag_tc_state],0
+    je .no_coding_ui
+    cmp byte [ag_coding_shown],0
+    jne .chk_coding_dot
+    cmp byte [ag_in_think],0
+    je .show_coding_s
+    mov byte [ag_in_think],0
+    call wm_chat_nl
+.show_coding_s:
+    mov byte [ag_coding_shown],1
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_coding_s]
+    call wm_chat_puts
+    jmp .no_coding_ui
+.chk_coding_dot:
+    mov rax,[rsp+32]
+    test al,63
+    jnz .no_coding_ui
+    mov al,'.'
+    call wm_chat_emit
+.no_coding_ui:
+    ; Keep bare-metal LAN ARP/ICMP alive AND pump interactive keyboard + live C app at ~22 Hz!
+    call wm_bg_pump
     cmp dword [rsp+40],0
     jne .no_tui_poll
     call net_poll_rx_only
@@ -1868,6 +1935,14 @@ agent_run_steps:
     mov edi,r13d
     call llm_hal_commit_last
 .handle_tool_nocommit:
+    cmp byte [ag_coding_shown],0
+    je .ht_no_cod
+    mov byte [ag_coding_shown],0
+    lea rdi,[k_os_coding_e]
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+.ht_no_cod:
 
     ; Check tool step cap (max 10): NEVER exit silently with a dangling <tool_call>!
     ; Inject a clean <tool_response>, disable tool interception, and run ONE final
@@ -1935,6 +2010,14 @@ agent_run_steps:
 .step_len_lim:
     mov edi,r13d
     call llm_hal_commit_last
+    cmp byte [ag_coding_shown],0
+    je .ll_no_cod
+    mov byte [ag_coding_shown],0
+    lea rdi,[k_os_coding_e]
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+.ll_no_cod:
     ; If we hit max_gen_per_step mid-<tool_call>, NEVER drop it silently!
     cmp byte [ag_tc_state],0
     je .len_lim_plain
@@ -1990,6 +2073,18 @@ agent_run_steps:
     mov byte [agent_need_im_end],1
 
 .fin_all:
+    cmp byte [ag_coding_shown],0
+    je .fa_no_cod
+    mov byte [ag_coding_shown],0
+    lea rdi,[k_os_coding_e]
+    call wm_chat_puts
+.fa_no_cod:
+    cmp byte [ag_in_think],0
+    je .fa_no_thk
+    mov byte [ag_in_think],0
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+.fa_no_thk:
     ; Compute final tenths of tok/s from pure decode_step ticks & update HUD/sparklines!
     xor r14d,r14d
     mov rcx,[rsp+16]
@@ -2056,17 +2151,48 @@ agent_run_tui_turn:
     lea rbx,[agent_tok_ids]             ; cur out_ids
     mov r15,AGENT_TOK_CAP               ; rem cap
 
-    ; If fresh KV -> emit System Prompt when tools_en == 1!
+    ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
     cmp byte [agent_kv_started],0
     jne .cont_kv
     mov byte [agent_kv_started],1
     mov byte [agent_need_im_end],0
+    ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
+    lea rdi,[agent_tool_resp]
+    lea r10,[rdi+AGENT_RESP_CAP-4]
+    lea rsi,[k_q4_eff_off]
+    movzx eax,byte [agent_effort]
+    cmp al,1
+    jne .sp_e2
+    lea rsi,[k_q4_eff_low]
+    jmp .sp_put_e
+.sp_e2:
+    cmp al,2
+    jne .sp_e3
+    lea rsi,[k_q4_eff_high]
+    jmp .sp_put_e
+.sp_e3:
+    cmp al,3
+    jne .sp_put_e
+    lea rsi,[k_q4_eff_xhigh]
+.sp_put_e:
+    push r14
+    mov r14,r10
+    call http_buf_puts
+    pop r14
     test r14d,r14d
-    jz .emit_user
+    jz .sp_emit
+    push r14
+    mov r14,r10
+    lea rsi,[k_agent_sys_prompt]
+    call http_buf_puts
+    pop r14
+.sp_emit:
+    mov byte [rdi],0
+    lea rdx,[agent_tool_resp]
+    mov rcx,rdi
+    sub rcx,rdx
     mov rdi,[agent_fam_ptr]
     mov esi,CHAT_ROLE_SYSTEM
-    lea rdx,[k_agent_sys_prompt]
-    mov rcx,K_AGENT_SYS_PROMPT_LEN
     mov r8,rbx
     mov r9,r15
     call chat_fam_emit_turn
@@ -2325,7 +2451,9 @@ os_main_run:
     call chat_fam_select
     mov [agent_fam_ptr],rax
 
-    mov byte [agent_no_think],1
+    mov byte [agent_effort],1           ; Default: reasoning ON at effort=low (/effort off|low|high|xhigh)
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
@@ -2359,8 +2487,8 @@ os_main_run:
     call wm_chat_set_tag
     call wm_chat_nl
 
-    ; 5. Quick 1-prompt boot smoke test (raw mode so boot is instant, then reset KV
-    ;    so user's first interactive turn gets the clean Self-Evolving OS system prompt!)
+    ; 5. Quick 1-prompt boot smoke test (raw mode + effort=off so boot is instant, then reset KV
+    ;    and restore default effort=low for interactive session!)
     mov edi,CTAG_YOU
     call wm_chat_set_tag
     lea rdi,[k_os_you]
@@ -2370,6 +2498,8 @@ os_main_run:
     lea rdi,[k_os_smoke]
     call wm_chat_puts
     call wm_chat_nl
+    mov byte [agent_effort],0
+    mov byte [agent_no_think],1
     lea rdi,[k_os_smoke]
     mov esi,96
     xor edx,edx                         ; tools_en = 0 for fast boot smoke test
@@ -2377,6 +2507,10 @@ os_main_run:
     call llm_hal_reset
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
+    mov byte [agent_effort],1
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    call wm_draw_chat_mode_chip
 
     ; 6. Interactive Split-Pane OS Event Loop!
 .os_lp:
@@ -2409,27 +2543,106 @@ os_main_run:
     jmp .os_lp
 
 .chk_think:
+    ; Check "/effort [off|low|high|xhigh]" first!
+    lea rdi,[agent_input_buf]
+    lea rsi,[k_os_c_effort]
+    mov ecx,7
+    call http_istarts
+    test eax,eax
+    jz .chk_think_cmd
+    mov al,[agent_input_buf+7]
+    test al,al
+    jz .eff_usage
+    cmp al,' '
+    jne .chk_think_cmd
+    lea rbx,[agent_input_buf+8]
+.eff_skip_sp:
+    cmp byte [rbx],' '
+    jne .eff_parse
+    inc rbx
+    jmp .eff_skip_sp
+.eff_parse:
+    mov rdi,rbx
+    lea rsi,[k_os_eff_k_off]
+    call tc_streq
+    test eax,eax
+    jnz .set_eff_off
+    mov rdi,rbx
+    lea rsi,[k_os_eff_k_low]
+    call tc_streq
+    test eax,eax
+    jnz .set_eff_low
+    mov rdi,rbx
+    lea rsi,[k_os_eff_k_high]
+    call tc_streq
+    test eax,eax
+    jnz .set_eff_high
+    mov rdi,rbx
+    lea rsi,[k_os_eff_k_xhigh]
+    call tc_streq
+    test eax,eax
+    jnz .set_eff_xhigh
+.eff_usage:
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_eff_usage]
+    call wm_chat_puts
+    jmp .os_lp
+.set_eff_off:
+    mov byte [agent_effort],0
+    mov byte [agent_no_think],1
+    mov dword [q35_hud_metrics+HM_THINK_ON],0
+    lea rbx,[k_os_eff_off]
+    jmp .eff_apply
+.set_eff_low:
+    mov byte [agent_effort],1
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    lea rbx,[k_os_eff_low]
+    jmp .eff_apply
+.set_eff_high:
+    mov byte [agent_effort],2
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    lea rbx,[k_os_eff_high]
+    jmp .eff_apply
+.set_eff_xhigh:
+    mov byte [agent_effort],3
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    lea rbx,[k_os_eff_xhigh]
+.eff_apply:
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    mov byte [agent_need_im_end],0
+    call wm_draw_chat_mode_chip
+    xor edi,edi
+    call tui_hud_refresh
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    mov rdi,rbx
+    call wm_chat_puts
+    jmp .os_lp
+
+.chk_think_cmd:
     lea rdi,[agent_input_buf]
     lea rsi,[k_os_c_think]
     call tc_streq
     test eax,eax
     jz .chk_tools
-    xor byte [agent_no_think],1
-    xor eax,eax
-    cmp byte [agent_no_think],0
-    sete al
-    mov [q35_hud_metrics+HM_THINK_ON],eax
-    xor edi,edi
-    call tui_hud_refresh
-    mov edi,CTAG_MUTED
-    call wm_chat_set_tag
-    lea rdi,[k_os_thk_off]
-    cmp byte [agent_no_think],0
-    jne .tp
-    lea rdi,[k_os_thk_on]
-.tp:
-    call wm_chat_puts
-    jmp .os_lp
+    cmp byte [agent_effort],0
+    jne .thk_to_off
+    mov byte [agent_effort],1
+    mov byte [agent_no_think],0
+    mov dword [q35_hud_metrics+HM_THINK_ON],1
+    lea rbx,[k_os_thk_on]
+    jmp .eff_apply
+.thk_to_off:
+    mov byte [agent_effort],0
+    mov byte [agent_no_think],1
+    mov dword [q35_hud_metrics+HM_THINK_ON],0
+    lea rbx,[k_os_thk_off]
+    jmp .eff_apply
 
 .chk_tools:
     lea rdi,[agent_input_buf]

@@ -486,7 +486,13 @@ com1_read_timeout:
 ; read_key_dual() -> polls COM1 serial (incl. VT100 ESC sequences) AND PS/2
 ; keyboard (scancode set 1 + 0xE0 arrows + F1-F3 + Tab + Esc + Ctrl+W).
 ; Returns ASCII or virtual keycode (0x81..0x84 arrows, 0x91..0x93 F1..F3) in al.
+try_read_key_dual:
+    mov byte [key_nonblock],1
+    jmp read_key_dual.entry
+
 read_key_dual:
+    mov byte [key_nonblock],0
+.entry:
     push rbx
     push rdx
     push r12
@@ -659,6 +665,11 @@ read_key_dual:
     mov al,0x93
     jmp .done
 .idle:
+    cmp byte [key_nonblock],0
+    je .idle_block
+    xor eax,eax
+    jmp .done
+.idle_block:
     ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) for ~4 ms before touching
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
     call net_now_ms

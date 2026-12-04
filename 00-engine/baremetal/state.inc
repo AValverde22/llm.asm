@@ -191,7 +191,8 @@ ps2_shift:      resb 1
 m3_think_mode:  resb 1
 ps2_e0:         resb 1
 ps2_ctrl:       resb 1
-resb 3
+key_nonblock:   resb 1
+resb 2
 m3_dim:         resq 1
 m3_hidden_dim:  resq 1
 m3_n_layers:    resq 1
@@ -411,7 +412,11 @@ ag_step_tools:      resb 1
 ag_tc_state:        resb 1
 ag_tc_found:        resb 1
 ag_one_ch:          resb 1
-resb 5
+agent_effort:       resb 1
+ag_in_think:        resb 1
+ag_coding_shown:    resb 1
+ag_step_http:       resb 1
+resb 1
 wm_str_buf:         resb 128
 agent_fam_ptr:      resq 1
 ag_out_cb:          resq 1
