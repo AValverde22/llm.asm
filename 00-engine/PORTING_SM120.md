@@ -10,7 +10,7 @@ Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keep
 make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to kernels/sm86/dense
 ```
 
-A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090.
+A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090, and `make TARGET=nvidia-gb20x` does not build them.
 
 ---
 
@@ -161,7 +161,7 @@ make TARGET=nvidia-gb20x                      # asm-llm-gpu-os fails on NASM 3.0
 make -C kernels/sm86/dense test-hello SASS_DEFINES=-DSASS_SM120
 make -C kernels/sm86/dense/q4k SASS_DEFINES=-DSASS_SM120
 kernels/sm86/dense/q4k/build/test_q4k_bench --gpu 0 --test-only --gguf Qwen3-4B-Q4_K_M.gguf
-make -C kernels/sm86/dense test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf  # 3.4-3.7, ~80 s
+make -C kernels/sm86/dense test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf  # smoke test for 3.4-3.7, ~80 s
 cd kernels/sm86/dense
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --long
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --only sampling
