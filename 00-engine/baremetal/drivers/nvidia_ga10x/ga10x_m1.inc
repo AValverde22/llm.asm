@@ -393,7 +393,7 @@ ga102_run_fwsec_frts:
     mov [m1_vga_ws],rdx
     show64 k_m1_vga,rdx
 
-    ; GA102 does NOT use GA100's MMU_LOCK for WPR2 placement (WPR2 goes at top of 24 GiB FB!)
+    ; GA10x does NOT use GA100's MMU_LOCK for WPR2 placement (WPR2 goes at the top of usable FB)
     mov qword [m1_mmu_lock],0
 
     ; Exact R610 WPR2 layout via verified wpr_layout()
@@ -408,7 +408,18 @@ ga102_run_fwsec_frts:
     mov qword [rsi+32],GSPRM_BOOT_SIZE  ; 24576 B bootloader
     mov rax,[fw_ranges+8]               ; 84226048 B .fwimage
     mov [rsi+40],rax
-    mov qword [rsi+48],0x8100000        ; 129 MiB GSP heap
+    ; GSP heap as R610 _kgspCalculateFwHeapSize sizes it for GA10x baremetal:
+    ; 22 MiB LIBOS3 carveout + 8 MiB base + 96 MiB client allocs
+    ; + ALIGN(96 KiB * ceil(FB / 1 GiB), 1 MiB). 12 GiB: 128, 24: 129, 48: 131 MiB.
+    ; R610's 88 MiB floor never applies: the result is always >= 126 MiB.
+    mov rax,[m1_usable_fb]
+    add rax,(1<<30)-1
+    shr rax,30
+    imul rax,rax,96<<10
+    add rax,0xfffff
+    and rax,-0x100000
+    add rax,(22+8+96)<<20
+    mov [rsi+48],rax
     mov qword [rsi+56],0x100000         ; 1 MiB non-WPR heap
     lea rdi,[wpr_out]
     call wpr_layout
@@ -915,7 +926,7 @@ ga102_run_fwsec_frts:
     mov dword [rdi+84],0x00001000       ; pciConfigMirrorSize
     mov rbx,[gpu_ecam]
     mov eax,[rbx+0x00]
-    mov [rdi+88],eax                    ; PCIDeviceID (0x220410DE)
+    mov [rdi+88],eax                    ; PCIDeviceID, read from config space (e.g. 0x250410DE)
     mov eax,[rbx+0x2c]
     mov [rdi+92],eax                    ; PCISubDeviceID
     movzx eax,byte [rbx+0x08]
