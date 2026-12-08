@@ -7,7 +7,7 @@
 //
 // Evaluates the hardware-grounded Potts/Ising Hamiltonian H_theta(sigma)
 // trained directly on RTX 3090 %clock64 + CUDA event measurements, and runs
-// batched Metropolis-Hastings + Parallel Tempering replica exchange on GPU 2.
+// batched Metropolis-Hastings + Parallel Tempering replica exchange on dedicated RTX 3090 (GPU 1).
 // ============================================================================
 
 #include <stdint.h>

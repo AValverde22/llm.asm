@@ -880,20 +880,47 @@ class SM86CubinMutator:
         patched_sites: List[Dict[str, object]] = []
         seq = self.bb if base_state is None else [self.bb[u] for u in base_state.order]
 
+        # Identify barrier bits used EXCLUSIVELY by LDS writes (never LDG, never B0 read-bar,
+        # never pre-BB live barriers) so stripping them produces a pure silent FP RAW race
+        # without ever corrupting global memory address registers!
+        ldg_bar_mask = 0
+        lds_bar_mask = 0
+        rd_bar_mask = 0
         for slot_k, ins in enumerate(seq):
+            off = self.text_off + base_pc + slot_k * 16
+            _lo, hi = struct.unpack_from("<QQ", cubin_bytes, off)
+            ctrl = ControlWord.decode_hi(hi)
+            if ctrl.wr < 6:
+                if ins.is_var_load == 1:
+                    ldg_bar_mask |= (1 << ctrl.wr)
+                elif ins.is_var_load == 2:
+                    lds_bar_mask |= (1 << ctrl.wr)
+            if ctrl.rd < 6:
+                rd_bar_mask |= (1 << ctrl.rd)
+        lds_only_mask = lds_bar_mask & ~(ldg_bar_mask | rd_bar_mask | self.pre_bb_live_mask)
+        if lds_only_mask == 0:
+            lds_only_mask = 0x38 & ~(ldg_bar_mask | rd_bar_mask | self.pre_bb_live_mask)
+
+        n_seq = len(seq)
+        for slot_k, ins in enumerate(seq):
+            if slot_k >= n_seq - 1:
+                continue  # Keep end-of-BB drain barrier intact
             off = self.text_off + base_pc + slot_k * 16
             lo, hi = struct.unpack_from("<QQ", cubin_bytes, off)
             ctrl = ControlWord.decode_hi(hi)
 
             if fault_kind == "strip_lds_wait":
-                # Strip scoreboard wait mask on FFMA consumers of LDS (Opus 5.5 exact scenario!)
-                if ins.op.startswith("FFMA") and ctrl.wait != 0:
+                # Strip ONLY LDS scoreboard wait bits on FFMA consumers (Opus 5.5 exact scenario!)
+                # Preserve ctrl.stall & ctrl.yield_hint so fixed-latency IMAD.WIDE->LDG address
+                # producers straddling this FFMA remain 100% legal (zero misaligned-address traps).
+                if ins.op.startswith("FFMA") and (ctrl.wait & lds_only_mask) != 0:
+                    new_wait = ctrl.wait & ~lds_only_mask
                     bad_ctrl = ControlWord(
-                        stall=1,
-                        yield_hint=0,
+                        stall=ctrl.stall,
+                        yield_hint=ctrl.yield_hint,
                         wr=ctrl.wr,
                         rd=ctrl.rd,
-                        wait=0,  # <--- STRIPPED LDS SCOREBOARD WAIT! Silent RAW race!
+                        wait=new_wait,  # <--- STRIPPED LDS SCOREBOARD WAIT ONLY! Pure silent FP RAW race!
                         reuse=ctrl.reuse,
                     )
                     new_hi = (hi & ~CTRL_MASK_HI) | bad_ctrl.encode_hi_bits()
@@ -903,7 +930,7 @@ class SM86CubinMutator:
                         "pc": hex(base_pc + slot_k * 16),
                         "asm": ins.asm,
                         "old_wait": hex(ctrl.wait),
-                        "new_wait": "0x0",
+                        "new_wait": hex(new_wait),
                     })
             elif fault_kind == "cut_alu_stall":
                 # Cut cross-pipe LOP3/SHF -> FADD stall below hardware latency (silent bit race)

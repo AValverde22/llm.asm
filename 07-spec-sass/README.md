@@ -1,116 +1,94 @@
-# SPEC-SASS — Live Self-Optimizing SM86 SASS + 1/64 Speculative Judge + Mind-Git Rollback
+# SPEC-SASS — Dual-GPU Live Self-Optimizing SM86 SASS + 1/64 Speculative Judge + Active-Prefix Mind-Git Rollback
 
-**Flagship #1** from the 9-agent systems × AI council (`THERMO-SASS × DRAFT-KERNEL × Mind-Git #8 × GPU Jail #12`), built and verified live on **NVIDIA GeForce RTX 3090 (Ampere SM86 / GA102, GPU 2)** inside `alesha-pro/llm.asm`.
+**Flagship #1** from the 9-agent systems × AI council (`THERMO-SASS × DRAFT-KERNEL × Mind-Git #8 × GPU Jail #12`), built and verified live on **2× NVIDIA GeForce RTX 3090 (Ampere SM86 / GA102, `CUDA_VISIBLE_DEVICES=0,1`, 48.2 GiB VRAM, 164 SMs)** inside `alesha-pro/llm.asm`.
 
-## Overview
+## Dual-GPU Hardware Architecture (`CUDA_VISIBLE_DEVICES=0,1`)
 
-`SPEC-SASS` solves the core failure mode of AI-driven GPU assembly optimization: at the SM86 SASS level, one wrong control-code bit (a shortened cross-pipe stall or stripped `LDS` scoreboard `wait` barrier) does not crash—it triggers a **silent RAW numerical race**.
+| Card | PCI Bus | SM Partition | Dedicated Role |
+|---|---|---|---|
+| **GPU 0** (`device_id=0`) | `0000:41:00.0` | **78/82 SMs Primary + 4/82 SMs Green Context Judge** (`cuGreenCtxCreate`) | Live **Qwen3-8B** (36 layers, 252 Q4_K projections) / **Qwen3-0.6B** (28 layers) `B=8` decode, 1/64 Randomized-Phase Reference Judge (`%smids=[0,1,2,3]`), Active-Prefix Mind-Git DMA rollback (`< 4 ms`), lock-free `< 0.1 us` hot-swap consumer |
+| **GPU 1** (`device_id=1`) | `0000:81:00.0` | **82/82 SMs Dedicated Evolution** | 24-feature Potts/Ising Surrogate + **2,048-Replica GPU Parallel Tempering MCMC** (`~0.95M proposals/s`) + ABBA evaluator running **simultaneously** with GPU 0 live decode and streaming verified SM86 `.cubin` champions live over a thread-safe queue |
 
-`SPEC-SASS` combines four real, hardware-grounded subsystems:
+## Subsystems
 
-1. **SM86 Binary SASS Mutator + GPU Jail (`spec_sass/sass_mutator.py`, `csrc/spec_sass_runtime.cu`)**
-   - Operates directly on 128-bit NVIDIA Ampere SM86 instructions in ELF64 `.cubin` `.text.<kernel>` sections and cross-verifies bit-exact control-word compatibility against [`00-engine/tools/sass-toolchain/codec.py`](../00-engine/tools/sass-toolchain/codec.py).
-   - Five binary mutation classes over the straight-line hot compute basic block of **native GGML `Q4_K` Dequantization + Batched GEMM (`B=8..16`)** (past the 936 GB/s GDDR6X ridge point, genuinely ALU/unpack/`LDS`/register-bank/scoreboard bound):
-     - **(M1)** Per-instruction control codes: 4-bit `stall`, `yield`, and auto-validated operand `.reuse` cache flags.
-     - **(M2)** 6-scoreboard barrier optimization (`B0` read-barrier, `B1..B2` dedicated `LDG` write channels, `B3..B5` dedicated `LDS` write channels, preserving pre-BB live barriers across `BAR.SYNC`).
-     - **(M3)** DAG-legal straight-line instruction scheduling (hoisting & pipe interleaving).
-     - **(M4)** Bijective BB-local register-bank swizzling (`R % 4` / `R % 2` recoloring directly in 128-bit `Rd`/`Ra`/`Rb`/`Rc` operand bitfields, verified via `nvdisasm`).
-     - **(M5)** Controlled fault injection (`strip_lds_wait`: strips scoreboard `wait` masks on `LDS`-consuming `FFMA`s, producing a loadable CUBIN with zero CUDA error and silent RAW corruption).
-   - **GPU Jail:** Process+GMMU-isolated sandbox for untrusted CUBIN smoke testing (contains fatal SM traps like `CUDA_ERROR_ILLEGAL_INSTRUCTION` without affecting the primary inference context), `cuModuleLoadData` loading (`~0.1–0.25 ms`), and an atomic function-pointer dispatch table for `< 0.1 µs` token-boundary hot-swaps.
+1. **SM86 Binary SASS Mutator & Multi-GPU Jail (`spec_sass/sass_mutator.py`, `csrc/spec_sass_runtime.cu`)**
+   - Directly parses & rewrites real SM86 ELF `.cubin` binaries for `kernels/q4k_gemm_sm86.cu` (native GGML `Q4_K`, 144 B / 256 weights).
+   - Bit-exact SM86 23-bit `ControlWord` encoder verified against `00-engine/tools/sass-toolchain/codec.py`.
+   - 4 legal binary mutation classes inside the `378`-instruction inner compute BB: DAG-legal instruction reordering (`M1`), split `LDG` (`B1..B2`) vs `LDS` (`B3..B5`) scoreboard barriers (`M2`), verified SM86 cross-pipe fixed-latency stalls/yield/`.reuse` (`M3`), and bijective BB-local register-bank swizzling across `10` live-local registers (`M4`).
+   - Multi-GPU per-device handle runtime (`spec_sass_create(device_ordinal, ...)`) with separate Sandbox `CUcontext` + optional process-isolated GMMU smoke testing, `cuModuleLoadData` (`~0.07–0.18 ms`), and lock-free atomic dispatch pointer hot-swap (`0.020–0.030 us`).
+2. **Hardware-Grounded Potts/Ising Surrogate + 2,048-Replica GPU Parallel Tempering MCMC (`kernels/potts_mcmc.cu`, `spec_sass/potts_surrogate.py`)**
+   - 24-feature SM86 Potts/Ising Hamiltonian fitted with 5-fold cross-validated auto-$\lambda$ ridge regression directly on RTX 3090 CUDA events & `%clock64` measurements (`calib CV Spearman rho = +0.645..+0.660`, `Pearson r = +0.863..+0.865`, `MAE = 1.67–1.71 us`).
+   - Runs **2,048 Parallel Tempering replicas** across a geometric temperature ladder on dedicated GPU 1 (`~0.95M proposals/s`, `~57,000` PT replica swaps per run) with online active HIL refinement and live champion streaming to GPU 0.
+3. **1/64 Randomized-Phase 4/82-SM Hardware Reference Judge + Active-Prefix Mind-Git (`spec_sass/qwen3_q4k.py`, `kernels/qwen3_ops_sm86.cu`)**
+   - Hardware SM isolation via `cuDevSmResourceSplitByCount` + `cuGreenCtxCreate`: **78 SMs Primary** / **4 SMs Judge** (`%smids=[0, 1, 2, 3]` verified directly on silicon).
+   - Position-major contiguous KV-cache `[max_seq, n_layers, 2, B, n_kv_heads, head_dim]` (FP16) so Active-Prefix Mind-Git snapshots and restores **only `[0..pos]`** in ONE contiguous PCIe DMA (`3.32–3.36 ms` for `41.6 MB` on 36-layer Qwen3-8B; `2.59–2.61 ms` for `32.4 MB` on 28-layer Qwen3-0.6B — **5.4×–6.9× faster** than full-buffer rollback!).
+   - Streaming single-file & sharded safetensors -> native GGML `Q4_K` quantizer supporting both **Qwen3-8B** (`/mnt/ssd/models/Qwen3-8B/bf16`) and **Qwen3-0.6B** (`/mnt/ssd/models/qwen3-0.6b/bf16`), plus batched `half2` `qwen3_lm_head_f16` (`8×` DRAM reduction).
+4. **Live Fault Injection & Cross-Card Silicon Transferability (`demo_spec_sass.py`)**
+   - Verifies evolved SM86 binaries across BOTH physical GA102 dies (**Astra Round 2 "Перекрёстный такт"**: 6-round ABBA on GPU 1 + 6-round inverted BAAB on GPU 0 + warmed A/A noise floors on both cards).
+   - Live pure-LDS-barrier fault injection (`strip_lds_wait` preserving fixed-latency address stalls -> `ZERO` CUDA traps, pure silent FP RAW corruption) caught by the 4/82-SM Judge, banned, rolled back in `2.61–3.36 ms`, replayed cleanly, and proven **100% BIT-EXACT** on both Token Stream SHA-256 and Active KV-Cache SHA-256.
 
-2. **Hardware-Grounded Potts / Ising Surrogate + 1,024-Replica GPU Parallel Tempering MCMC (`kernels/potts_mcmc.cu`, `spec_sass/potts_surrogate.py`)**
-   - Extracts a 24-feature Potts/Ising representation (unary stall/yield/register-bank-conflict fields + pairwise `±12`-window `LDS`/`LDG` MIO congestion, latency hiding, barrier contention, and `.reuse` couplings) using the exact same `__device__` kernel for both surrogate fitting and MCMC.
-   - Calibrates on real RTX 3090 timings using warmed-up **interleaved `ABBA`/`BAAB` CUDA events** (separate non-timed `%clock64` pass so `CS2R` never biases timing) plus explicit **A/A noise floor** verification.
-   - Runs **1,024 Parallel Tempering replicas** across a geometric temperature ladder natively on GPU 2 with online active Hardware-in-the-Loop (HIL) refinement.
+## Build & Run (2× RTX 3090 SM86, `CUDA_VISIBLE_DEVICES=0,1`)
 
-3. **Hardware-Partitioned 4/82-SM Green Context 1/64 Randomized-Phase Judge + `Mind-Git` Rollback (`csrc/spec_sass_runtime.cu`, `spec_sass/qwen3_q4k.py`)**
-   - Uses NVIDIA CUDA 12.8 Driver API **`cuDevSmResourceSplitByCount(..., 4)` + `cuGreenCtxCreate`** to split RTX 3090's 82 SMs into **78/82 SMs (Primary Decode)** and **4/82 SMs (Reference Judge)**—verified live via hardware `%smid` recording (`smids = [0, 1, 2, 3]`).
-   - Runs inside a complete 28-layer **Qwen3-0.6B** batched (`B=8`) decode loop where all 196 transformer linear projections execute native GGML `block_q4_K` weights on our live hot-swappable SM86 kernel.
-   - Every 64-token window draws a **randomized phase offset** and random layer index so periodic bugs cannot hide.
-   - **Mind-Git** maintains pinned-host DMA checkpoints of the complete 28-layer GPU KV-cache (strict invariant: only Judge-verified or Golden states are ever committed). When the Judge detects divergence, it immediately bans the mutant, flips back to Golden (`< 0.1 µs`), rolls back KV-cache via DMA, replays the unverified tail cleanly, and proves **100% bit-exact SHA-256 identity** on BOTH the full token stream AND full final GPU KV-cache.
-
-4. **Live Terminal HUD & Fault-Injection Demo (`demo_spec_sass.py`)**
-   - End-to-end ~15–25 s live demonstration on GPU 2 saving full structured JSON run reports under `/mnt/nvme/projects/spec-sass/runs/<UTC-ts>-demo/report.json`.
-
-## Build & Run (RTX 3090 SM86, GPU 2)
-
-```sh
+```bash
 cd /mnt/nvme/projects/spec-sass/src
-make -j4
+make clean && make -j4
 
-# Full 7-test unit, Green Context %smid, GPU Jail fault containment, ABBA, and SHA-256 suite:
-CUDA_VISIBLE_DEVICES=2 flock /tmp/gpu2_bench.lock python3 -m unittest -v tests/test_spec_sass.py
+# Full 7-test Dual-GPU verification suite (~7.2 s)
+CUDA_VISIBLE_DEVICES=0,1 python3 -m unittest -v tests/test_spec_sass.py
 
-# Live SPEC-SASS Demo (full):
-CUDA_VISIBLE_DEVICES=2 flock /tmp/gpu2_bench.lock python3 demo_spec_sass.py
+# Full Live Dual-GPU Qwen3-8B Demo (36 layers, B=8, ~30 s)
+CUDA_VISIBLE_DEVICES=0,1 python3 demo_spec_sass.py --model 8b --plain
 
-# Live SPEC-SASS Demo (fast ~15s mode / non-TTY plain output):
-CUDA_VISIBLE_DEVICES=2 flock /tmp/gpu2_bench.lock python3 demo_spec_sass.py --fast --plain
+# Full Live Dual-GPU Qwen3-0.6B Demo (28 layers, B=8, ~14 s)
+CUDA_VISIBLE_DEVICES=0,1 python3 demo_spec_sass.py --model 0.6b --plain
 ```
 
-## Directory Layout
+## File Map
 
-- Local repository: `07-spec-sass/`
-  - `kernels/q4k_gemm_sm86.cu` — Target SM86 native GGML `Q4_K` Dequant+GEMM (`B=8`, `B=16`)
-  - `kernels/qwen3_ops_sm86.cu` — Qwen3-0.6B batched ops (RMSNorm, QK-Norm + NeoX RoPE, GQA Attention, SwiGLU, LM-Head, ULP Judge comparator)
-  - `kernels/potts_mcmc.cu` — Batched 1,024-replica Potts/Ising Parallel Tempering MCMC
-  - `csrc/spec_sass_runtime.cu` — CUDA Driver API runtime (`libspec_sass.so`)
-  - `spec_sass/sass_mutator.py` — SM86 ELF `.cubin` binary mutator, DAG analyzer, bank swizzler, fault injector
-  - `spec_sass/potts_surrogate.py` — Silicon-grounded Potts/Ising EBM + active HIL Parallel Tempering loop
-  - `spec_sass/qwen3_q4k.py` — Exact GGML `Q4_K` quantizer, zero-dependency BPE tokenizer, Mind-Git speculative decoder
-  - `spec_sass/runtime_bridge.py` — Typed `ctypes` runtime + process-isolated GPU Jail wrapper
-  - `demo_spec_sass.py` — Live terminal HUD demo
-  - `tests/test_spec_sass.py` — Full verification suite
-- Rig runtime paths (`/home/alexey/AGENTS.md` compliant):
-  - Source & build: `/mnt/nvme/projects/spec-sass/src/`
-  - Quantized Qwen3-0.6B Q4_K cache: `/mnt/nvme/projects/spec-sass/cache/qwen3_0.6b_q4k.pack`
-  - Model weights (read-only): `/mnt/ssd/models/qwen3-0.6b/bf16/`
-  - Run reports: `/mnt/nvme/projects/spec-sass/runs/<UTC-timestamp>-demo/report.json`
+| Path | Role |
+|---|---|
+| `Makefile` | Builds `libspec_sass.so`, `q4k_gemm_sm86_O3.cubin`, `q4k_gemm_sm86_O1.cubin`, `qwen3_ops_sm86.cubin`, `potts_mcmc_sm86.cubin` |
+| `kernels/q4k_gemm_sm86.cu` | Branchless inner-loop SM86 native GGML `Q4_K` Dequant+GEMM (`B=8`, `B=16`) with optional `%clock64` and `%smid` probes |
+| `kernels/qwen3_ops_sm86.cu` | Supporting Qwen3 (`0.6B` & `8B`) ops: position-major KV-cache, QK-RMSNorm+RoPE, causal GQA, SwiGLU, batched `half2` FP16 LM head, argmax, Judge comparator |
+| `kernels/potts_mcmc.cu` | 24-feature SM86 Potts/Ising Hamiltonian + batched GPU Parallel Tempering MCMC kernels |
+| `csrc/spec_sass_runtime.cu` | Multi-GPU handle CUDA Driver API runtime: Green Context SM split, GPU Jail, ABBA/BAAB + `%clock64`, Qwen3 decode, Active-Prefix Mind-Git DMA, Potts PT bridge |
+| `spec_sass/sass_mutator.py` | SM86 ELF `.cubin` parser, bit-exact `ControlWord`, DAG scheduler, register-bank swizzler, `nvdisasm` verifier, pure-LDS fault injector |
+| `spec_sass/runtime_bridge.py` | Typed multi-GPU `ctypes` bridge (`SpecSassRuntime(build_dir, device_id=...)`) |
+| `spec_sass/potts_surrogate.py` | Auto-$\lambda$ 5-fold CV ridge Potts trainer + 2,048-replica GPU PT-MCMC loop with live champion callback |
+| `spec_sass/qwen3_q4k.py` | Streaming single-file & sharded safetensors -> GGML `Q4_K` quantizer, BPE tokenizer, live Dual-GPU hot-swap + Judge + Active-Prefix Mind-Git decoder |
+| `demo_spec_sass.py` | Full concurrent Dual-GPU live demo (Qwen3-8B default & Qwen3-0.6B preset) saving JSON reports |
+| `tests/test_spec_sass.py` | 7 Dual-GPU unit/integration/isolation/cross-card/concurrency/bit-exactness tests |
 
-## Verified RTX 3090 (GPU 2) Measurements
+## Verified Dual-GPU RTX 3090 Measurements (`CUDA_VISIBLE_DEVICES=0,1`)
 
-Measured on **NVIDIA GeForce RTX 3090 (SM86, 82 SMs)** under `CUDA_VISIBLE_DEVICES=2 flock /tmp/gpu2_bench.lock` with idle GPU 2 silicon (run artifact: `/mnt/nvme/projects/spec-sass/runs/20261208T061229Z-demo/report.json`).
+Measured on **2× NVIDIA GeForce RTX 3090 (SM86, 82 SMs each)** with both cards 100% dedicated (`report.json` artifacts: `/mnt/nvme/projects/spec-sass/runs/20261208T063114Z-dualgpu-8b/report.json` and `/mnt/nvme/projects/spec-sass/runs/20261208T063144Z-dualgpu-0.6b/report.json`).
 
-### 1. Kernel Evolution (`q4k_gemm_b8`, `M=4096, K=4096, B=8`, 378-insn compute BB, 6-round ABBA/BAAB)
+### 1. Cross-Card Physical Transferability ("Перекрёстный такт", `Q4_K` GEMM `4096×4096`, `B=8`)
 
-| Comparison | Baseline (µs) | Evolved Champion `slot=41` (µs) | ABBA/BAAB Delta | `%clock64` Delta | Bit-Exact |
-|---|---:|---:|---:|---:|---|
-| **A/A Noise Floor** (`Cons` vs `Cons`, warmed) | `84.10` | `84.10` | **`0.000%`** | — | `True` |
-| **vs Conservative SM86 SASS** (`00-engine` style) | `87.85` | `65.65` | **`+25.27%`** | **`+23.10%`** | `True` (`0.0e+00`) |
-| **vs `ptxas -O1`** (77 regs) | `79.92` | `66.84` | **`+16.37%`** | **`+15.17%`** | `True` (`0.0e+00`) |
-| **vs Stock `nvcc 12.8 -O3` (`ptxas -O3`, 94 regs)** | `70.16` | `68.40` | **`+2.50%`** | `-7.80%`* | `True` (`0.0e+00`) |
+| Comparison (6 rounds × 80 iters) | GPU 1 `0000:81:00.0` (ABBA, A/A = `0.000%`) | GPU 0 `0000:41:00.0` (BAAB, A/A = `0.000%`) | Bit-Exact |
+|---|---|---|---|
+| **Evolved SM86 vs Conservative SM86 SASS** | `86.35 -> 64.70 us` (**`+25.08%`**, `clk +24.31%`) | `88.36 -> 66.73 us` (**`+24.48%`**, `clk +25.59%`) | `True` (`0.0`) |
+| **Evolved SM86 vs `ptxas -O1` (77r)** | `77.75 -> 66.28 us` (**`+14.75%`**, `clk +18.14%`) | `80.38 -> 68.13 us` (**`+15.24%`**, `clk +18.85%`) | `True` (`0.0`) |
+| **Evolved SM86 vs stock `nvcc 12.8 -O3` (94r)** | `68.20 -> 67.00 us` (**`+1.76%`**) | `71.12 -> 69.48 us` (**`+2.30%`**) | `True` (`0.0`) |
 
-*\*Note on `%clock64` vs CUDA events for `slot=41` vs `ptxas -O3`: `slot=41` was discovered by GPU Parallel Tempering MCMC (`1,146,880` proposals @ `0.49M props/s`, `35,644` PT replica swaps, `bank4_conflicts: 70 -> 68`, `sum_stall: 553 -> 462`). Individual CTA `%clock64` is longer when CTAs overlap more aggressively across the 78 SMs, while aggregate grid wall-clock time measured by 6-round ABBA/BAAB CUDA events improves by `+2.50%`.*
+### 2. Live Concurrent Dual-GPU & End-to-End Qwen3 Decode (`B=8`)
 
-- **Potts/Ising Surrogate (24 couplings, 5-fold CV):** Spearman $\rho = +0.248\text{..}+0.301$, Pearson $r = +0.368$, MAE $= 2.33\text{ µs}$.
-- **`cuModuleLoadData` Load Latency:** `0.12–0.23 ms`.
-- **Atomic Hot-Swap Pointer Flip:** `0.030 µs` (`30 ns`, target `< 5 µs`).
+| Metric | **Qwen3-8B** (36 layers, 252 Q4_K proj.) | **Qwen3-0.6B** (28 layers, 196 Q4_K proj.) |
+|---|---|---|
+| **Simultaneous GPU 0 ∥ GPU 1 Overlap** | **`6.36 s`** (`98.3%` overlapped, `2` live hot-swaps, mid-stream `216.9 -> 228.8 tok/s`, **`+5.49%`**) | **`2.12 s`** (`2` live hot-swaps, zero pause) |
+| **End-to-End Conservative SM86 SASS** | `206.8 tok/s` (`3714.2 ms`) | `1457.8 tok/s` (`702.4 ms`) |
+| **End-to-End Golden (`ptxas -O3`)** | `231.9 tok/s` (`3311.7 ms`) | `1653.1 tok/s` (`619.4 ms`) |
+| **End-to-End Evolved + 1/64 4/82-SM Judge** | **`233.4 tok/s`** (**`+12.88%`** vs Cons, **`+0.65%`** vs `-O3`) | **`1661.0 tok/s`** (**`+13.94%`** vs Cons, **`+0.48%`** vs `-O3`) |
+| **1/64 Judge Overhead (`%smids=[0,1,2,3]`)** | **`0.210%`** (`3451 us`/check on `4/82` hw SMs) | **`0.111%`** (`227 us`/check on `4/82` hw SMs) |
+| **Potts Surrogate (2,048-Replica PT-MCMC)** | `1.835M` props @ `0.95M/s`, `57,121` swaps, **calib CV $\rho=+0.660$, $r=+0.863$** | `1.835M` props @ `0.95M/s`, `57,044` swaps, **calib CV $\rho=+0.645$, $r=+0.865$, post-HIL $\rho=+0.654$** |
+| **Hot-Swap (`cuModuleLoadData` / pointer flip)** | `0.07–0.18 ms` / **`0.020–0.030 us`** | `0.07–0.16 ms` / **`0.020–0.030 us`** |
+| **Active-Prefix Mind-Git Commit / Rollback** | **`3.32 ms` / `3.36 ms`** (`41.6 MB` active prefix) | **`2.59 ms` / `2.61 ms`** (`32.4 MB` active prefix) |
+| **Live Fault Injection (`strip_lds_wait`)** | Caught at step 95 (`nan=64`, zero CUDA traps), banned, 69 steps replayed | Caught at step 122 (`nan=64`, zero CUDA traps), banned, 96 steps replayed |
+| **Final Token Stream SHA-256 == Golden** | **MATCH (`100%` BIT-EXACT)** | **MATCH (`100%` BIT-EXACT)** |
+| **Final KV-Cache SHA-256 == Golden** | **MATCH (`100%` BIT-EXACT)** | **MATCH (`100%` BIT-EXACT)** |
+| **Unit / Isolation / Concurrency Suite** | **`7/7` tests passed in `7.21 s`** | **`7/7` tests passed in `7.21 s`** |
 
-### 2. Live Qwen3-0.6B Native GGML `Q4_K` Decode (`B=8`, 28 Layers, 196 `Q4_K` Projections, 128 Steps = 1,024 Tokens)
-
-| Mode | Throughput (`tok/s`) | Wall Time (ms) | Delta | SHA-256 Match vs Golden |
-|---|---:|---:|---:|---|
-| Conservative SM86 SASS | `1,064.1` | `962.3` | baseline | `True` |
-| Stock `ptxas -O3` (Golden Reference) | `1,167.9` | `876.8` | `+9.75%` vs Cons | `True` (ref) |
-| **SPEC-SASS Evolved (`slot=41`) + 1/64 Judge** | **`1,174.0`** | `872.2` | **`+10.33%` vs Cons / `+0.52%` vs `-O3`** | **`True` (100% bit-exact)** |
-
-### 3. Hardware 4/82-SM Green Context Judge, Fault Injection & Mind-Git Rollback
-
-- **Hardware SM Partitioning (`cuGreenCtxCreate`):** Primary Compute = `78/82 SMs`, Speculative Judge = `4/82 SMs` (live hardware `%smid` proof: Judge ran exclusively on SMs `[0, 1, 2, 3]`).
-- **1/64 Randomized-Phase Judge Overhead:** **`0.079%`** (`avg 229 µs/check`, matching Opus 5.5's theoretical `(4/82)*(1/64) ≈ 0.08%`).
-- **Mind-Git DMA Snapshot / Rollback (`234.9 MB` full 28-layer KV-cache):**
-  - Commit (DtoH pinned): **`17.84 ms`** median
-  - Rollback (HtoD pinned): **`18.00 ms`**
-- **Live Fault Injection (`strip_lds_wait`, 26 patched `LDS` scoreboard `wait` sites, ZERO CUDA error):**
-  - Hot-swapped in at step `64` (`0.030 µs`), caught by 1/64 Randomized-Phase Judge at step `122` (`nan_blocks=64`, `judge_SMs=4/82`), immediately banned `slot=72`, rolled back KV-cache in `18.00 ms`, replayed `96` unverified steps `[27..122]` cleanly on Golden Reference:
-  - `FINAL TOKEN STREAM SHA256 == GOLDEN SHA256`: **`MATCH (100% BIT-EXACT)`** (`9b6fd5efce7488f5a6553b46749b98ff7626b5fc7460a60bc5ef120c7dcef4ec`)
-  - `FINAL KV-CACHE SHA256     == GOLDEN SHA256`: **`MATCH (100% BIT-EXACT)`** (`6139c73af3d03c6f21f6c47db42994d85cd0fdf71fb8c2e14d6e0a522baeac21`)
-- **Full Verification Suite (`tests/test_spec_sass.py`):** **7/7 tests passed in `7.00 s`**, including process+GMMU GPU Jail hard-fault containment (`CUDA_ERROR_ILLEGAL_INSTRUCTION` absorbed with zero impact on parent CUDA contexts).
-- **Total End-to-End Live Demo Time:** **`15.7 s`**.
-
-## Honest Limitations & Next Steps
-
-1. **Potts Surrogate Out-of-Sample Correlation ($\rho \approx 0.25\text{–}0.37$):** Near the `ptxas -O3` Pareto frontier (`63–70 µs`), subtle warp-scheduler & operand-collector effects have narrow dynamic range (~3–5%), so a 24-feature linear Potts model has moderate CV correlation; adding pairwise opcode-pair embeddings + CUPTI PC Sampling stall histograms (`stall_reg_bank`, `stall_mio_throttle`, `stall_short_scoreboard`) as training targets is the clear next upgrade.
-2. **Mind-Git Prefix-Only DMA:** Currently snapshots the full pre-allocated `max_seq=256` KV-cache (`234.9 MB`, `17.8 ms`). Copying only the active `0..pos` prefix (or per-layer incremental delta ring) cuts commit/rollback to `< 4 ms`.
-3. **Synchronous vs Fully Overlapped 4-SM Judge:** Even with synchronous 4/82-SM Judge checks, measured 1/64 overhead is already `0.079%`; overlapping Judge stream execution across token boundaries via CUDA events removes even that `0.079%` from the critical path.
-
+### Honest Engineering Notes
+- **Where the `+1.76%`–`+2.30%` over stock `nvcc 12.8 -O3` comes from:** Splitting `LDG` (`B1..B2`) and `LDS` (`B3..B5`) onto dedicated scoreboard channels, verified SM86 fixed-latency stall synthesis, and BB-local register-bank swizzling + `.reuse` recomputation inside the 378-insn compute BB consistently beat both Conservative SM86 SASS (`+24.5–25.1%`) and stock `ptxas -O3` (`+1.76–2.30%`) across both physical GA102 dies. Because the structured calibration presets already land near the Pareto floor of this single 378-insn BB, the 1.835M-proposal PT-MCMC rounds primarily confirm optimality (and occasionally beat the calibration champion by another ~0.2–0.5% depending on seed).
+- **Attention scaling in Stage-1 mid-stream metric:** On Qwen3-8B, `Q4_K` GEMM dominates step time (`~33 ms`), so Stage-1 mid-stream throughput rises `+5.49%` even as KV length grows from pos 10 to 160; on tiny Qwen3-0.6B (`~4.8 ms`/step), naive `O(pos)` GQA attention grows slightly across 240 steps, while the apples-to-apples Stage-3 fixed-length benchmark cleanly isolates the **`+13.94%` vs Conservative / `+0.48%` vs `-O3`** end-to-end gain.
+- **Process isolation for hard SM traps:** Linux CUDA poisons in-process contexts on SM `ILLEGAL_INSTRUCTION` / `ILLEGAL_ADDRESS` traps; `sandbox_smoke_test(..., isolate_process=True)` spawns a dedicated child process with its own GMMU (`test_07` verified), while live numeric/scoreboard hazards (`strip_lds_wait`) are caught zero-downtime by the 4/82-SM Green Context Judge.

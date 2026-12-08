@@ -2,7 +2,7 @@
 
 Trains a compact 24-feature Potts/Ising Hamiltonian H_theta(sigma) directly on
 real RTX 3090 (SM86) CUDA event & %clock64 measurements, then runs 1,024-replica
-Parallel Tempering MCMC natively on GPU 2 with active Hardware-in-the-Loop (HIL)
+Parallel Tempering MCMC natively on dedicated RTX 3090 (GPU 1) with active Hardware-in-the-Loop (HIL)
 refinement and ABBA/BAAB verification before every champion promotion.
 """
 
@@ -58,6 +58,9 @@ class OptimizationReport:
     surrogate_cv_spearman: float
     surrogate_cv_pearson: float
     surrogate_cv_mae_us: float
+    calib_cv_spearman: float
+    calib_cv_pearson: float
+    calib_cv_mae_us: float
     total_mcmc_proposals: int
     total_mcmc_accepted: int
     total_pt_swaps: int
@@ -125,47 +128,57 @@ class PottsSurrogateOptimizer:
         return self.rt.potts_extract_features(prob, orders, inv_pos, stalls, yields, bars, reg_maps)
 
     def _fit_ridge(self) -> Tuple[float, float, float]:
-        """Fit Potts/Ising couplings theta on real GPU 2 measurements + 5-fold CV."""
+        """Fit Potts/Ising couplings theta on real silicon measurements with auto-tuned ridge lambda."""
         X = np.vstack(self.X_feats).astype(np.float64)
         y = np.asarray(self.y_us, dtype=np.float64)
         n, d = X.shape
 
-        # Standardize features internally for well-conditioned ridge, then fold back into (theta, bias)
         mu = X.mean(axis=0)
         sd = X.std(axis=0)
         sd = np.where(sd < 1e-6, 1.0, sd)
 
-        def solve_weights(X_tr: np.ndarray, y_tr: np.ndarray) -> Tuple[np.ndarray, float]:
+        def solve_weights(X_tr: np.ndarray, y_tr: np.ndarray, lam: float) -> Tuple[np.ndarray, float]:
             Xs = (X_tr - mu) / sd
             ym = float(y_tr.mean())
-            A = Xs.T @ Xs + self.ridge_lambda * np.eye(d)
+            A = Xs.T @ Xs + lam * np.eye(d)
             w_s = np.linalg.solve(A, Xs.T @ (y_tr - ym))
             w = w_s / sd
             b = ym - float(np.dot(w, mu))
             return w, b
 
-        # 5-fold cross-validation metrics (honest out-of-sample generalization!)
         perm = np.arange(n)
         rng_cv = np.random.default_rng(42)
         rng_cv.shuffle(perm)
-        oof_pred = np.zeros(n, dtype=np.float64)
         k_folds = min(5, max(2, n // 4))
-        for fold in range(k_folds):
-            val_idx = perm[fold::k_folds]
-            tr_idx = np.setdiff1d(perm, val_idx)
-            if len(tr_idx) < 4 or len(val_idx) == 0:
-                continue
-            w_f, b_f = solve_weights(X[tr_idx], y[tr_idx])
-            oof_pred[val_idx] = X[val_idx] @ w_f + b_f
 
-        w_full, b_full = solve_weights(X, y)
+        # Select ridge regularization strength by 5-fold cross-validation
+        best_lam = self.ridge_lambda
+        best_mae = 1e30
+        best_sp = -2.0
+        best_pr = 0.0
+        for lam in (0.5, 2.0, 6.0, 18.0, 50.0):
+            oof_pred = np.zeros(n, dtype=np.float64)
+            for fold in range(k_folds):
+                val_idx = perm[fold::k_folds]
+                tr_idx = np.setdiff1d(perm, val_idx)
+                if len(tr_idx) < 4 or len(val_idx) == 0:
+                    continue
+                w_f, b_f = solve_weights(X[tr_idx], y[tr_idx], lam)
+                oof_pred[val_idx] = X[val_idx] @ w_f + b_f
+            mae = float(np.mean(np.abs(oof_pred - y)))
+            sp = _spearman_corr(oof_pred, y)
+            pr = _pearson_corr(oof_pred, y)
+            if mae < best_mae:
+                best_mae = mae
+                best_sp = sp
+                best_pr = pr
+                best_lam = lam
+
+        self.ridge_lambda = best_lam
+        w_full, b_full = solve_weights(X, y, best_lam)
         self.theta = w_full.astype(np.float32)
         self.bias = float(b_full)
-
-        cv_spearman = _spearman_corr(oof_pred, y)
-        cv_pearson = _pearson_corr(oof_pred, y)
-        cv_mae = float(np.mean(np.abs(oof_pred - y)))
-        return cv_spearman, cv_pearson, cv_mae
+        return best_sp, best_pr, best_mae
 
     def _generate_calibration_population(self, n_samples: int, include_conservative: bool = True) -> List[ScheduleState]:
         n = len(self.mutator.bb)
@@ -242,15 +255,20 @@ class PottsSurrogateOptimizer:
                 w_ldg=w_ldg, w_lds=w_lds, w_depth=w_d, w_ffma=w_f,
                 lds_cooldown=cd, seed=int(self.rng.integers(1, 10**9)), noise_scale=noise,
             )
-            st_mode = int(self.rng.integers(0, 4))
+            st_mode = int(self.rng.integers(0, 6))
             if st_mode == 0:
                 stalls = [1] * n
             elif st_mode == 1:
-                stalls = [int(self.rng.integers(1, 4)) for _ in range(n)]
+                stalls = [int(self.rng.integers(1, 3)) for _ in range(n)]
             elif st_mode == 2:
-                stalls = [int(self.rng.integers(1, 6)) for _ in range(n)]
+                stalls = [int(self.rng.integers(1, 5)) for _ in range(n)]
+            elif st_mode == 3:
+                stalls = [int(self.rng.integers(2, 6)) for _ in range(n)]
+            elif st_mode == 4:
+                base_st = int(self.rng.integers(2, 6))
+                stalls = [base_st] * n
             else:
-                stalls = [2 if self.mutator.bb[u].is_var_load == 2 else 1 for u in order]
+                stalls = [int(self.rng.integers(2, 5)) if self.mutator.bb[u].is_var_load == 2 else 1 for u in order]
 
             yld_prob = float(self.rng.uniform(0.0, 0.5))
             yields = [1 if self.rng.random() < yld_prob else 0 for _ in range(n)]
@@ -285,6 +303,7 @@ class PottsSurrogateOptimizer:
         abba_iters_final: int = 80,
         lds_implicit_threshold: int = 0,
         on_event: Optional[Callable[[Dict[str, object]], None]] = None,
+        on_champion_cubin: Optional[Callable[[bytes, Dict[str, object]], None]] = None,
     ) -> OptimizationReport:
         """Full Hardware-in-the-Loop Potts/Ising + GPU Parallel Tempering optimization."""
         # 0. Stabilize RTX 3090 boost clocks to thermal steady-state, then establish A/A noise floor!
@@ -314,7 +333,7 @@ class PottsSurrogateOptimizer:
                 "aa_noise_pct": aa_noise_pct,
             })
 
-        # 1. Calibration sweep on RTX 3090 GPU 2 to ground the Potts Hamiltonian
+        # 1. Calibration sweep on dedicated RTX 3090 (GPU 1) to ground the Potts Hamiltonian
         # Canonicalize every state first so Potts features match the EXACT emitted SM86 binary!
         raw_cal_states = self._generate_calibration_population(n_cal, include_conservative=True)
         cal_records = []
@@ -361,8 +380,14 @@ class PottsSurrogateOptimizer:
                             "slot": slot,
                             "stats": info,
                         })
+                    if on_champion_cubin:
+                        on_champion_cubin(cb, {
+                            "source": "calib", "us": champion_us, "clk": champion_clk,
+                            "gain_pct": gain, "stats": info,
+                        })
 
         cv_sp, cv_pr, cv_mae = self._fit_ridge()
+        calib_cv_sp, calib_cv_pr, calib_cv_mae = cv_sp, cv_pr, cv_mae
         if on_event:
             on_event({
                 "phase": "potts_trained",
@@ -372,7 +397,7 @@ class PottsSurrogateOptimizer:
                 "cv_mae_us": cv_mae,
             })
 
-        # 2. Initialize 1,024-replica GPU Parallel Tempering MCMC on GPU 2!
+        # 2. Initialize batched GPU Parallel Tempering MCMC on dedicated RTX 3090 (GPU 1)!
         # Seed replicas from top measured schedules so PT explores around good basins + hot global basins
         sorted_ms = sorted(self.measured_states, key=lambda x: x[1])
         seed_states = [s for s, _ in sorted_ms[: min(16, len(sorted_ms))]]
@@ -483,6 +508,11 @@ class PottsSurrogateOptimizer:
                                     "best_energy": best_e,
                                     "stats": info,
                                 })
+                            if on_champion_cubin:
+                                on_champion_cubin(cb, {
+                                    "source": f"pt_hil_r{hr+1}", "us": champion_us, "clk": champion_clk,
+                                    "gain_pct": gain, "best_energy": best_e, "stats": info,
+                                })
 
             # Online Active EBM Refinement: refit Potts Hamiltonian on all real silicon data!
             cv_sp, cv_pr, cv_mae = self._fit_ridge()
@@ -521,6 +551,9 @@ class PottsSurrogateOptimizer:
             surrogate_cv_spearman=cv_sp,
             surrogate_cv_pearson=cv_pr,
             surrogate_cv_mae_us=cv_mae,
+            calib_cv_spearman=calib_cv_sp,
+            calib_cv_pearson=calib_cv_pr,
+            calib_cv_mae_us=calib_cv_mae,
             total_mcmc_proposals=tot_proposals,
             total_mcmc_accepted=tot_accepted,
             total_pt_swaps=tot_swaps,

@@ -1,7 +1,10 @@
 // ============================================================================
-// qwen3_ops_sm86.cu — Supporting Batched Qwen3-0.6B Transformer Kernels
-// (RMSNorm, QK-Norm + NeoX RoPE + KV-Cache write, GQA Causal Attention,
-//  SwiGLU, Residual Add, FP16 Embedding & LM-Head, ULP/Error Comparator)
+// qwen3_ops_sm86.cu — Supporting Batched Qwen3 (0.6B & 8B) Transformer Kernels
+//
+// Uses position-major contiguous KV-cache layout:
+//   KV_cache[pos, layer, kv(0=K,1=V), b, kv_head, head_dim] (FP16)
+// so that all active KV state for tokens [0..pos] across all layers is ONE
+// contiguous GPU memory range — enabling <3 ms Mind-Git prefix DMA snapshots!
 // ============================================================================
 
 #include <cuda_fp16.h>
@@ -41,7 +44,6 @@ void qwen3_rmsnorm_f32(
         float v = xb[i];
         sum_sq += v * v;
     }
-    // Warp + block reduction
     __shared__ float smem[32];
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
@@ -62,24 +64,22 @@ void qwen3_rmsnorm_f32(
     }
 }
 
-// Qwen3 QK-RMSNorm + NeoX-style half-split RoPE + write K,V to KV-Cache
-// Q: [B, n_q_heads * head_dim] (in-place normalized + rotated)
-// K: [B, n_kv_heads * head_dim]
-// V: [B, n_kv_heads * head_dim]
-// K_cache, V_cache: [B, max_seq, n_kv_heads, head_dim] (half)
+// Qwen3 QK-RMSNorm + NeoX half-split RoPE + write K,V into position-major KV-Cache:
+//   KV_cache[pos, layer, kv, b, kh, d]
+//   pos_stride_elems = n_layers * 2 * B * n_kv_heads * head_dim
+//   layer_off_elems  = layer * 2 * B * n_kv_heads * head_dim
+//   kv_half_elems    = B * n_kv_heads * head_dim
 extern "C" __global__
 void qwen3_qk_norm_rope_kv(
     float* __restrict__ Q,
     const float* __restrict__ K,
     const float* __restrict__ V,
-    const float* __restrict__ q_norm_w,  // [head_dim]
-    const float* __restrict__ k_norm_w,  // [head_dim]
-    half* __restrict__ K_cache,
-    half* __restrict__ V_cache,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    half* __restrict__ kv_cache,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int max_seq, int pos, float rope_theta, float eps
+    int n_layers, int layer_idx, int pos, float rope_theta, float eps
 ) {
-    // Grid: (B, n_q_heads + n_kv_heads), Block: (head_dim) = 128 threads
     int b = blockIdx.x;
     int h = blockIdx.y;
     int d = threadIdx.x;
@@ -91,14 +91,10 @@ void qwen3_qk_norm_rope_kv(
     bool is_q = (h < n_q_heads);
     int kh = h - n_q_heads;
 
-    float val;
-    if (is_q) {
-        val = Q[((size_t)b * n_q_heads + h) * head_dim + d];
-    } else {
-        val = K[((size_t)b * n_kv_heads + kh) * head_dim + d];
-    }
+    float val = is_q
+        ? Q[((size_t)b * n_q_heads + h) * head_dim + d]
+        : K[((size_t)b * n_kv_heads + kh) * head_dim + d];
 
-    // Per-head RMSNorm across 128 dims (4 warps)
     float sq = val * val;
     int lane = d & 31;
     int warp = d >> 5;
@@ -113,39 +109,36 @@ void qwen3_qk_norm_rope_kv(
     s_buf[d] = val * inv * nw[d];
     __syncthreads();
 
-    // NeoX half-split RoPE: pairs (i, i + head_dim/2)
     int pair_idx = (d < half_d) ? d : (d - half_d);
     float freq = powf(rope_theta, -2.0f * (float)pair_idx / (float)head_dim);
     float angle = (float)pos * freq;
     float cs = cosf(angle);
     float sn = sinf(angle);
 
-    float out_v;
-    if (d < half_d) {
-        out_v = s_buf[d] * cs - s_buf[d + half_d] * sn;
-    } else {
-        out_v = s_buf[d] * cs + s_buf[d - half_d] * sn;
-    }
+    float out_v = (d < half_d)
+        ? (s_buf[d] * cs - s_buf[d + half_d] * sn)
+        : (s_buf[d] * cs + s_buf[d - half_d] * sn);
 
     if (is_q) {
         Q[((size_t)b * n_q_heads + h) * head_dim + d] = out_v;
     } else {
-        size_t kv_off = ((((size_t)b * max_seq + pos) * n_kv_heads + kh) * head_dim) + d;
-        K_cache[kv_off] = __float2half(out_v);
-        V_cache[kv_off] = __float2half(V[((size_t)b * n_kv_heads + kh) * head_dim + d]);
+        size_t kv_half = (size_t)B * n_kv_heads * head_dim;
+        size_t pos_stride = (size_t)n_layers * 2 * kv_half;
+        size_t base = (size_t)pos * pos_stride + (size_t)layer_idx * 2 * kv_half;
+        size_t elem = ((size_t)b * n_kv_heads + kh) * head_dim + d;
+        kv_cache[base + elem] = __float2half(out_v);
+        kv_cache[base + kv_half + elem] = __float2half(V[elem]);
     }
 }
 
-// Causal GQA Attention for current step `pos` (attending to 0..pos inclusive)
-// Grid: (B, n_q_heads), Block: (128) — 1 thread per head_dim element
+// Causal GQA Attention reading position-major KV-Cache for t = 0..pos inclusive
 extern "C" __global__
 void qwen3_gqa_attention(
-    float* __restrict__ out,          // [B, n_q_heads * head_dim]
-    const float* __restrict__ Q,      // [B, n_q_heads * head_dim]
-    const half* __restrict__ K_cache, // [B, max_seq, n_kv_heads, head_dim]
-    const half* __restrict__ V_cache, // [B, max_seq, n_kv_heads, head_dim]
+    float* __restrict__ out,
+    const float* __restrict__ Q,
+    const half* __restrict__ kv_cache,
     int B, int n_q_heads, int n_kv_heads, int head_dim,
-    int max_seq, int pos
+    int n_layers, int layer_idx, int pos
 ) {
     int b = blockIdx.x;
     int qh = blockIdx.y;
@@ -157,7 +150,10 @@ void qwen3_gqa_attention(
     float q_val = Q[((size_t)b * n_q_heads + qh) * head_dim + d];
     float scale = rsqrtf((float)head_dim);
 
-    // Online FlashAttention-style streaming softmax across t = 0..pos
+    size_t kv_half = (size_t)B * n_kv_heads * head_dim;
+    size_t pos_stride = (size_t)n_layers * 2 * kv_half;
+    size_t layer_base = (size_t)layer_idx * 2 * kv_half + ((size_t)b * n_kv_heads + kvh) * head_dim + d;
+
     float m_max = -1e30f;
     float l_sum = 0.0f;
     float acc = 0.0f;
@@ -167,8 +163,8 @@ void qwen3_gqa_attention(
     __shared__ float wsum[4];
 
     for (int t = 0; t <= pos; ++t) {
-        size_t kv_off = ((((size_t)b * max_seq + t) * n_kv_heads + kvh) * head_dim) + d;
-        float k_val = __half2float(K_cache[kv_off]);
+        size_t k_off = (size_t)t * pos_stride + layer_base;
+        float k_val = __half2float(kv_cache[k_off]);
         float prod = q_val * k_val;
         for (int off = 16; off > 0; off >>= 1)
             prod += __shfl_xor_sync(0xffffffffu, prod, off);
@@ -181,7 +177,7 @@ void qwen3_gqa_attention(
         float alpha = expf(m_max - new_m);
         float p = expf(score - new_m);
         l_sum = l_sum * alpha + p;
-        float v_val = __half2float(V_cache[kv_off]);
+        float v_val = __half2float(kv_cache[k_off + kv_half]);
         acc = acc * alpha + p * v_val;
         m_max = new_m;
     }
@@ -214,36 +210,43 @@ void qwen3_residual_add(
     x[i] += delta[i];
 }
 
-// Batched FP16 LM-Head: logits[B, V] = X[B, H] @ W_lm_f16[V, H]^T
-// Grid: ((V + 3) / 4, B), Block: (128) -> 1 warp per vocab row
 extern "C" __global__
 void qwen3_lm_head_f16(
-    float* __restrict__ logits,       // [B, V]
-    const half* __restrict__ W_lm,    // [V, H]
-    const float* __restrict__ X,      // [B, H]
+    float* __restrict__ logits,
+    const half* __restrict__ W_lm,
+    const float* __restrict__ X,
     int B, int V, int H
 ) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int v = blockIdx.x * 4 + warp;
-    int b = blockIdx.y;
-    if (v >= V || b >= B) return;
+    if (v >= V || B <= 0 || B > 16) return;
 
-    const half* w_row = W_lm + (size_t)v * H;
-    const float* x_row = X + (size_t)b * H;
+    const half2* w_row2 = reinterpret_cast<const half2*>(W_lm + (size_t)v * H);
+    const int H2 = H >> 1;
 
-    float sum = 0.0f;
-    for (int k = lane; k < H; k += 32) {
-        sum = fmaf(__half2float(w_row[k]), x_row[k], sum);
+    float sum[16];
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) sum[b] = 0.0f;
+
+    for (int k = lane; k < H2; k += 32) {
+        float2 wf = __half22float2(w_row2[k]);
+        for (int b = 0; b < B; ++b) {
+            float2 xf = reinterpret_cast<const float2*>(X + (size_t)b * H)[k];
+            sum[b] = fmaf(wf.x, xf.x, sum[b]);
+            sum[b] = fmaf(wf.y, xf.y, sum[b]);
+        }
     }
-    for (int off = 16; off > 0; off >>= 1)
-        sum += __shfl_xor_sync(0xffffffffu, sum, off);
-    if (lane == 0) {
-        logits[(size_t)b * V + v] = sum;
+    for (int b = 0; b < B; ++b) {
+        float s = sum[b];
+        for (int off = 16; off > 0; off >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) {
+            logits[(size_t)b * V + v] = s;
+        }
     }
 }
 
-// Argmax per batch item: Grid: (B), Block: (256)
 extern "C" __global__
 void qwen3_argmax_f32(
     int* __restrict__ out_tokens,
@@ -286,14 +289,12 @@ void qwen3_argmax_f32(
     }
 }
 
-// Fast GPU ULP / Relative Error Judge Comparator
-// Computes max_abs_err, max_rel_err, nan_count, and mismatch_count on GPU
 extern "C" __global__
 void spec_sass_judge_compare(
     const float* __restrict__ Y_mut,
     const float* __restrict__ Y_ref,
     int n,
-    float* __restrict__ out_stats  // [4]: max_abs, max_rel, max_ref, nan_or_inf_count
+    float* __restrict__ out_stats
 ) {
     float max_abs = 0.0f;
     float max_ref = 0.0f;
