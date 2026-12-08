@@ -910,7 +910,7 @@ class SM86CubinMutator:
             ctrl = ControlWord.decode_hi(hi)
 
             if fault_kind == "strip_lds_wait":
-                # Strip ONLY LDS scoreboard wait bits on FFMA consumers (Opus 5.5 exact scenario!)
+                # Strip ONLY LDS scoreboard wait bits on FFMA consumers (pure silent FP RAW corruption)
                 # Preserve ctrl.stall & ctrl.yield_hint so fixed-latency IMAD.WIDE->LDG address
                 # producers straddling this FFMA remain 100% legal (zero misaligned-address traps).
                 if ins.op.startswith("FFMA") and (ctrl.wait & lds_only_mask) != 0:

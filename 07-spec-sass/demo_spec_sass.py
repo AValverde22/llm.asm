@@ -10,7 +10,7 @@ Dedicated Dual-GPU Architecture under CUDA_VISIBLE_DEVICES=0,1 (48.2 GiB VRAM, 1
   - GPU 1 (device 1, 82/82 SMs Dedicated Evolution Engine):
       Hardware-Grounded 24-Feature Potts/Ising Surrogate + 2,048-Replica GPU Parallel
       Tempering MCMC + ABBA SASS Evaluator running CONCURRENTLY with GPU 0 live decode!
-  - Cross-Card Transferability ("Перекрёстный такт", Astra Round 2):
+  - Cross-Card Transferability:
       Verifies evolved SM86 champion via 6-round ABBA on physical GPU 1 AND 6-round BAAB
       on physical GPU 0 (+ warmed A/A noise floors on both cards!).
 
@@ -324,7 +324,7 @@ def run_demo(args: argparse.Namespace) -> int:
     )
 
     # ------------------------------------------------------------------
-    # STAGE 2: CROSS-CARD PHYSICAL SILICON TRANSFERABILITY ("Перекрёстный такт")
+    # STAGE 2: CROSS-CARD PHYSICAL SILICON TRANSFERABILITY
     #   6-round ABBA on physical GPU 1 + 6-round BAAB on physical GPU 0
     #   + Warmed A/A noise floors on BOTH cards + 4/82-SM Judge proof on GPU 0!
     # ------------------------------------------------------------------

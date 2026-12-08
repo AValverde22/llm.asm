@@ -1,6 +1,6 @@
-# SPEC-SASS — Dual-GPU Live Self-Optimizing SM86 SASS + 1/64 Speculative Judge + Active-Prefix Mind-Git Rollback
+# SPEC-SASS - Dual-GPU Live Self-Optimizing SM86 SASS + 1/64 Speculative Judge + Active-Prefix Mind-Git Rollback
 
-**Flagship #1** from the 9-agent systems × AI council (`THERMO-SASS × DRAFT-KERNEL × Mind-Git #8 × GPU Jail #12`), built and verified live on **2× NVIDIA GeForce RTX 3090 (Ampere SM86 / GA102, `CUDA_VISIBLE_DEVICES=0,1`, 48.2 GiB VRAM, 164 SMs)** inside `alesha-pro/llm.asm`.
+Live runtime SM86 binary SASS optimizer with hardware-isolated verification and sub-millisecond KV-cache rollback, built and verified on **2x NVIDIA GeForce RTX 3090 (Ampere SM86 / GA102, `CUDA_VISIBLE_DEVICES=0,1`, 48.2 GiB VRAM, 164 SMs)** inside `alesha-pro/llm.asm`.
 
 ## Dual-GPU Hardware Architecture (`CUDA_VISIBLE_DEVICES=0,1`)
 
@@ -24,13 +24,13 @@
    - Position-major contiguous KV-cache `[max_seq, n_layers, 2, B, n_kv_heads, head_dim]` (FP16) so Active-Prefix Mind-Git snapshots and restores **only `[0..pos]`** in ONE contiguous PCIe DMA (`3.32–3.36 ms` for `41.6 MB` on 36-layer Qwen3-8B; `2.59–2.61 ms` for `32.4 MB` on 28-layer Qwen3-0.6B — **5.4×–6.9× faster** than full-buffer rollback!).
    - Streaming single-file & sharded safetensors -> native GGML `Q4_K` quantizer supporting both **Qwen3-8B** (`/mnt/ssd/models/Qwen3-8B/bf16`) and **Qwen3-0.6B** (`/mnt/ssd/models/qwen3-0.6b/bf16`), plus batched `half2` `qwen3_lm_head_f16` (`8×` DRAM reduction).
 4. **Live Fault Injection & Cross-Card Silicon Transferability (`demo_spec_sass.py`)**
-   - Verifies evolved SM86 binaries across BOTH physical GA102 dies (**Astra Round 2 "Перекрёстный такт"**: 6-round ABBA on GPU 1 + 6-round inverted BAAB on GPU 0 + warmed A/A noise floors on both cards).
+   - Verifies evolved SM86 binaries across BOTH physical GA102 dies (6-round ABBA on GPU 1 + 6-round inverted BAAB on GPU 0 + warmed A/A noise floors on both cards).
    - Live pure-LDS-barrier fault injection (`strip_lds_wait` preserving fixed-latency address stalls -> `ZERO` CUDA traps, pure silent FP RAW corruption) caught by the 4/82-SM Judge, banned, rolled back in `2.61–3.36 ms`, replayed cleanly, and proven **100% BIT-EXACT** on both Token Stream SHA-256 and Active KV-Cache SHA-256.
 
 ## Build & Run (2× RTX 3090 SM86, `CUDA_VISIBLE_DEVICES=0,1`)
 
 ```bash
-cd /mnt/nvme/projects/spec-sass/src
+cd 07-spec-sass
 make clean && make -j4
 
 # Full 7-test Dual-GPU verification suite (~7.2 s)
@@ -63,7 +63,7 @@ CUDA_VISIBLE_DEVICES=0,1 python3 demo_spec_sass.py --model 0.6b --plain
 
 Measured on **2× NVIDIA GeForce RTX 3090 (SM86, 82 SMs each)** with both cards 100% dedicated (`report.json` artifacts: `/mnt/nvme/projects/spec-sass/runs/20261208T063114Z-dualgpu-8b/report.json` and `/mnt/nvme/projects/spec-sass/runs/20261208T063144Z-dualgpu-0.6b/report.json`).
 
-### 1. Cross-Card Physical Transferability ("Перекрёстный такт", `Q4_K` GEMM `4096×4096`, `B=8`)
+### 1. Cross-Card Physical Transferability (`Q4_K` GEMM `4096x4096`, `B=8`)
 
 | Comparison (6 rounds × 80 iters) | GPU 1 `0000:81:00.0` (ABBA, A/A = `0.000%`) | GPU 0 `0000:41:00.0` (BAAB, A/A = `0.000%`) | Bit-Exact |
 |---|---|---|---|
