@@ -41,10 +41,11 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
-# SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
-# SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
-# FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
-#   make BUILD=build-sse2 SSE2=1 os
+# SSE2=1: x86-64 BASELINE build of Linux CPU inference and the bare-metal OS.
+# Uses shared/matmul_sse2.asm and does not require AVX/AVX2/FMA/F16C.
+# Linux inference target: Qwen3-0.6B only.
+#   make BUILD=build-sse2 SSE2=1 inference
+#   make BUILD=build-sse2 SSE2=1 isa-check
 SSE2    ?= 0
 ifeq ($(SSE2),1)
 FAST_Q8 := 1
@@ -84,7 +85,7 @@ CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -96,7 +97,7 @@ TEST_Q8R := $(BUILD)/test_q8r
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(BUILD)/$(MATMUL_SRC).o \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/pretok.o \
@@ -190,10 +191,10 @@ $(FAST_Q8_STAMP): | $(BUILD)
 $(CHAT_SESSIONS_STAMP): | $(BUILD)
 	rm -f $(BUILD)/.chat_sessions_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
@@ -299,11 +300,11 @@ os-iso: $(OS_ELF)
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
-#   SSE2=1: the Phase 2 kernel against the x86-64 SSE2 profile
+#   SSE2=1: the Phase 1 Linux engine and Phase 2 kernel against x86-64 SSE2
 # need-isa comes first, so a run without AVX1=1 / SSE2=1 stops before it rebuilds anything
 ifeq ($(SSE2),1)
-isa-check: need-isa $(OS_ELF)
-	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
+isa-check: need-isa $(TARGET) $(OS_ELF)
+	python3 scripts/check_isa.py --profile sse2 $(TARGET) $(OS_ELF)
 else
 isa-check: need-isa $(TARGET) $(OS_ELF)
 	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF)

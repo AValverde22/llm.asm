@@ -262,6 +262,27 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 - `make test-q4 AVX1=1` (and `SSE2=1`) also stops: the Q4_0 / Q4_K kernels stay AVX2-only and are compiled out of those builds. A v4 Q4 `.asmbin` is rejected at load time (`model_init`); v1/v2 Q8_0 still load.
 - Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
 
+## SSE2 build for the x86-64 baseline (`SSE2=1`)
+
+The Linux inference engine also has a baseline build for older 64-bit CPUs without AVX. It uses the SSE2 Q8_0 matmul implementation, scalar/per-token prefill and the SSE2 math paths. It supports Qwen3 `.asmbin` v1/v2 Q8_0 models; Q4 and Qwen3.5 are not supported in this build.
+
+On Debian, install the assembler and linker tools, then build into a separate directory so the default AVX build stays untouched:
+
+```bash
+sudo apt install make nasm binutils python3
+make BUILD=build-toshiba SSE2=1 inference
+make BUILD=build-toshiba SSE2=1 isa-check
+```
+
+Run a short, low-context inference first:
+
+```bash
+./build-toshiba/asm-llm -m models/qwen3-0.6b-q8_0.asmbin \
+  -p "What is Linux?" -n 32 -c 1024 -t 2
+```
+
+The SSE2 binary follows the x86-64 baseline and does not use AVX, FMA or F16C. Expect generation to be much slower than the benchmark figures published for newer CPUs; those results do not describe this laptop.
+
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)
 
 **1. Technical explanation:**

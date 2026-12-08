@@ -10,6 +10,12 @@ default rel
 
 %include "constants.inc"
 %include "isa.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 extern g_ctx
 extern sys_openat_wr
@@ -39,11 +45,13 @@ extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
 
-; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
+; The SSE2 build targets the x86-64 baseline. The other builds require AVX state.
+%if SSE2 == 0
 %if AVX1
 CPU_NEED_ECX equ 0x18080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28)
 %else
 CPU_NEED_ECX equ 0x38001000             ; FMA(12) | OSXSAVE(27) | AVX(28) | F16C(29)
+%endif
 %endif
 
 section .text
@@ -56,6 +64,7 @@ _start:
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; 16-byte align stack for all calls
 
+%if SSE2 == 0
     ; Require the build's instruction sets with YMM state enabled by the OS
     ;   default: AVX2 + FMA + F16C      AVX1=1: AVX + SSSE3 + SSE4.1
     xor     eax, eax
@@ -83,6 +92,7 @@ _start:
     cpuid
     test    ebx, 0x20                   ; AVX2(5)
     jz      .err_cpu
+%endif
 %endif
 
     ; Initialize default CLI options
@@ -1151,13 +1161,17 @@ msg_err_missing_value: db "error: missing value for ", 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 msg_err_prompt_long: db "error: prompt too long: its tokens do not fit in 8192 (MAX_PROMPT_TOKENS)", 10, 0
-%if AVX1
+%if SSE2
+msg_err_cpu:    db "error: CPU does not meet the x86-64 SSE2 baseline", 10, 0
+%elif AVX1
 msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
 %else
 msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
 %endif
 msg_usage:
-%if AVX1
+%if SSE2
+    db "asm-llm (pure x86-64 SSE2 Qwen3-0.6B Q8_0, zero libc)", 10
+%elif AVX1
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
 %else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
