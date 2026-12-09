@@ -647,12 +647,32 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .chk_status
+    jz      .chk_chart
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
     call    write_cstr
+    jmp     .repl_loop
+
+.chk_chart:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_chart]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_status
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_chart_title]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_chart_data]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
     jmp     .repl_loop
 
     ; Read-only readiness query for COM1 clients. This dispatch is reachable
@@ -2786,21 +2806,24 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 %endif
 
 msg_prompt_lbl: db "Prompt: ", 0
+msg_repl_help:  db 10
+                db "================== asm-llm | CHAT ==================", 10
+                db "Escribe tu mensaje y pulsa Enter.", 10
+                db "Chat: /clear /more /think /nothink", 10
+                db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
+                db "Visual: /chart muestra un grafico ASCII de ejemplo", 10
+                db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
 %if MAX_CHAT_SESSIONS > 1
-msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
+                db "Sesiones: /new /sessions /use N", 10
+%endif
 %if TLOG
-                db " /tlog"
+                db "Registro de tokens: /tlog", 10
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
-%else
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
-%if TLOG
-                db ", /tlog"
-%endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
-%endif
-                db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
-                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
+                db "=====================================================", 10, 0
+msg_chart_title: db 10, "GRAFICO DE EJEMPLO  (# = 1 unidad)", 10, 0
+msg_chart_data:  db "Ene | ####     4", 10
+                 db "Feb | #######  7", 10
+                 db "Mar | ##       2", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
@@ -2895,6 +2918,7 @@ cmd_turbo:      db "/turbo", 0
 cmd_turbo_on:   db "on", 0
 cmd_turbo_off:  db "off", 0
 cmd_help:       db "/help", 0
+cmd_chart:      db "/chart", 0
 cmd_more:       db "/more", 0
 
 key_prompt:       db "prompt", 0

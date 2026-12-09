@@ -17,7 +17,7 @@ A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** dire
 
 ## Prerequisites
 
-- x86-64 CPU with **AVX2 + FMA + F16C**, or AVX + SSE4.1 only with `make os AVX1=1` (Sandy / Ivy Bridge; see [Phase 1: AVX1 build](../01-qwen3-inference/README.md#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
+- x86-64 CPU. The default build needs **AVX2 + FMA + F16C**; `AVX1=1` supports AVX + SSE4.1, and `SSE2=1` supports the x86-64 SSE2 baseline without AVX. The SSE2 build is intended for older CPUs such as the Intel Core i5-450M in the Toshiba Satellite L635; it uses the Qwen3-0.6B kernel, not Qwen3.5.
 - Core build & QEMU KVM:
   ```bash
   sudo apt install nasm binutils qemu-system-x86
@@ -27,6 +27,21 @@ A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** dire
   sudo apt install grub-pc-bin grub-efi-amd64-bin grub-common mtools xorriso
   ```
 - An exported `models/qwen3-0.6b-q8_0.asmbin` file (`--scale-dtype fp16` v2 recommended, or legacy v1 `--scale-dtype fp32`; see [Phase 1 setup](../01-qwen3-inference/README.md#1-download-qwenqwen3-06b)).
+
+### Toshiba Satellite L635 (SSE2, boot without Debian)
+
+The CPU bare-metal kernel has an SSE2 build. It starts through GRUB and then runs its own kernel directly on the hardware; Debian is not part of the booted system. Build the image on Debian (or another Linux machine) after the model has been exported:
+
+```bash
+sudo apt install nasm binutils grub-pc-bin grub-efi-amd64-bin grub-common mtools xorriso
+make BUILD=build-toshiba SSE2=1 os
+make BUILD=build-toshiba SSE2=1 isa-check
+make BUILD=build-toshiba SSE2=1 os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
+```
+
+`isa-check` should report `0 beyond SSE2` for both the Linux engine and the bare-metal kernel. The ISO is written to `build-toshiba/asm-llm-os.iso` and contains GRUB, the kernel, and the model, so it can be booted without the internal disk. Use Rufus on another computer to write that ISO to a USB drive; when prompted, choose **ISO Image mode**. In the Toshiba boot menu, choose the USB device. This test boots from USB and does not repartition or erase the Debian disk. To return to Debian, remove the USB and restart.
+
+The model needs substantial RAM and inference on the i5-450M will be slow. The laptop's 4 GiB is above the model's roughly 614 MiB file size, but the kernel, runtime workspace, and conversation cache also use RAM; keep the initial context and generated answer short. The bare-metal path is experimental on this specific laptop and should first be tried from USB, not installed over Debian.
 
 ---
 
@@ -167,6 +182,8 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 
 | Command | Action |
 |---|---|
+| `/help` | Show the organized chat command menu |
+| `/chart` | Draw a small colored ASCII bar-chart example in the text console |
 | `/clear`, `/reset` | Clear the current session's conversation history and return its KV blocks to the pool |
 | `/more` | Continue a reply that was cut at `max_tokens` (the cut leaves the assistant turn open; any other input closes it first). Prints a hint when a reply is cut; "nothing to continue" otherwise |
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
