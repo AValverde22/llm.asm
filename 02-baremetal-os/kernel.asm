@@ -368,6 +368,9 @@ kernel_main:
     call    model_init
     test    rax, rax
     js      .err_model
+    mov     rax, [rel g_ctx + CTX_MAX_SEQ]
+    mov     [rel g_ctx_boot_max_seq], rax
+    mov     [rel opt_ctx_len], rax
 %ifdef QWEN35
     cmp     dword [rel opt_taps], 0
     je      .no_taps
@@ -661,7 +664,7 @@ kernel_main:
     lea     rsi, [rel cmd_chart]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_status
+    jz      .chk_max_runtime
     test    rdx, rdx
     jz      .chart_default
     mov     rdi, rdx
@@ -728,6 +731,108 @@ kernel_main:
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_chart_usage]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+
+.chk_max_runtime:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_max]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_ctx_runtime
+    test    rdx, rdx
+    jz      .max_usage
+    mov     rdi, rdx
+    call    parse_u64
+    test    rax, rax
+    jz      .max_usage
+    cmp     rax, MAX_GEN_TOKENS
+    ja      .max_usage
+    cmp     byte [rdi], 0
+    jne     .max_usage
+    mov     [rel opt_max_tok], rax
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_max_set]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_max_tok]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+.max_usage:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_max_usage]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+
+.chk_ctx_runtime:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_ctx]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_status
+    test    rdx, rdx
+    jz      .ctx_usage
+    mov     rdi, rdx
+    call    parse_u64
+    cmp     rax, 128
+    jb      .ctx_usage
+    cmp     rax, [rel g_ctx_boot_max_seq]
+    ja      .ctx_usage
+    cmp     byte [rdi], 0
+    jne     .ctx_usage
+    cmp     qword [rel g_chat_pos], 0
+    jne     .ctx_clear_required
+    cmp     qword [rel g_trunc_pos], 0
+    jne     .ctx_clear_required
+    mov     [rel g_ctx + CTX_MAX_SEQ], rax
+    mov     [rel opt_ctx_len], rax
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_set]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+.ctx_usage:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_usage]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx_boot_max_seq]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_usage_end]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+.ctx_clear_required:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_clear]
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
@@ -2918,6 +3023,7 @@ msg_repl_help:  db 10
                 db "================== asm-llm | CHAT ==================", 10
                 db "Escribe tu mensaje y pulsa Enter.", 10
                 db "Chat: /clear /more /think /nothink", 10
+                db "Ajustes: /max N /ctx N (ctx requiere /clear)", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
                 db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
@@ -2933,6 +3039,12 @@ msg_chart_row1:  db "Dato 1 (", 0
 msg_chart_row2:  db "Dato 2 (", 0
 msg_chart_row3:  db "Dato 3 (", 0
 msg_chart_usage: db "Uso: /chart N,N,N  (tres valores enteros de 0 a 40)", 10, 0
+msg_max_usage:   db "Uso: /max N  (1..8192 tokens por respuesta)", 10, 0
+msg_max_set:     db "Limite de salida actualizado: ", 0
+msg_ctx_usage:   db "Uso: /ctx N  (128..", 0
+msg_ctx_usage_end: db ")", 10, 0
+msg_ctx_set:     db "Contexto actualizado: ", 0
+msg_ctx_clear:   db "Usa /clear antes de cambiar el contexto.", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
@@ -3028,6 +3140,8 @@ cmd_turbo_on:   db "on", 0
 cmd_turbo_off:  db "off", 0
 cmd_help:       db "/help", 0
 cmd_chart:      db "/chart", 0
+cmd_max:        db "/max", 0
+cmd_ctx:        db "/ctx", 0
 cmd_more:       db "/more", 0
 
 key_prompt:       db "prompt", 0
@@ -3139,3 +3253,4 @@ cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
 alignb 8
 chart_values:    resq 3
+g_ctx_boot_max_seq: resq 1
