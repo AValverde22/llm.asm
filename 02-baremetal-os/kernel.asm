@@ -61,6 +61,7 @@ extern serial_putc
 extern vga_clear
 extern fb_init
 extern vga_set_color
+extern console_putc
 ; optional token log (make TLOG=1); without it none of its hooks below exist
 %ifndef TLOG
 %define TLOG 0
@@ -658,9 +659,21 @@ kernel_main:
 .chk_chart:
     mov     rdi, r12
     lea     rsi, [rel cmd_chart]
-    call    str_eq
+    call    cmd_eq_or_args
     test    eax, eax
     jz      .chk_status
+    test    rdx, rdx
+    jz      .chart_default
+    mov     rdi, rdx
+    call    parse_chart_values
+    test    eax, eax
+    jz      .chart_usage
+    jmp     .chart_draw
+.chart_default:
+    mov     qword [rel chart_values], 4
+    mov     qword [rel chart_values + 8], 7
+    mov     qword [rel chart_values + 16], 2
+.chart_draw:
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
     mov     edi, 1
@@ -668,8 +681,53 @@ kernel_main:
     call    write_cstr
     mov     dil, VGA_ATTR_GREEN
     call    vga_set_color
+    xor     ebx, ebx
+.chart_row:
     mov     edi, 1
-    lea     rsi, [rel msg_chart_data]
+    cmp     ebx, 0
+    jne     .chart_row2
+    lea     rsi, [rel msg_chart_row1]
+    jmp     .chart_row_label
+.chart_row2:
+    cmp     ebx, 1
+    jne     .chart_row3
+    lea     rsi, [rel msg_chart_row2]
+    jmp     .chart_row_label
+.chart_row3:
+    lea     rsi, [rel msg_chart_row3]
+.chart_row_label:
+    call    write_cstr
+    mov     edi, 1
+    lea     rax, [rel chart_values]
+    mov     rsi, [rax + rbx*8]
+    call    write_u64
+    mov     dil, ' '
+    call    console_putc
+    lea     rax, [rel chart_values]
+    mov     r13, [rax + rbx*8]
+.chart_bar:
+    test    r13, r13
+    jz      .chart_bar_done
+    mov     dil, '#'
+    call    console_putc
+    dec     r13
+    jmp     .chart_bar
+.chart_bar_done:
+    mov     dil, ')'
+    call    console_putc
+    mov     dil, 10
+    call    console_putc
+    inc     ebx
+    cmp     ebx, 3
+    jb      .chart_row
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+.chart_usage:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_chart_usage]
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
@@ -2063,6 +2121,56 @@ cmd_eq_or_args:
     pop     rbx
     ret
 
+; Parse exactly three comma-separated unsigned values, each clamped to 40.
+; int parse_chart_values(const char *args in rdi) -> eax = 1 on success.
+parse_chart_values:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    xor     ebx, ebx
+.value:
+    xor     r13d, r13d
+    xor     ecx, ecx                    ; require at least one digit
+.digits:
+    movzx   eax, byte [r12]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .digits_done
+    imul    r13, r13, 10
+    add     r13, rax
+    cmp     r13, 40
+    jbe     .digit_capped
+    mov     r13, 40
+.digit_capped:
+    inc     r12
+    inc     ecx
+    jmp     .digits
+.digits_done:
+    test    ecx, ecx
+    jz      .invalid
+    lea     rax, [rel chart_values]
+    mov     [rax + rbx*8], r13
+    inc     ebx
+    cmp     ebx, 3
+    jae     .last_value
+    cmp     byte [r12], ','
+    jne     .invalid
+    inc     r12
+    jmp     .value
+.last_value:
+    cmp     byte [r12], 0
+    jne     .invalid
+    mov     eax, 1
+    jmp     .done
+.invalid:
+    xor     eax, eax
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; Boot Banner Printer (80-column clean, colored on VGA + crisp text on COM1)
 ; ============================================================================
@@ -2811,7 +2919,7 @@ msg_repl_help:  db 10
                 db "Escribe tu mensaje y pulsa Enter.", 10
                 db "Chat: /clear /more /think /nothink", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
-                db "Visual: /chart muestra un grafico ASCII de ejemplo", 10
+                db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
                 db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
 %if MAX_CHAT_SESSIONS > 1
                 db "Sesiones: /new /sessions /use N", 10
@@ -2820,10 +2928,11 @@ msg_repl_help:  db 10
                 db "Registro de tokens: /tlog", 10
 %endif
                 db "=====================================================", 10, 0
-msg_chart_title: db 10, "GRAFICO DE EJEMPLO  (# = 1 unidad)", 10, 0
-msg_chart_data:  db "Ene | ####     4", 10
-                 db "Feb | #######  7", 10
-                 db "Mar | ##       2", 10, 0
+msg_chart_title: db 10, "GRAFICO ASCII  (cada # representa una unidad; maximo 40)", 10, 0
+msg_chart_row1:  db "Dato 1 (", 0
+msg_chart_row2:  db "Dato 2 (", 0
+msg_chart_row3:  db "Dato 3 (", 0
+msg_chart_usage: db "Uso: /chart N,N,N  (tres valores enteros de 0 a 40)", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
@@ -3028,3 +3137,5 @@ opt_prompt_buf:   resb CMDLINE_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
+alignb 8
+chart_values:    resq 3
