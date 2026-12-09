@@ -321,6 +321,8 @@ vga_emit_ascii:
     ; Word wrap: if the next non-space glyph would land in the last usable
     ; column, move the word it belongs to down as a whole instead of leaving
     ; a fragment at the right edge ("crops" must not become "c" + "rops").
+    cmp     byte [rel line_edit_active], 0
+    jne     .no_word_wrap
     cmp     al, ' '
     je      .no_word_wrap
     cmp     dword [rel vga_col], VGA_COLS - 2
@@ -736,6 +738,18 @@ ps2_try_getc:
     je      .altgr_off
     cmp     al, 0x48                    ; E0 48: Up make
     je      .key_up
+    cmp     al, 0x50                    ; E0 50: Down make
+    je      .key_down
+    cmp     al, 0x4B                    ; E0 4B: Left make
+    je      .key_left
+    cmp     al, 0x4D                    ; E0 4D: Right make
+    je      .key_right
+    cmp     al, 0x47                    ; E0 47: Home make
+    je      .key_home
+    cmp     al, 0x4F                    ; E0 4F: End make
+    je      .key_end
+    cmp     al, 0x53                    ; E0 53: Delete make
+    je      .key_delete
     jmp     .none                      ; ignore other extended keys and releases
 .ext_prefix:
     mov     byte [rel ps2_extended], 1
@@ -745,6 +759,24 @@ ps2_try_getc:
     jmp     .none
 .key_up:
     mov     eax, KEY_UP
+    ret
+.key_down:
+    mov     eax, KEY_DOWN
+    ret
+.key_left:
+    mov     eax, KEY_LEFT
+    ret
+.key_right:
+    mov     eax, KEY_RIGHT
+    ret
+.key_home:
+    mov     eax, KEY_HOME
+    ret
+.key_end:
+    mov     eax, KEY_END
+    ret
+.key_delete:
+    mov     eax, KEY_DELETE
     ret
 .altgr_on:
     mov     byte [rel ps2_altgr], 1
@@ -861,9 +893,13 @@ console_readline:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    push    r15
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    xor     r14d, r14d                  ; cursor byte offset = 0
+    mov     byte [rel line_edit_active], 1
     mov     byte [rel readline_dead_key], 0
 
 .poll:
@@ -882,6 +918,16 @@ console_readline:
 .got_char:
     cmp     eax, KEY_UP
     je      .history_up
+    cmp     eax, KEY_LEFT
+    je      .cursor_left
+    cmp     eax, KEY_RIGHT
+    je      .cursor_right
+    cmp     eax, KEY_HOME
+    je      .cursor_home
+    cmp     eax, KEY_END
+    je      .cursor_end
+    cmp     eax, KEY_DELETE
+    je      .cursor_delete
     cmp     eax, KEY_LATAM_NTILDE
     je      .insert_ntilde
     cmp     eax, KEY_LATAM_NTILDE_UP
@@ -987,6 +1033,27 @@ console_readline:
 .set_dead_diaeresis:
     mov     byte [rel readline_dead_key], 2
     jmp     .poll
+.cursor_left:
+    test    r14, r14
+    jz      .poll
+    call    .line_step_left
+    jmp     .poll
+.cursor_right:
+    call    .line_step_right
+    jmp     .poll
+.cursor_home:
+    test    r14, r14
+    jz      .poll
+    call    .line_step_left
+    jmp     .cursor_home
+.cursor_end:
+    cmp     r14, rbx
+    jae     .poll
+    call    .line_step_right
+    jmp     .cursor_end
+.cursor_delete:
+    call    .line_delete_at_cursor
+    jmp     .poll
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
@@ -1019,6 +1086,7 @@ console_readline:
     jmp     .history_copy
 .history_done:
     mov     rbx, rcx
+    mov     r14, rbx
     jmp     .poll
 
 .not_lf_after_cr:
@@ -1038,30 +1106,18 @@ console_readline:
     ; Accept printable ASCII & UTF-8 bytes >= 0x20
     cmp     eax, 0x20
     jb      .poll
-    cmp     rbx, r13
-    jae     .poll
-
-    mov     [r12 + rbx], al
-    inc     rbx
-    mov     edi, eax
-    call    console_putc
+    mov     [rel line_insert_byte], al
+    mov     byte [rel line_insert_byte + 1], 0
+    lea     rsi, [rel line_insert_byte]
+    call    .line_insert_bytes
     jmp     .poll
 
 .got_bs:
     mov     byte [rel readline_dead_key], 0
-    test    rbx, rbx
+    test    r14, r14
     jz      .poll
-    dec     rbx
-    ; Echo "\b \b" to COM1 and '\b' to VGA
-    mov     al, 8
-    call    serial_putc
-    mov     al, ' '
-    call    serial_putc
-    mov     al, 8
-    call    serial_putc
-    mov     dil, 8
-    call    vga_putc_utf8
-    call    vga_update_cursor
+    call    .line_step_left
+    call    .line_delete_at_cursor
     jmp     .poll
 
 .got_cr:
@@ -1081,6 +1137,14 @@ console_readline:
     mov     byte [rel readline_dead_key], 0
     call    .append_utf8
 .enter_no_dead:
+    ; Accept the complete input even if the caret was in its middle.
+.enter_move_to_end:
+    cmp     r14, rbx
+    jae     .enter_at_end
+    call    .line_step_right
+    jmp     .enter_move_to_end
+.enter_at_end:
+    mov     byte [rel line_edit_active], 0
     mov     byte [r12 + rbx], 0
     test    rbx, rbx
     jz      .history_saved
@@ -1096,39 +1160,234 @@ console_readline:
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
     ret
 
 .append_utf8:
-    push    rsi
-    mov     al, [rsi]
-    test    al, al
-    jz      .append_utf8_done
-    lea     rax, [rbx + 2]
+    jmp     .line_insert_bytes
+
+; Insert the NUL-terminated byte string at the cursor, redraw the suffix, then
+; return the display cursor to the insertion point.
+.line_insert_bytes:
+    push    r15
+    mov     [rel line_insert_src], rsi
+    xor     ecx, ecx
+.insert_measure:
+    mov     rsi, [rel line_insert_src]
+    cmp     byte [rsi + rcx], 0
+    je      .insert_measured
+    inc     rcx
+    jmp     .insert_measure
+.insert_measured:
+    test    rcx, rcx
+    jz      .insert_done
+    mov     [rel line_insert_len], rcx
+    lea     rax, [rbx + rcx]
     cmp     rax, r13
-    ja      .append_utf8_done
-.append_utf8_loop:
-    mov     al, [rsi]
-    test    al, al
-    jz      .append_utf8_done
-    mov     [r12 + rbx], al
-    inc     rbx
-    movzx   edi, al
-    push    rsi
-    call    console_putc
-    pop     rsi
-    inc     rsi
-    jmp     .append_utf8_loop
-.append_utf8_done:
+    ja      .insert_done
+
+    ; Shift the byte tail backward so multibyte UTF-8 stays intact.
+    mov     rdx, rbx
+.insert_shift:
+    cmp     rdx, r14
+    jbe     .insert_copy
+    dec     rdx
+    mov     al, [r12 + rdx]
+    mov     rcx, rdx
+    add     rcx, [rel line_insert_len]
+    mov     [r12 + rcx], al
+    jmp     .insert_shift
+.insert_copy:
+    xor     ecx, ecx
+.insert_copy_loop:
+    cmp     rcx, [rel line_insert_len]
+    jae     .insert_copy_done
+    mov     rsi, [rel line_insert_src]
+    mov     al, [rsi + rcx]
+    mov     rdx, r14
+    add     rdx, rcx
+    mov     [r12 + rdx], al
+    inc     rcx
+    jmp     .insert_copy_loop
+.insert_copy_done:
+    mov     rax, [rel line_insert_len]
+    add     rbx, rax
+    add     r14, rax
     mov     byte [r12 + rbx], 0
-    pop     rsi
+
+    ; Echo just the inserted bytes at the current screen cursor.
+    xor     ecx, ecx
+.insert_echo:
+    cmp     rcx, [rel line_insert_len]
+    jae     .insert_redraw
+    mov     rsi, [rel line_insert_src]
+    movzx   edi, byte [rsi + rcx]
+    push    rcx
+    call    console_putc
+    pop     rcx
+    inc     rcx
+    jmp     .insert_echo
+.insert_redraw:
+    mov     byte [rel line_clear_tail], 0
+    call    .line_redraw_tail
+.insert_done:
+    pop     r15
+    ret
+
+; Return the UTF-8 sequence length at r14 in ecx (malformed bytes count as 1).
+.line_utf8_len_at_cursor:
+    movzx   eax, byte [r12 + r14]
+    cmp     al, 0xC0
+    jb      .utf8_one
+    cmp     al, 0xE0
+    jb      .utf8_two
+    cmp     al, 0xF0
+    jb      .utf8_three
+    mov     ecx, 4
+    ret
+.utf8_three:
+    mov     ecx, 3
+    ret
+.utf8_two:
+    mov     ecx, 2
+    ret
+.utf8_one:
+    mov     ecx, 1
+    ret
+
+; Move one Unicode character to the left in both the VGA and serial cursor.
+.line_step_left:
+    test    r14, r14
+    jz      .line_step_left_done
+    dec     r14
+.line_left_utf8:
+    test    r14, r14
+    jz      .line_left_screen
+    mov     al, [r12 + r14]
+    and     al, 0xC0
+    cmp     al, 0x80
+    jne     .line_left_screen
+    dec     r14
+    jmp     .line_left_utf8
+.line_left_screen:
+    call    .line_screen_left
+.line_step_left_done:
+    ret
+
+; Emit one existing character to advance the visible cursor without changing
+; the input buffer (used by Right and End).
+.line_step_right:
+    cmp     r14, rbx
+    jae     .line_step_right_done
+    call    .line_utf8_len_at_cursor
+    lea     rax, [r14 + rcx]
+    mov     [rel line_move_end], rax
+    mov     [rel line_move_index], r14
+.line_right_emit:
+    mov     rax, [rel line_move_index]
+    cmp     rax, [rel line_move_end]
+    jae     .line_right_done
+    movzx   edi, byte [r12 + rax]
+    call    console_putc
+    inc     qword [rel line_move_index]
+    jmp     .line_right_emit
+.line_right_done:
+    mov     r14, [rel line_move_end]
+.line_step_right_done:
+    ret
+
+; Delete the character at the cursor, redraw the remaining suffix and erase
+; its old final cell.
+.line_delete_at_cursor:
+    cmp     r14, rbx
+    jae     .line_delete_done
+    call    .line_utf8_len_at_cursor
+    mov     [rel line_delete_len], rcx
+    lea     rsi, [r12 + r14]
+    add     rsi, [rel line_delete_len]
+    lea     rdi, [r12 + r14]
+    mov     rcx, rbx
+    sub     rcx, r14
+    sub     rcx, [rel line_delete_len]
+    cld
+    rep     movsb
+    mov     rax, [rel line_delete_len]
+    sub     rbx, rax
+    mov     byte [r12 + rbx], 0
+    mov     byte [rel line_clear_tail], 1
+    call    .line_redraw_tail
+.line_delete_done:
+    ret
+
+; Draw bytes after the cursor, count glyphs by UTF-8 lead bytes, optionally
+; erase the previous tail cell, and move back to the logical cursor position.
+.line_redraw_tail:
+    push    r15
+    mov     [rel line_redraw_index], r14
+    mov     qword [rel line_redraw_glyphs], 0
+.line_redraw_loop:
+    mov     rax, [rel line_redraw_index]
+    cmp     rax, rbx
+    jae     .line_redraw_done
+    movzx   edx, byte [r12 + rax]
+    mov     ecx, edx
+    and     ecx, 0xC0
+    cmp     ecx, 0x80
+    je      .line_redraw_byte
+    inc     qword [rel line_redraw_glyphs]
+.line_redraw_byte:
+    mov     edi, edx
+    call    console_putc
+    inc     qword [rel line_redraw_index]
+    jmp     .line_redraw_loop
+.line_redraw_done:
+    cmp     byte [rel line_clear_tail], 0
+    je      .line_redraw_back
+    mov     byte [rel line_clear_tail], 0
+    mov     edi, ' '
+    call    console_putc
+    inc     qword [rel line_redraw_glyphs]
+.line_redraw_back:
+    cmp     qword [rel line_redraw_glyphs], 0
+    je      .line_redraw_return
+    call    .line_screen_left
+    dec     qword [rel line_redraw_glyphs]
+    jmp     .line_redraw_back
+.line_redraw_return:
+    pop     r15
+    ret
+
+.line_screen_left:
+    mov     al, 8
+    call    serial_putc
+    mov     eax, [rel vga_col]
+    test    eax, eax
+    jz      .line_screen_prev_row
+    dec     eax
+    mov     [rel vga_col], eax
+    jmp     .line_screen_update
+.line_screen_prev_row:
+    mov     eax, [rel vga_row]
+    test    eax, eax
+    jz      .line_screen_update
+    dec     eax
+    mov     [rel vga_row], eax
+    mov     dword [rel vga_col], VGA_COLS - 2
+.line_screen_update:
+    call    vga_update_cursor
+    ret
     ret
 
 .got_eof:
+    mov     byte [rel line_edit_active], 0
     mov     byte [r12 + rbx], 0
     mov     rax, -1
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -1607,9 +1866,19 @@ ps2_extended:  resb 1
 ps2_altgr:      resb 1
 readline_dead_key: resb 1
 last_line_valid: resb 1
+line_edit_active: resb 1
+line_clear_tail: resb 1
+line_insert_byte: resb 2
 pending_key_head: resb 1
 pending_key_tail: resb 1
 alignb 8
 last_line_buf: resb LINE_BUF_SIZE
+line_insert_src: resq 1
+line_insert_len: resq 1
+line_redraw_index: resq 1
+line_redraw_glyphs: resq 1
+line_move_end: resq 1
+line_move_index: resq 1
+line_delete_len: resq 1
 pending_key_buf: resb 256
 last_was_cr:    resb 1

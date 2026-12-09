@@ -57,6 +57,12 @@
 %define VGA_COLS            80
 %define VGA_ROWS            25
 %define KEY_UP              0x100       ; synthetic console key code for the PS/2 Up arrow
+%define KEY_DOWN            0x101       ; synthetic console key code for the PS/2 Down arrow
+%define KEY_LEFT            0x102       ; synthetic console key code for the PS/2 Left arrow
+%define KEY_RIGHT           0x103       ; synthetic console key code for the PS/2 Right arrow
+%define KEY_HOME            0x104       ; synthetic console key code for the PS/2 Home key
+%define KEY_END             0x105       ; synthetic console key code for the PS/2 End key
+%define KEY_DELETE          0x106       ; synthetic console key code for the PS/2 Delete key
 %define KEY_LATAM_NTILDE    0x110       ; Latin-American keyboard: ñ
 %define KEY_LATAM_NTILDE_UP 0x111       ; Latin-American keyboard: Ñ
 %define KEY_LATAM_IQUEST    0x112       ; Latin-American keyboard: ¿
