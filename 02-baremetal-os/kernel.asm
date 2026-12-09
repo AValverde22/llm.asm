@@ -250,6 +250,21 @@ kernel_main:
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
     mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
+    ; Optional second module: offline notes, capped at 4 KiB.
+    cmp     dword [r12 + MBI_MODS_COUNT], 2
+    jb      .have_module
+    add     rax, 16
+    mov     ecx, [rax + MB_MOD_START]
+    mov     edx, [rax + MB_MOD_END]
+    cmp     edx, ecx
+    jbe     .have_module
+    mov     eax, edx
+    sub     eax, ecx
+    cmp     eax, 4096
+    ja      .have_module
+    mov     [rel g_knowledge_start], rcx
+    mov     [rel g_knowledge_end], rdx
+    mov     [rel g_knowledge_size], rax
 .have_module:
     cmp     r14, r13
     jbe     .err_no_module
@@ -267,6 +282,19 @@ kernel_main:
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
+    ; Reserve the continuous span containing both modules from the allocator.
+    cmp     qword [rel g_knowledge_size], 0
+    je      .mem_init
+    mov     rax, [rel g_knowledge_start]
+    cmp     rax, rsi
+    jae     .knowledge_min_done
+    mov     rsi, rax
+.knowledge_min_done:
+    mov     rax, [rel g_knowledge_end]
+    cmp     rax, rdx
+    jbe     .mem_init
+    mov     rdx, rax
+.mem_init:
     call    mem_init
     test    rax, rax
     js      .err_oom
@@ -783,7 +811,7 @@ kernel_main:
     lea     rsi, [rel cmd_ctx]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_status
+    jz      .chk_ask
     test    rdx, rdx
     jz      .ctx_usage
     mov     rdi, rdx
@@ -834,6 +862,41 @@ kernel_main:
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_ctx_clear]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+
+.chk_ask:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_ask]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_status
+    test    rdx, rdx
+    jz      .ask_usage
+    cmp     qword [rel g_knowledge_size], 0
+    je      .ask_no_knowledge
+    mov     rdi, rdx
+    call    build_knowledge_prompt
+    mov     rdi, rax
+    xor     esi, esi
+    call    run_inference
+    jmp     .repl_loop
+.ask_usage:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ask_usage]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .repl_loop
+.ask_no_knowledge:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ask_no_knowledge]
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
@@ -1164,6 +1227,32 @@ encode_turn_prompt:
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
     jmp     tok_build_chat_prompt
+
+; Build a temporary chat prompt from embedded UTF-8 notes and the question.
+build_knowledge_prompt:
+    push    r12
+    cld
+    mov     r12, rdi
+    lea     rdi, [rel g_knowledge_prompt]
+    lea     rsi, [rel msg_knowledge_prefix]
+    mov     ecx, msg_knowledge_prefix_end - msg_knowledge_prefix
+    rep     movsb
+    mov     rsi, [rel g_knowledge_start]
+    mov     rcx, [rel g_knowledge_size]
+    rep     movsb
+    lea     rsi, [rel msg_knowledge_question]
+    mov     ecx, msg_knowledge_question_end - msg_knowledge_question
+    rep     movsb
+.copy_question:
+    mov     al, [r12]
+    mov     [rdi], al
+    inc     r12
+    inc     rdi
+    test    al, al
+    jnz     .copy_question
+    lea     rax, [rel g_knowledge_prompt]
+    pop     r12
+    ret
 
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
@@ -3112,6 +3201,7 @@ msg_repl_help:  db 10
                 db "Escribe tu mensaje y pulsa Enter.", 10
                 db "Chat: /clear /more /think /nothink", 10
                 db "Ajustes: /max N /ctx N (ctx requiere /clear)", 10
+                db "Notas sin conexion: /ask <pregunta> (requiere knowledge.txt)", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
                 db "Teclas: Esc/Ctrl-C cancela; Flecha arriba repite texto", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
@@ -3134,6 +3224,12 @@ msg_ctx_usage:   db "Uso: /ctx N  (128..", 0
 msg_ctx_usage_end: db ")", 10, 0
 msg_ctx_set:     db "Contexto actualizado: ", 0
 msg_ctx_clear:   db "Usa /clear antes de cambiar el contexto.", 10, 0
+msg_ask_usage: db "Uso: /ask <pregunta> (requiere notas incluidas en la ISO)", 10, 0
+msg_ask_no_knowledge: db "No hay notas locales. Reconstruye la ISO con KNOWLEDGE=ruta/al/archivo.txt", 10, 0
+msg_knowledge_prefix: db "Responde usando estas notas locales. Si no contienen la respuesta, indicalo. NOTAS:", 10
+msg_knowledge_prefix_end:
+msg_knowledge_question: db 10, 10, "PREGUNTA: "
+msg_knowledge_question_end:
 msg_ctx_meter_pre: db 10, "Contexto [", 0
 msg_ctx_meter_mid: db "] ", 0
 msg_ctx_meter_end: db " tokens", 10, 0
@@ -3235,6 +3331,7 @@ cmd_help:       db "/help", 0
 cmd_chart:      db "/chart", 0
 cmd_max:        db "/max", 0
 cmd_ctx:        db "/ctx", 0
+cmd_ask:        db "/ask", 0
 cmd_more:       db "/more", 0
 
 key_prompt:       db "prompt", 0
@@ -3348,3 +3445,7 @@ g_cancel_requested: resb 1
 alignb 8
 chart_values:    resq 3
 g_ctx_boot_max_seq: resq 1
+g_knowledge_start: resq 1
+g_knowledge_end:   resq 1
+g_knowledge_size:  resq 1
+g_knowledge_prompt: resb 6144

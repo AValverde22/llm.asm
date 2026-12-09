@@ -13,6 +13,7 @@ KERNEL_ELF="${1:?usage: mkiso.sh <asm-llm-os.elf> <model.asmbin> <out.iso> [cmdl
 MODEL_BIN="${2:?missing model.asmbin}"
 OUT_ISO="${3:?missing output .iso path}"
 CMDLINE="${4:-}"
+KNOWLEDGE_FILE="${KNOWLEDGE_FILE:-}"
 # Optional second GRUB entry (e.g. KERNEL2=build/asm-llm-os-qwen35.elf MODEL2=models/qwen35-2b-q8_0-v3.asmbin): shows a 5 s menu.
 KERNEL2="${KERNEL2:-}"
 MODEL2="${MODEL2:-}"
@@ -24,6 +25,20 @@ fi
 if [[ ! -f "$MODEL_BIN" ]]; then
     echo "error: model not found: $MODEL_BIN" >&2
     exit 1
+fi
+if [[ -n "$KNOWLEDGE_FILE" ]]; then
+    if [[ ! -f "$KNOWLEDGE_FILE" ]]; then
+        echo "error: knowledge file not found: $KNOWLEDGE_FILE" >&2
+        exit 1
+    fi
+    KNOWLEDGE_BYTES=$(wc -c < "$KNOWLEDGE_FILE")
+    if (( KNOWLEDGE_BYTES > 4096 )); then
+        echo "error: knowledge file is ${KNOWLEDGE_BYTES} bytes; maximum is 4096" >&2
+        exit 1
+    fi
+    KNOWLEDGE_MODULE_LINE="    module /boot/knowledge.txt knowledge"
+else
+    KNOWLEDGE_MODULE_LINE=""
 fi
 
 OUT_DIR="$(dirname "$OUT_ISO")"
@@ -48,6 +63,7 @@ if [[ -n "$KERNEL2" ]]; then
 menuentry \"asm-llm OS v2.0 (Bare-Metal $(model_name "$MODEL2") in Pure x86-64 Assembly)\" {
     multiboot /boot/asm-llm-os-2.elf ${CMDLINE}
     module /boot/model2.asmbin
+${KNOWLEDGE_MODULE_LINE}
     boot
 }"
 fi
@@ -70,6 +86,7 @@ set default=0
 menuentry "asm-llm OS v2.0 (Bare-Metal $(model_name "$MODEL_BIN") in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
     module /boot/model.asmbin
+${KNOWLEDGE_MODULE_LINE}
     boot
 }${ENTRY2}
 EOF
@@ -79,6 +96,7 @@ if [[ -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; t
     echo "[mkiso] Building BIOS+UEFI hybrid ISO via grub-mkrescue..."
     cp --reflink=auto "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin" 2>/dev/null \
         || cp "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin"
+    [[ -z "$KNOWLEDGE_FILE" ]] || cp "$KNOWLEDGE_FILE" "$ISO_ROOT/boot/knowledge.txt"
     [[ -z "$MODEL2" ]] || cp --reflink=auto "$MODEL2" "$ISO_ROOT/boot/model2.asmbin"
     grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
     ls -lh "$OUT_ISO"
@@ -88,6 +106,7 @@ fi
 # Path B: UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso (zero mtools/root)
 echo "[mkiso] Building UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso..."
 ln -s "$(realpath "$MODEL_BIN")" "$ISO_ROOT/boot/model.asmbin"
+[[ -z "$KNOWLEDGE_FILE" ]] || cp "$KNOWLEDGE_FILE" "$ISO_ROOT/boot/knowledge.txt"
 [[ -z "$MODEL2" ]] || ln -s "$(realpath "$MODEL2")" "$ISO_ROOT/boot/model2.asmbin"
 mkdir -p "$WORK_DIR/efi_tree/EFI/BOOT"
 

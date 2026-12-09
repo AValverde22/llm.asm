@@ -63,6 +63,7 @@ $(error MODEL_ARCH=qwen35 needs AVX2: build it without SSE2=1 or AVX1=1)
 endif
 endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
+KNOWLEDGE ?=
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
@@ -296,7 +297,7 @@ os-check: $(OS_ELF)
 	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
 
 os-iso: $(OS_ELF)
-	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+	KNOWLEDGE_FILE="$(KNOWLEDGE)" bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile

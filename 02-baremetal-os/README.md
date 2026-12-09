@@ -177,6 +177,13 @@ When built with `CHAT_SESSIONS > 1`, the console supports up to that many switch
 
 Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command:
 
+To add an offline plain-text reference to a GRUB ISO, use
+`make os-iso KNOWLEDGE=path/to/notes.txt`. The UTF-8 file is limited to 4096
+bytes. At the console, `/ask <question>` supplies those notes with the question
+for one inference turn. Rebuild the ISO after changing the file. This is
+question-time context, not model training, and normal chat turns do not attach
+the notes automatically.
+
 `/sessions` and `/use N` are included only in builds with `CHAT_SESSIONS`
 greater than one. In single-session builds `/new` is an alias for `/clear`.
 
