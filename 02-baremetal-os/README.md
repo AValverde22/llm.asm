@@ -186,6 +186,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/chart [N,N,N]` | Draw a colored ASCII bar chart for three integer values from 0 to 40; for example, `/chart 4,7,2`. With no values, draws the example chart. |
 | `/max N` | Set the generation limit for each reply at runtime (`1..8192` tokens) |
 | `/ctx N` | Change the active context length at runtime after `/clear`; the value must be between 128 and the context capacity configured at boot |
+| Context meter | After each reply, show a 20-cell colored bar and the used/capacity token counts |
 | `/clear`, `/reset` | Clear the current session's conversation history and return its KV blocks to the pool |
 | `/more` | Continue a reply that was cut at `max_tokens` (the cut leaves the assistant turn open; any other input closes it first). Prints a hint when a reply is cut; "nothing to continue" otherwise |
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |

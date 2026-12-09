@@ -1653,12 +1653,84 @@ run_inference:
     call    write_cstr
 
 .done:
+    call    print_context_meter
     add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
+    pop     rbx
+    ret
+
+; Draw a compact 20-cell context meter after each REPL response.
+print_context_meter:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8
+    mov     r12, [rel g_chat_pos]
+    mov     r14, [rel g_ctx + CTX_MAX_SEQ]
+    test    r14, r14
+    jz      .empty_meter
+    mov     rax, r12
+    imul    rax, 20
+    xor     edx, edx
+    div     r14
+    mov     r13, rax
+    cmp     r13, 20
+    jbe     .meter_ready
+    mov     r13, 20
+.meter_ready:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_meter_pre]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    xor     ebx, ebx
+.meter_cells:
+    cmp     rbx, r13
+    jae     .meter_empty_cells
+    mov     dil, '#'
+    jmp     .meter_emit
+.meter_empty_cells:
+    mov     dil, '.'
+.meter_emit:
+    call    console_putc
+    inc     rbx
+    cmp     rbx, 20
+    jb      .meter_cells
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_meter_mid]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r12
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r14
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_meter_end]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .meter_done
+.empty_meter:
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+.meter_done:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 
@@ -3045,6 +3117,9 @@ msg_ctx_usage:   db "Uso: /ctx N  (128..", 0
 msg_ctx_usage_end: db ")", 10, 0
 msg_ctx_set:     db "Contexto actualizado: ", 0
 msg_ctx_clear:   db "Usa /clear antes de cambiar el contexto.", 10, 0
+msg_ctx_meter_pre: db 10, "Contexto [", 0
+msg_ctx_meter_mid: db "] ", 0
+msg_ctx_meter_end: db " tokens", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
