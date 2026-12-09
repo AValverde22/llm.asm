@@ -918,6 +918,8 @@ console_readline:
 .got_char:
     cmp     eax, KEY_UP
     je      .history_up
+    cmp     eax, KEY_DOWN
+    je      .history_down
     cmp     eax, KEY_LEFT
     je      .cursor_left
     cmp     eax, KEY_RIGHT
@@ -946,9 +948,9 @@ console_readline:
     ; Compose Spanish accents: dead acute + vowel, or diaeresis + u.
     movzx   ecx, byte [rel readline_dead_key]
     test    ecx, ecx
-    jz      .not_lf_after_cr
+    jz      .check_lf
     cmp     eax, 13                     ; let Enter emit a spacing accent below
-    je      .not_lf_after_cr
+    je      .check_lf
     cmp     eax, ' '
     je      .insert_spacing_accent
     cmp     ecx, 1
@@ -981,7 +983,7 @@ console_readline:
     je      .compose_U_umlaut
 .clear_dead_and_continue:
     mov     byte [rel readline_dead_key], 0
-    jmp     .not_lf_after_cr
+    jmp     .check_lf
 .insert_spacing_accent:
     cmp     ecx, 1
     jne     .insert_spacing_diaeresis
@@ -1054,39 +1056,60 @@ console_readline:
 .cursor_delete:
     call    .line_delete_at_cursor
     jmp     .poll
-    ; Ignore trailing '\n' right after '\r'
+
+.check_lf:
+    ; Ignore trailing '\n' right after '\r' from serial terminals.
     cmp     eax, 10
     jne     .not_lf_after_cr
     cmp     byte [rel last_was_cr], 0
     je      .enter
     mov     byte [rel last_was_cr], 0
     jmp     .poll
-
 .history_up:
-    test    rbx, rbx                    ; only replace an empty input line
-    jnz     .poll
-    cmp     byte [rel last_line_valid], 0
+    cmp     dword [rel history_count], 0
     je      .poll
-    xor     ecx, ecx
-.history_copy:
-    lea     rdx, [rel last_line_buf]
-    mov     al, [rdx + rcx]
-    test    al, al
-    jz      .history_done
-    cmp     rcx, r13
-    jae     .history_done
-    mov     [r12 + rcx], al
-    push    rax
-    push    rcx
-    movzx   edi, byte [r12 + rcx]
-    call    console_putc
-    pop     rcx
-    pop     rax
-    inc     rcx
-    jmp     .history_copy
-.history_done:
-    mov     rbx, rcx
-    mov     r14, rbx
+    cmp     dword [rel history_nav], 0
+    jne     .history_up_again
+    ; Keep the current line as a draft so Down can restore it.
+    lea     rsi, [r12]
+    lea     rdi, [rel history_draft]
+    mov     rcx, rbx
+    cld
+    rep     movsb
+    mov     byte [rdi], 0
+    mov     dword [rel history_nav], 1
+    jmp     .history_load
+.history_up_again:
+    mov     eax, [rel history_nav]
+    cmp     eax, [rel history_count]
+    jae     .poll
+    inc     eax
+    mov     [rel history_nav], eax
+    jmp     .history_load
+
+.history_down:
+    mov     eax, [rel history_nav]
+    test    eax, eax
+    jz      .poll
+    cmp     eax, 1
+    jne     .history_down_older
+    mov     dword [rel history_nav], 0
+    lea     rsi, [rel history_draft]
+    call    .line_replace
+    jmp     .poll
+.history_down_older:
+    dec     eax
+    mov     [rel history_nav], eax
+
+.history_load:
+    ; history_head points to the next free slot; nav=1 selects newest.
+    mov     eax, [rel history_head]
+    sub     eax, [rel history_nav]
+    and     eax, 15
+    imul    rax, LINE_BUF_SIZE
+    lea     rsi, [rel history_buf]
+    add     rsi, rax
+    call    .line_replace
     jmp     .poll
 
 .not_lf_after_cr:
@@ -1145,17 +1168,30 @@ console_readline:
     jmp     .enter_move_to_end
 .enter_at_end:
     mov     byte [rel line_edit_active], 0
+    mov     dword [rel history_nav], 0
     mov     byte [r12 + rbx], 0
     test    rbx, rbx
     jz      .history_saved
     lea     rsi, [r12]
-    lea     rdi, [rel last_line_buf]
+    mov     eax, [rel history_head]
+    imul    rax, LINE_BUF_SIZE
+    lea     rdi, [rel history_buf]
+    add     rdi, rax
     mov     rcx, rbx
     cld
     rep     movsb
-    lea     rdi, [rel last_line_buf]
+    mov     eax, [rel history_head]
+    imul    rax, LINE_BUF_SIZE
+    lea     rdi, [rel history_buf]
+    add     rdi, rax
     mov     byte [rdi + rbx], 0
-    mov     byte [rel last_line_valid], 1
+    mov     eax, [rel history_head]
+    inc     eax
+    and     eax, 15
+    mov     [rel history_head], eax
+    cmp     dword [rel history_count], 16
+    jae     .history_saved
+    inc     dword [rel history_count]
 .history_saved:
     mov     edi, 10
     call    console_putc
@@ -1167,6 +1203,86 @@ console_readline:
     pop     rbx
     ret
 
+; Replace the editable line from a NUL-terminated string in rsi. The caret is
+; placed at the end of the recalled line.
+.line_replace:
+    mov     [rel line_insert_src], rsi
+    xor     ecx, ecx
+.replace_measure:
+    cmp     rcx, r13
+    jae     .replace_measured
+    mov     rsi, [rel line_insert_src]
+    cmp     byte [rsi + rcx], 0
+    je      .replace_measured
+    inc     rcx
+    jmp     .replace_measure
+.replace_measured:
+    mov     [rel line_insert_len], rcx
+    ; Move to the start of the visible old line.
+.replace_to_start:
+    test    r14, r14
+    jz      .replace_count_old
+    call    .line_step_left
+    jmp     .replace_to_start
+.replace_count_old:
+    xor     ecx, ecx
+    xor     edx, edx
+.replace_count_loop:
+    cmp     rcx, rbx
+    jae     .replace_clear
+    movzx   eax, byte [r12 + rcx]
+    and     eax, 0xC0
+    cmp     eax, 0x80
+    je      .replace_count_byte
+    inc     rdx
+.replace_count_byte:
+    inc     rcx
+    jmp     .replace_count_loop
+.replace_clear:
+    mov     [rel line_move_end], rdx
+    mov     [rel line_redraw_glyphs], rdx
+.replace_clear_loop:
+    cmp     qword [rel line_redraw_glyphs], 0
+    je      .replace_copy
+    mov     edi, ' '
+    call    console_putc
+    dec     qword [rel line_redraw_glyphs]
+    jmp     .replace_clear_loop
+.replace_copy:
+    ; Spaces left the screen cursor after the old text; return to its start.
+    mov     qword [rel line_redraw_index], 0
+.replace_back_loop:
+    mov     rax, [rel line_redraw_index]
+    cmp     rax, [rel line_move_end]
+    jae     .replace_store
+    call    .line_screen_left
+    inc     qword [rel line_redraw_index]
+    jmp     .replace_back_loop
+.replace_store:
+    mov     rcx, [rel line_insert_len]
+    xor     rdx, rdx
+.replace_copy_loop:
+    cmp     rdx, rcx
+    jae     .replace_draw
+    mov     rsi, [rel line_insert_src]
+    mov     al, [rsi + rdx]
+    mov     [r12 + rdx], al
+    inc     rdx
+    jmp     .replace_copy_loop
+.replace_draw:
+    mov     rbx, [rel line_insert_len]
+    mov     byte [r12 + rbx], 0
+    xor     r14d, r14d
+    mov     byte [rel line_clear_tail], 0
+    call    .line_redraw_tail
+.replace_to_end:
+    cmp     r14, rbx
+    jae     .replace_done
+    call    .line_step_right
+    jmp     .replace_to_end
+.replace_done:
+    ret
+
 .append_utf8:
     jmp     .line_insert_bytes
 
@@ -1174,6 +1290,7 @@ console_readline:
 ; return the display cursor to the insertion point.
 .line_insert_bytes:
     push    r15
+    push    rax
     mov     [rel line_insert_src], rsi
     xor     ecx, ecx
 .insert_measure:
@@ -1189,6 +1306,7 @@ console_readline:
     lea     rax, [rbx + rcx]
     cmp     rax, r13
     ja      .insert_done
+    mov     dword [rel history_nav], 0
 
     ; Shift the byte tail backward so multibyte UTF-8 stays intact.
     mov     rdx, rbx
@@ -1235,6 +1353,7 @@ console_readline:
     mov     byte [rel line_clear_tail], 0
     call    .line_redraw_tail
 .insert_done:
+    pop     rax
     pop     r15
     ret
 
@@ -1305,6 +1424,7 @@ console_readline:
 .line_delete_at_cursor:
     cmp     r14, rbx
     jae     .line_delete_done
+    mov     dword [rel history_nav], 0
     call    .line_utf8_len_at_cursor
     mov     [rel line_delete_len], rcx
     lea     rsi, [r12 + r14]
@@ -1327,6 +1447,7 @@ console_readline:
 ; erase the previous tail cell, and move back to the logical cursor position.
 .line_redraw_tail:
     push    r15
+    push    rax
     mov     [rel line_redraw_index], r14
     mov     qword [rel line_redraw_glyphs], 0
 .line_redraw_loop:
@@ -1358,6 +1479,7 @@ console_readline:
     dec     qword [rel line_redraw_glyphs]
     jmp     .line_redraw_back
 .line_redraw_return:
+    pop     rax
     pop     r15
     ret
 
@@ -1379,7 +1501,6 @@ console_readline:
     mov     dword [rel vga_col], VGA_COLS - 2
 .line_screen_update:
     call    vga_update_cursor
-    ret
     ret
 
 .got_eof:
@@ -1865,14 +1986,18 @@ ps2_shift:      resb 1
 ps2_extended:  resb 1
 ps2_altgr:      resb 1
 readline_dead_key: resb 1
-last_line_valid: resb 1
 line_edit_active: resb 1
 line_clear_tail: resb 1
 line_insert_byte: resb 2
+alignb 4
+history_head: resd 1
+history_count: resd 1
+history_nav: resd 1
 pending_key_head: resb 1
 pending_key_tail: resb 1
 alignb 8
-last_line_buf: resb LINE_BUF_SIZE
+history_draft: resb LINE_BUF_SIZE
+history_buf: resb 16 * LINE_BUF_SIZE
 line_insert_src: resq 1
 line_insert_len: resq 1
 line_redraw_index: resq 1
