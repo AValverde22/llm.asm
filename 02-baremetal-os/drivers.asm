@@ -314,11 +314,9 @@ vga_emit_ascii:
     cmp     al, 9                       ; '\t'
     je      .tab
 
-    ; Printable ASCII 0x20..0x7E
+    ; Printable ASCII or an explicitly mapped CP437 glyph
     cmp     al, 0x20
     jb      .ret
-    cmp     al, 0x7E
-    ja      .ret
 
     ; Word wrap: if the next non-space glyph would land in the last usable
     ; column, move the word it belongs to down as a whole instead of leaving
@@ -484,6 +482,42 @@ vga_putc_utf8:
     je      .emit_dq
     cmp     edx, 0x2022                 ; bullet
     je      .emit_star
+    ; Latin glyphs use CP437 in BIOS VGA text mode; the framebuffer font is
+    ; ASCII-only, so it receives a readable approximation instead.
+    cmp     edx, 0x00F1                 ; ñ
+    je      .emit_latam_n
+    cmp     edx, 0x00D1                 ; Ñ
+    je      .emit_latam_N
+    cmp     edx, 0x00A1                 ; ¡
+    je      .emit_latam_bang
+    cmp     edx, 0x00BF                 ; ¿
+    je      .emit_latam_question
+    cmp     edx, 0x00B0                 ; °
+    je      .emit_latam_degree
+    cmp     edx, 0x00E1                 ; á
+    je      .emit_latam_a
+    cmp     edx, 0x00E9                 ; é
+    je      .emit_latam_e
+    cmp     edx, 0x00ED                 ; í
+    je      .emit_latam_i
+    cmp     edx, 0x00F3                 ; ó
+    je      .emit_latam_o
+    cmp     edx, 0x00FA                 ; ú
+    je      .emit_latam_u
+    cmp     edx, 0x00FC                 ; ü
+    je      .emit_latam_u
+    cmp     edx, 0x00C1                 ; Á
+    je      .emit_latam_A
+    cmp     edx, 0x00C9                 ; É
+    je      .emit_latam_E
+    cmp     edx, 0x00CD                 ; Í
+    je      .emit_latam_I
+    cmp     edx, 0x00D3                 ; Ó
+    je      .emit_latam_O
+    cmp     edx, 0x00DA                 ; Ú
+    je      .emit_latam_U
+    cmp     edx, 0x00DC                 ; Ü
+    je      .emit_latam_U
     mov     al, '?'
     jmp     vga_emit_ascii
 
@@ -491,6 +525,109 @@ vga_putc_utf8:
             jmp vga_emit_ascii
 .emit_e:    mov al, 'e'
             jmp vga_emit_ascii
+.emit_latam_n:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_n
+    mov     al, 0xA4
+    jmp     vga_emit_ascii
+.emit_latam_N:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_N
+    mov     al, 0xA5
+    jmp     vga_emit_ascii
+.emit_latam_bang:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_bang
+    mov     al, 0xAD
+    jmp     vga_emit_ascii
+.emit_latam_question:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_question
+    mov     al, 0xA8
+    jmp     vga_emit_ascii
+.emit_latam_degree:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_o
+    mov     al, 0xF8
+    jmp     vga_emit_ascii
+.emit_latam_a:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_a
+    mov     al, 0xA0
+    jmp     vga_emit_ascii
+.emit_latam_e:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_e
+    mov     al, 0x82
+    jmp     vga_emit_ascii
+.emit_latam_i:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_i
+    mov     al, 0xA1
+    jmp     vga_emit_ascii
+.emit_latam_o:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_o
+    mov     al, 0xA2
+    jmp     vga_emit_ascii
+.emit_latam_u:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_u
+    mov     al, 0xA3
+    jmp     vga_emit_ascii
+.emit_latam_A:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_A
+    mov     al, 0xB5
+    jmp     vga_emit_ascii
+.emit_latam_E:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_E
+    mov     al, 0x90
+    jmp     vga_emit_ascii
+.emit_latam_I:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_I
+    mov     al, 0xD6
+    jmp     vga_emit_ascii
+.emit_latam_O:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_O
+    mov     al, 0xE0
+    jmp     vga_emit_ascii
+.emit_latam_U:
+    cmp     byte [rel g_fb_on], 0
+    jne     .emit_e_ascii_U
+    mov     al, 0xE9
+    jmp     vga_emit_ascii
+.emit_e_ascii_n:       mov al, 'n'
+                       jmp vga_emit_ascii
+.emit_e_ascii_N:       mov al, 'N'
+                       jmp vga_emit_ascii
+.emit_e_ascii_bang:    mov al, '!'
+                       jmp vga_emit_ascii
+.emit_e_ascii_question: mov al, '?'
+                       jmp vga_emit_ascii
+.emit_e_ascii_o:       mov al, 'o'
+                       jmp vga_emit_ascii
+.emit_e_ascii_a:       mov al, 'a'
+                       jmp vga_emit_ascii
+.emit_e_ascii_e:       mov al, 'e'
+                       jmp vga_emit_ascii
+.emit_e_ascii_i:       mov al, 'i'
+                       jmp vga_emit_ascii
+.emit_e_ascii_u:       mov al, 'u'
+                       jmp vga_emit_ascii
+.emit_e_ascii_A:       mov al, 'A'
+                       jmp vga_emit_ascii
+.emit_e_ascii_E:       mov al, 'E'
+                       jmp vga_emit_ascii
+.emit_e_ascii_I:       mov al, 'I'
+                       jmp vga_emit_ascii
+.emit_e_ascii_O:       mov al, 'O'
+                       jmp vga_emit_ascii
+.emit_e_ascii_U:       mov al, 'U'
+                       jmp vga_emit_ascii
 .emit_dash: mov al, '-'
             jmp vga_emit_ascii
 .emit_sq:   mov al, "'"
@@ -571,7 +708,7 @@ console_write_cstr:
 ; 3. PS/2 Keyboard Driver (0x60 / 0x64 polling, Scancode Set 1 -> ASCII)
 ; ============================================================================
 
-; int32 ps2_try_getc(void) -> eax = ASCII, KEY_UP, or -1 if no key
+; int32 ps2_try_getc(void) -> eax = ASCII, synthetic key, or -1 if no key
 ps2_try_getc:
     in      al, PS2_STATUS
     cmp     al, 0xFF                    ; floating bus: no i8042 on the board
@@ -585,7 +722,7 @@ ps2_try_getc:
     in      al, PS2_DATA
 
 .decode:                                ; al = scancode set 1 byte (i8042 or usb2ps2)
-    ; Track E0 so the Up arrow can recall the previous line.
+    ; Track E0 for navigation, Delete and right Alt (AltGr).
     cmp     al, 0xE0
     je      .ext_prefix
     cmp     al, 0xE1
@@ -593,6 +730,10 @@ ps2_try_getc:
     cmp     byte [rel ps2_extended], 0
     je      .normal_scancode
     mov     byte [rel ps2_extended], 0
+    cmp     al, 0x38                    ; E0 38: right Alt / AltGr make
+    je      .altgr_on
+    cmp     al, 0xB8                    ; E0 B8: right Alt / AltGr break
+    je      .altgr_off
     cmp     al, 0x48                    ; E0 48: Up make
     je      .key_up
     jmp     .none                      ; ignore other extended keys and releases
@@ -605,6 +746,12 @@ ps2_try_getc:
 .key_up:
     mov     eax, KEY_UP
     ret
+.altgr_on:
+    mov     byte [rel ps2_altgr], 1
+    jmp     .none
+.altgr_off:
+    mov     byte [rel ps2_altgr], 0
+    jmp     .none
 .normal_scancode:
 
     ; Track Left/Right Shift make & break
@@ -621,6 +768,23 @@ ps2_try_getc:
     test    al, 0x80
     jnz     .none
 
+    ; The Toshiba's keyboard is Latin-American (latam, nodeadkeys).
+    ; Return Unicode symbols as synthetic key codes so the line reader stores
+    ; UTF-8 rather than confusing them with scan codes.
+    cmp     al, 0x27                    ; AC10: ñ / Ñ
+    je      .latam_n
+    cmp     al, 0x0D                    ; AE12: ¿ / ¡
+    je      .latam_inverted
+    cmp     al, 0x28                    ; AC11: acute / diaeresis
+    je      .latam_accent
+    cmp     al, 0x29                    ; TLDE: | / degree
+    je      .latam_degree
+    cmp     byte [rel ps2_altgr], 0
+    je      .latam_base
+    cmp     al, 0x10                    ; AltGr+Q -> @
+    je      .latam_at
+.latam_base:
+
     ; Translate scancode -> ASCII
     cmp     byte [rel ps2_shift], 0
     jne     .use_shift
@@ -632,6 +796,42 @@ ps2_try_getc:
     movzx   eax, byte [rdx + rax]
     test    eax, eax
     jz      .none
+    ret
+
+.latam_n:
+    cmp     byte [rel ps2_shift], 0
+    jne     .latam_n_upper
+    mov     eax, KEY_LATAM_NTILDE
+    ret
+.latam_n_upper:
+    mov     eax, KEY_LATAM_NTILDE_UP
+    ret
+.latam_inverted:
+    cmp     byte [rel ps2_shift], 0
+    jne     .latam_i_excl
+    mov     eax, KEY_LATAM_IQUEST
+    ret
+.latam_i_excl:
+    mov     eax, KEY_LATAM_IEXCL
+    ret
+.latam_accent:
+    cmp     byte [rel ps2_shift], 0
+    jne     .latam_diaeresis
+    mov     eax, KEY_LATAM_ACUTE
+    ret
+.latam_diaeresis:
+    mov     eax, KEY_LATAM_DIAERESIS
+    ret
+.latam_degree:
+    cmp     byte [rel ps2_shift], 0
+    jne     .latam_bar
+    mov     eax, KEY_LATAM_DEGREE
+    ret
+.latam_bar:
+    mov     eax, '|'
+    ret
+.latam_at:
+    mov     eax, '@'
     ret
 
 .shift_on:
@@ -664,6 +864,7 @@ console_readline:
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    mov     byte [rel readline_dead_key], 0
 
 .poll:
     call    serial_try_getc
@@ -681,6 +882,111 @@ console_readline:
 .got_char:
     cmp     eax, KEY_UP
     je      .history_up
+    cmp     eax, KEY_LATAM_NTILDE
+    je      .insert_ntilde
+    cmp     eax, KEY_LATAM_NTILDE_UP
+    je      .insert_ntilde_upper
+    cmp     eax, KEY_LATAM_IQUEST
+    je      .insert_iquest
+    cmp     eax, KEY_LATAM_IEXCL
+    je      .insert_iexcl
+    cmp     eax, KEY_LATAM_DEGREE
+    je      .insert_degree
+    cmp     eax, KEY_LATAM_ACUTE
+    je      .set_dead_acute
+    cmp     eax, KEY_LATAM_DIAERESIS
+    je      .set_dead_diaeresis
+
+    ; Compose Spanish accents: dead acute + vowel, or diaeresis + u.
+    movzx   ecx, byte [rel readline_dead_key]
+    test    ecx, ecx
+    jz      .not_lf_after_cr
+    cmp     eax, 13                     ; let Enter emit a spacing accent below
+    je      .not_lf_after_cr
+    cmp     eax, ' '
+    je      .insert_spacing_accent
+    cmp     ecx, 1
+    jne     .compose_umlaut
+    cmp     eax, 'a'
+    je      .compose_a_acute
+    cmp     eax, 'A'
+    je      .compose_A_acute
+    cmp     eax, 'e'
+    je      .compose_e_acute
+    cmp     eax, 'E'
+    je      .compose_E_acute
+    cmp     eax, 'i'
+    je      .compose_i_acute
+    cmp     eax, 'I'
+    je      .compose_I_acute
+    cmp     eax, 'o'
+    je      .compose_o_acute
+    cmp     eax, 'O'
+    je      .compose_O_acute
+    cmp     eax, 'u'
+    je      .compose_u_acute
+    cmp     eax, 'U'
+    je      .compose_U_acute
+    jmp     .clear_dead_and_continue
+.compose_umlaut:
+    cmp     eax, 'u'
+    je      .compose_u_umlaut
+    cmp     eax, 'U'
+    je      .compose_U_umlaut
+.clear_dead_and_continue:
+    mov     byte [rel readline_dead_key], 0
+    jmp     .not_lf_after_cr
+.insert_spacing_accent:
+    cmp     ecx, 1
+    jne     .insert_spacing_diaeresis
+    lea     rsi, [rel utf8_acute_spacing]
+    jmp     .append_utf8_and_poll
+.insert_spacing_diaeresis:
+    lea     rsi, [rel utf8_diaeresis_spacing]
+    jmp     .append_utf8_and_poll
+.compose_a_acute: lea rsi, [rel utf8_a_acute]
+    jmp     .append_utf8_and_poll
+.compose_A_acute: lea rsi, [rel utf8_A_acute]
+    jmp     .append_utf8_and_poll
+.compose_e_acute: lea rsi, [rel utf8_e_acute]
+    jmp     .append_utf8_and_poll
+.compose_E_acute: lea rsi, [rel utf8_E_acute]
+    jmp     .append_utf8_and_poll
+.compose_i_acute: lea rsi, [rel utf8_i_acute]
+    jmp     .append_utf8_and_poll
+.compose_I_acute: lea rsi, [rel utf8_I_acute]
+    jmp     .append_utf8_and_poll
+.compose_o_acute: lea rsi, [rel utf8_o_acute]
+    jmp     .append_utf8_and_poll
+.compose_O_acute: lea rsi, [rel utf8_O_acute]
+    jmp     .append_utf8_and_poll
+.compose_u_acute: lea rsi, [rel utf8_u_acute]
+    jmp     .append_utf8_and_poll
+.compose_U_acute: lea rsi, [rel utf8_U_acute]
+    jmp     .append_utf8_and_poll
+.compose_u_umlaut: lea rsi, [rel utf8_u_umlaut]
+    jmp     .append_utf8_and_poll
+.compose_U_umlaut: lea rsi, [rel utf8_U_umlaut]
+    jmp     .append_utf8_and_poll
+.insert_ntilde: lea rsi, [rel utf8_ntilde]
+    jmp     .append_utf8_and_poll
+.insert_ntilde_upper: lea rsi, [rel utf8_Ntilde]
+    jmp     .append_utf8_and_poll
+.insert_iquest: lea rsi, [rel utf8_iquest]
+    jmp     .append_utf8_and_poll
+.insert_iexcl: lea rsi, [rel utf8_iexcl]
+    jmp     .append_utf8_and_poll
+.insert_degree: lea rsi, [rel utf8_degree]
+.append_utf8_and_poll:
+    mov     byte [rel readline_dead_key], 0
+    call    .append_utf8
+    jmp     .poll
+.set_dead_acute:
+    mov     byte [rel readline_dead_key], 1
+    jmp     .poll
+.set_dead_diaeresis:
+    mov     byte [rel readline_dead_key], 2
+    jmp     .poll
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
@@ -742,6 +1048,7 @@ console_readline:
     jmp     .poll
 
 .got_bs:
+    mov     byte [rel readline_dead_key], 0
     test    rbx, rbx
     jz      .poll
     dec     rbx
@@ -760,6 +1067,20 @@ console_readline:
 .got_cr:
     mov     byte [rel last_was_cr], 1
 .enter:
+    ; A pending dead key followed by Enter emits its spacing accent.
+    movzx   ecx, byte [rel readline_dead_key]
+    test    ecx, ecx
+    jz      .enter_no_dead
+    cmp     ecx, 1
+    jne     .enter_diaeresis
+    lea     rsi, [rel utf8_acute_spacing]
+    jmp     .enter_append_dead
+.enter_diaeresis:
+    lea     rsi, [rel utf8_diaeresis_spacing]
+.enter_append_dead:
+    mov     byte [rel readline_dead_key], 0
+    call    .append_utf8
+.enter_no_dead:
     mov     byte [r12 + rbx], 0
     test    rbx, rbx
     jz      .history_saved
@@ -778,6 +1099,31 @@ console_readline:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+.append_utf8:
+    push    rsi
+    mov     al, [rsi]
+    test    al, al
+    jz      .append_utf8_done
+    lea     rax, [rbx + 2]
+    cmp     rax, r13
+    ja      .append_utf8_done
+.append_utf8_loop:
+    mov     al, [rsi]
+    test    al, al
+    jz      .append_utf8_done
+    mov     [r12 + rbx], al
+    inc     rbx
+    movzx   edi, al
+    push    rsi
+    call    console_putc
+    pop     rsi
+    inc     rsi
+    jmp     .append_utf8_loop
+.append_utf8_done:
+    mov     byte [r12 + rbx], 0
+    pop     rsi
     ret
 
 .got_eof:
@@ -1206,21 +1552,41 @@ cyr_ascii_tbl:
     db 'a','b','v','g','d','e','z','z','i','y','k','l','m','n','o','p'
     db 'r','s','t','u','f','h','c','c','s','s',"'",'y',"'",'e','u','a'
 
-; PS/2 Scancode Set 1 -> ASCII (unshifted, 128 bytes)
+; Latin-American (latam, nodeadkeys) Set 1 -> ASCII (unshifted, 128 bytes).
 ps2_tbl_norm:
-    db 0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8,   9
-    db 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 10,  0,   'a', 's'
-    db 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', "'", '`', 0,   '\', 'z', 'x', 'c', 'v'
-    db 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
+    db 0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', "'", 0,   8,   9
+    db 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '`', '+', 10,  0,   'a', 's'
+    db 'd', 'f', 'g', 'h', 'j', 'k', 'l', 0,   0,   '|', 0,   '}', 'z', 'x', 'c', 'v'
+    db 'b', 'n', 'm', ',', '.', '-', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
     times 64 db 0
 
-; PS/2 Scancode Set 1 -> ASCII (shifted, 128 bytes)
+; Latin-American (latam, nodeadkeys) Set 1 -> ASCII (shifted, 128 bytes).
 ps2_tbl_shift:
-    db 0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8,   9
-    db 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 10,  0,   'A', 'S'
-    db 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z', 'X', 'C', 'V'
-    db 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
+    db 0,   27,  '!', '"', '#', '$', '%', '&', '/', '(', ')', '=', '?', 0,   8,   9
+    db 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '^', '*', 10,  0,   'A', 'S'
+    db 'D', 'F', 'G', 'H', 'J', 'K', 'L', 0,   0,   0,   0,   ']', 'Z', 'X', 'C', 'V'
+    db 'B', 'N', 'M', ';', ':', '_', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
     times 64 db 0
+
+utf8_ntilde:          db 0xC3, 0xB1, 0
+utf8_Ntilde:         db 0xC3, 0x91, 0
+utf8_iquest:         db 0xC2, 0xBF, 0
+utf8_iexcl:          db 0xC2, 0xA1, 0
+utf8_degree:         db 0xC2, 0xB0, 0
+utf8_acute_spacing:  db 0xC2, 0xB4, 0
+utf8_diaeresis_spacing: db 0xC2, 0xA8, 0
+utf8_a_acute:        db 0xC3, 0xA1, 0
+utf8_A_acute:        db 0xC3, 0x81, 0
+utf8_e_acute:        db 0xC3, 0xA9, 0
+utf8_E_acute:        db 0xC3, 0x89, 0
+utf8_i_acute:        db 0xC3, 0xAD, 0
+utf8_I_acute:        db 0xC3, 0x8D, 0
+utf8_o_acute:        db 0xC3, 0xB3, 0
+utf8_O_acute:        db 0xC3, 0x93, 0
+utf8_u_acute:        db 0xC3, 0xBA, 0
+utf8_U_acute:        db 0xC3, 0x9A, 0
+utf8_u_umlaut:       db 0xC3, 0xBC, 0
+utf8_U_umlaut:       db 0xC3, 0x9C, 0
 
 ; ============================================================================
 ; Driver State (.bss)
@@ -1238,6 +1604,8 @@ vga_attr:       resb 1
 vga_wrap_buf:   resb VGA_COLS
 ps2_shift:      resb 1
 ps2_extended:  resb 1
+ps2_altgr:      resb 1
+readline_dead_key: resb 1
 last_line_valid: resb 1
 pending_key_head: resb 1
 pending_key_tail: resb 1

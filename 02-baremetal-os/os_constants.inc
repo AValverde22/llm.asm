@@ -57,6 +57,13 @@
 %define VGA_COLS            80
 %define VGA_ROWS            25
 %define KEY_UP              0x100       ; synthetic console key code for the PS/2 Up arrow
+%define KEY_LATAM_NTILDE    0x110       ; Latin-American keyboard: ñ
+%define KEY_LATAM_NTILDE_UP 0x111       ; Latin-American keyboard: Ñ
+%define KEY_LATAM_IQUEST    0x112       ; Latin-American keyboard: ¿
+%define KEY_LATAM_IEXCL     0x113       ; Latin-American keyboard: ¡
+%define KEY_LATAM_ACUTE     0x114       ; dead acute accent
+%define KEY_LATAM_DIAERESIS 0x115       ; dead diaeresis
+%define KEY_LATAM_DEGREE    0x116       ; Latin-American keyboard: degree sign
 %define VGA_CRTC_IDX        0x3D4
 %define VGA_CRTC_DATA       0x3D5
 

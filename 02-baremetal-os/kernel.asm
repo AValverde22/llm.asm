@@ -3202,6 +3202,7 @@ msg_repl_help:  db 10
                 db "Chat: /clear /more /think /nothink", 10
                 db "Ajustes: /max N /ctx N (ctx requiere /clear)", 10
                 db "Notas sin conexion: /ask <pregunta> (requiere knowledge.txt)", 10
+                db "Teclado: distribucion Latinoamericana; AltGr+Q escribe @", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
                 db "Teclas: Esc/Ctrl-C cancela; Flecha arriba repite texto", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10

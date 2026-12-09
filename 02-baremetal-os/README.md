@@ -195,6 +195,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/ctx N` | Change the active context length at runtime after `/clear`; the value must be between 128 and the context capacity configured at boot |
 | Context meter | After each reply, show a 20-cell colored bar and the used/capacity token counts |
 | `Esc` or serial `Ctrl-C` | Request a clean stop; it takes effect at the next inference check and keeps the partial reply |
+| Physical keyboard | Latin American layout: `ñ`, `¿`, `¡`, dead acute/diaeresis, and `AltGr+Q` for `@` |
 | Keyboard Up arrow | Recall the previous submitted line when the input line is empty |
 | `/clear`, `/reset` | Clear the current session's conversation history and return its KV blocks to the pool |
 | `/more` | Continue a reply that was cut at `max_tokens` (the cut leaves the assistant turn open; any other input closes it first). Prints a hint when a reply is cut; "nothing to continue" otherwise |
