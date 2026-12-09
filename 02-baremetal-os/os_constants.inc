@@ -56,6 +56,7 @@
 %define VGA_MEM             0x000B8000
 %define VGA_COLS            80
 %define VGA_ROWS            25
+%define KEY_UP              0x100       ; synthetic console key code for the PS/2 Up arrow
 %define VGA_CRTC_IDX        0x3D4
 %define VGA_CRTC_DATA       0x3D5
 

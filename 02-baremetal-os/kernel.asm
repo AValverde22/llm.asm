@@ -144,6 +144,7 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+global g_cancel_requested
 %if TLOG && MAX_CHAT_SESSIONS > 1
 global current_session
 %endif
@@ -1178,6 +1179,7 @@ run_inference:
     sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     [rel cur_show_ttft], esi
+    mov     byte [rel g_cancel_requested], 0
     lea     rbp, [rel g_ctx]
 
     ; /more: keep decoding from the current KV state, no new prompt
@@ -1355,7 +1357,9 @@ run_inference:
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
 .decode_lp:
-    call    check_reboot_key            ; Ctrl-R / BREAK works mid-generation
+    call    check_reboot_key            ; Ctrl-R resets; Ctrl-C/Escape stops cleanly
+    cmp     byte [rel g_cancel_requested], 0
+    jne     .decode_cancel
     cmp     r15, rbx
     jae     .decode_done
     cmp     r14, [rbp + CTX_EOS_1]
@@ -1394,6 +1398,9 @@ run_inference:
 
 .decode_done_unfed:
     mov     dword [rsp], 1              ; r14 was emitted on max_tok hit, not yet forwarded
+    jmp     .decode_done
+.decode_cancel:
+    mov     dword [rsp], 0              ; discard the sampled token that was not printed
 .decode_done:
     call    timer_ns
     mov     [rel tm_decode_end], rax
@@ -1403,6 +1410,15 @@ run_inference:
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
+
+    cmp     byte [rel g_cancel_requested], 0
+    je      .not_cancelled
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_cancelled]
+    call    write_cstr
+.not_cancelled:
 
     cmp     dword [rsp + 4], 0
     je      .kv_decode_msg_done
@@ -3097,6 +3113,7 @@ msg_repl_help:  db 10
                 db "Chat: /clear /more /think /nothink", 10
                 db "Ajustes: /max N /ctx N (ctx requiere /clear)", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
+                db "Teclas: Esc/Ctrl-C cancela; Flecha arriba repite texto", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
                 db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
 %if MAX_CHAT_SESSIONS > 1
@@ -3120,6 +3137,7 @@ msg_ctx_clear:   db "Usa /clear antes de cambiar el contexto.", 10, 0
 msg_ctx_meter_pre: db 10, "Contexto [", 0
 msg_ctx_meter_mid: db "] ", 0
 msg_ctx_meter_end: db " tokens", 10, 0
+msg_cancelled: db "[chat] respuesta detenida; se conserva el texto generado", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
@@ -3326,6 +3344,7 @@ opt_prompt_buf:   resb CMDLINE_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
+g_cancel_requested: resb 1
 alignb 8
 chart_values:    resq 3
 g_ctx_boot_max_seq: resq 1

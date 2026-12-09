@@ -29,6 +29,7 @@ global console_readline
 global ps2_try_getc
 extern usb2ps2_poll
 extern usb2ps2_kbd_byte
+extern g_cancel_requested
 global pit_delay_us
 global timer_init
 global timer_ns
@@ -570,7 +571,7 @@ console_write_cstr:
 ; 3. PS/2 Keyboard Driver (0x60 / 0x64 polling, Scancode Set 1 -> ASCII)
 ; ============================================================================
 
-; int32 ps2_try_getc(void) -> eax = ASCII (0..127) or -1 if no key
+; int32 ps2_try_getc(void) -> eax = ASCII, KEY_UP, or -1 if no key
 ps2_try_getc:
     in      al, PS2_STATUS
     cmp     al, 0xFF                    ; floating bus: no i8042 on the board
@@ -584,11 +585,27 @@ ps2_try_getc:
     in      al, PS2_DATA
 
 .decode:                                ; al = scancode set 1 byte (i8042 or usb2ps2)
-    ; Ignore 0xE0 / 0xE1 extended prefix
+    ; Track E0 so the Up arrow can recall the previous line.
     cmp     al, 0xE0
-    je      .none
+    je      .ext_prefix
     cmp     al, 0xE1
-    je      .none
+    je      .e1_prefix
+    cmp     byte [rel ps2_extended], 0
+    je      .normal_scancode
+    mov     byte [rel ps2_extended], 0
+    cmp     al, 0x48                    ; E0 48: Up make
+    je      .key_up
+    jmp     .none                      ; ignore other extended keys and releases
+.ext_prefix:
+    mov     byte [rel ps2_extended], 1
+    jmp     .none
+.e1_prefix:
+    mov     byte [rel ps2_extended], 0
+    jmp     .none
+.key_up:
+    mov     eax, KEY_UP
+    ret
+.normal_scancode:
 
     ; Track Left/Right Shift make & break
     cmp     al, 0x2A                    ; LShift make
@@ -652,6 +669,9 @@ console_readline:
     call    serial_try_getc
     cmp     eax, -1
     jne     .got_char
+    call    console_pending_pop
+    cmp     eax, -1
+    jne     .got_char
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
@@ -659,12 +679,40 @@ console_readline:
     jmp     .poll
 
 .got_char:
+    cmp     eax, KEY_UP
+    je      .history_up
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
     cmp     byte [rel last_was_cr], 0
     je      .enter
     mov     byte [rel last_was_cr], 0
+    jmp     .poll
+
+.history_up:
+    test    rbx, rbx                    ; only replace an empty input line
+    jnz     .poll
+    cmp     byte [rel last_line_valid], 0
+    je      .poll
+    xor     ecx, ecx
+.history_copy:
+    lea     rdx, [rel last_line_buf]
+    mov     al, [rdx + rcx]
+    test    al, al
+    jz      .history_done
+    cmp     rcx, r13
+    jae     .history_done
+    mov     [r12 + rcx], al
+    push    rax
+    push    rcx
+    movzx   edi, byte [r12 + rcx]
+    call    console_putc
+    pop     rcx
+    pop     rax
+    inc     rcx
+    jmp     .history_copy
+.history_done:
+    mov     rbx, rcx
     jmp     .poll
 
 .not_lf_after_cr:
@@ -713,6 +761,17 @@ console_readline:
     mov     byte [rel last_was_cr], 1
 .enter:
     mov     byte [r12 + rbx], 0
+    test    rbx, rbx
+    jz      .history_saved
+    lea     rsi, [r12]
+    lea     rdi, [rel last_line_buf]
+    mov     rcx, rbx
+    cld
+    rep     movsb
+    lea     rdi, [rel last_line_buf]
+    mov     byte [rdi + rbx], 0
+    mov     byte [rel last_line_valid], 1
+.history_saved:
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
@@ -1063,12 +1122,67 @@ reboot_delay_us:
     pop     rbx
     ret
 
-; void check_reboot_key(void) — poll COM1 once; Ctrl-R/BREAK resets the box.
-; Other bytes typed while the model is busy are dropped. Clobbers eax, edx.
+; Poll COM1 and keyboard while inference runs. Ctrl-R/BREAK resets, Ctrl-C or
+; Escape requests a clean stop, and ordinary typed bytes are queued for the REPL.
 check_reboot_key:
     call    serial_try_getc
     cmp     eax, REBOOT_KEY
     je      machine_reboot
+    cmp     eax, 3                      ; Ctrl-C on a serial console
+    je      .cancel
+    cmp     eax, -1
+    je      .poll_keyboard
+    cmp     eax, 0xFF
+    ja      .done
+    mov     edi, eax
+    call    console_pending_push
+    ret
+.poll_keyboard:
+    call    ps2_try_getc
+    cmp     eax, REBOOT_KEY
+    je      machine_reboot
+    cmp     eax, 27                     ; Escape
+    je      .cancel
+    cmp     eax, KEY_UP                 ; do not queue synthetic editor keys
+    je      .done
+    cmp     eax, -1
+    je      .done
+    cmp     eax, 0xFF
+    ja      .done
+    mov     edi, eax
+    call    console_pending_push
+    ret
+.cancel:
+    mov     byte [rel g_cancel_requested], 1
+.done:
+    ret
+
+; Single-producer/single-consumer byte queue for keys pressed during inference.
+console_pending_push:
+    movzx   ecx, byte [rel pending_key_head]
+    mov     eax, ecx
+    inc     eax
+    and     eax, 0xFF
+    cmp     al, [rel pending_key_tail]
+    je      .full
+    lea     rdx, [rel pending_key_buf]
+    mov     [rdx + rcx], dil
+    mov     [rel pending_key_head], al
+.full:
+    ret
+
+console_pending_pop:
+    movzx   ecx, byte [rel pending_key_tail]
+    cmp     cl, [rel pending_key_head]
+    je      .empty
+    lea     rdx, [rel pending_key_buf]
+    movzx   eax, byte [rdx + rcx]
+    inc     ecx
+    and     ecx, 0xFF
+    mov     [rel pending_key_tail], cl
+    ret
+.empty:
+    mov     eax, -1
     ret
 
 ; ============================================================================
@@ -1123,4 +1237,11 @@ utf8_rem:       resd 1
 vga_attr:       resb 1
 vga_wrap_buf:   resb VGA_COLS
 ps2_shift:      resb 1
+ps2_extended:  resb 1
+last_line_valid: resb 1
+pending_key_head: resb 1
+pending_key_tail: resb 1
+alignb 8
+last_line_buf: resb LINE_BUF_SIZE
+pending_key_buf: resb 256
 last_was_cr:    resb 1
