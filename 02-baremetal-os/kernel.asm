@@ -1233,11 +1233,150 @@ close_trunc_turn:
 
 ; Encode rdi into the reusable prompt buffer without advancing model state.
 encode_turn_prompt:
+    ; In chat mode, prepend a short kernel-verified hardware snapshot so Qwen
+    ; can answer questions about this machine. Raw mode stays byte-for-byte raw.
+    cmp     dword [rel opt_raw], 0
+    jne     .encode
+    call    build_hardware_aware_prompt
+    mov     rdi, rax
+.encode:
     mov     rsi, [rel g_ctx + CTX_BUF_PROMPT]
     mov     edx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
     jmp     tok_build_chat_prompt
+
+; Build a temporary user message containing verified facts plus the user's
+; original prompt. This buffer is private to the serialized console inference.
+build_hardware_aware_prompt:
+    push    r12
+    push    r13
+    cld
+    mov     r12, rdi                    ; original user prompt
+    lea     rdi, [rel g_hw_prompt_buf]
+    lea     rsi, [rel hw_prompt_intro]
+    mov     ecx, hw_prompt_intro_end - hw_prompt_intro
+    rep     movsb
+
+    ; CPUID brand string
+    lea     rsi, [rel g_cpu_brand]
+.cpu_lp:
+    lodsb
+    test    al, al
+    jz      .cpu_done
+    mov     [rdi], al
+    inc     rdi
+    jmp     .cpu_lp
+.cpu_done:
+    lea     rsi, [rel hw_prompt_cores]
+    mov     ecx, hw_prompt_cores_end - hw_prompt_cores
+    rep     movsb
+    mov     rsi, [rel g_active_cores]
+    call    append_u64_decimal
+    mov     rdi, rax
+    lea     rsi, [rel hw_prompt_total_cores]
+    mov     ecx, hw_prompt_total_cores_end - hw_prompt_total_cores
+    rep     movsb
+    mov     rsi, [rel g_smp_total_cpus]
+    call    append_u64_decimal
+    mov     rdi, rax
+
+    lea     rsi, [rel hw_prompt_ram]
+    mov     ecx, hw_prompt_ram_end - hw_prompt_ram
+    rep     movsb
+    mov     rsi, [rel g_total_ram_mb]
+    call    append_u64_decimal
+    mov     rdi, rax
+
+    lea     rsi, [rel hw_prompt_tsc]
+    mov     ecx, hw_prompt_tsc_end - hw_prompt_tsc
+    rep     movsb
+    mov     rsi, [rel g_tsc_mhz]
+    call    append_u64_decimal
+    mov     rdi, rax
+
+    lea     rsi, [rel hw_prompt_boot]
+    mov     ecx, hw_prompt_boot_end - hw_prompt_boot
+    rep     movsb
+    cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
+    jne     .boot_multiboot
+    lea     rsi, [rel hw_prompt_uefi]
+    mov     ecx, hw_prompt_uefi_end - hw_prompt_uefi
+    jmp     .boot_copy
+.boot_multiboot:
+    lea     rsi, [rel hw_prompt_multiboot]
+    mov     ecx, hw_prompt_multiboot_end - hw_prompt_multiboot
+.boot_copy:
+    rep     movsb
+
+    lea     rsi, [rel hw_prompt_isa]
+    mov     ecx, hw_prompt_isa_end - hw_prompt_isa
+    rep     movsb
+%if SSE2
+    lea     rsi, [rel hw_prompt_sse2]
+    mov     ecx, hw_prompt_sse2_end - hw_prompt_sse2
+%elif AVX1
+    lea     rsi, [rel hw_prompt_avx1]
+    mov     ecx, hw_prompt_avx1_end - hw_prompt_avx1
+%else
+    lea     rsi, [rel hw_prompt_avx2]
+    mov     ecx, hw_prompt_avx2_end - hw_prompt_avx2
+%endif
+    rep     movsb
+
+    lea     rsi, [rel hw_prompt_storage]
+    mov     ecx, hw_prompt_storage_end - hw_prompt_storage
+    rep     movsb
+
+    ; /ask may pass a longer notes+question buffer; cap the copy to its
+    ; allocated size so this temporary prompt can never overrun its buffer.
+    mov     rsi, r12
+    mov     ecx, 6144
+.user_lp:
+    test    ecx, ecx
+    jz      .terminate
+    mov     al, [rsi]
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    test    al, al
+    jnz     .user_lp
+    jmp     .return
+.terminate:
+    mov     byte [rdi], 0
+.return:
+    lea     rax, [rel g_hw_prompt_buf]
+    pop     r13
+    pop     r12
+    ret
+
+; Append unsigned decimal rsi to the destination rdi; return the new end in rax.
+append_u64_decimal:
+    push    rbx
+    sub     rsp, 32
+    lea     rbx, [rsp + 31]
+    mov     byte [rbx], 0
+    mov     rax, rsi
+    mov     ecx, 10
+.digits:
+    xor     edx, edx
+    div     rcx
+    add     dl, '0'
+    dec     rbx
+    mov     [rbx], dl
+    test    rax, rax
+    jnz     .digits
+    lea     rdx, [rsp + 31]
+    sub     rdx, rbx
+    mov     rsi, rbx
+    mov     rcx, rdx
+    cld
+    rep     movsb
+    mov     rax, rdi
+    add     rsp, 32
+    pop     rbx
+    ret
 
 ; Build a temporary chat prompt from embedded UTF-8 notes and the question.
 build_knowledge_prompt:
@@ -3463,6 +3602,32 @@ cmd_tokens_len   equ $ - cmd_tokens
 msg_token_count: db "Prompt tokens: ", 0
 msg_tokens_usage: db "Usage: /tokens <text>", 10, 0
 cmd_status:     db "/status", 0
+hw_prompt_intro: db "Datos detectados por el kernel; usa estos hechos para responder sobre este equipo y no inventes componentes. CPU="
+hw_prompt_intro_end:
+hw_prompt_cores: db "; nucleos online="
+hw_prompt_cores_end:
+hw_prompt_total_cores: db "/"
+hw_prompt_total_cores_end:
+hw_prompt_ram: db "; RAM utilizable segun el mapa de firmware="
+hw_prompt_ram_end:
+hw_prompt_tsc: db " MiB; TSC de referencia="
+hw_prompt_tsc_end:
+hw_prompt_boot: db " MHz; arranque="
+hw_prompt_boot_end:
+hw_prompt_uefi: db "UEFI"
+hw_prompt_uefi_end:
+hw_prompt_multiboot: db "GRUB/Multiboot"
+hw_prompt_multiboot_end:
+hw_prompt_isa: db "; ISA del kernel="
+hw_prompt_isa_end:
+hw_prompt_sse2: db "SSE2"
+hw_prompt_sse2_end:
+hw_prompt_avx1: db "AVX+SSSE3+SSE4.1"
+hw_prompt_avx1_end:
+hw_prompt_avx2: db "AVX2+FMA+F16C"
+hw_prompt_avx2_end:
+hw_prompt_storage: db "; lectura de archivos de discos/USB no disponible en este build. Pregunta del usuario: "
+hw_prompt_storage_end:
 cmd_hardware:   db "/hardware", 0
 msg_hw_title:   db 10, "============== HARDWARE DEL EQUIPO ==============", 10, 0
 msg_hw_cpu:     db "CPU: ", 0
@@ -3613,3 +3778,4 @@ g_knowledge_start: resq 1
 g_knowledge_end:   resq 1
 g_knowledge_size:  resq 1
 g_knowledge_prompt: resb 6144
+g_hw_prompt_buf:    resb 8192
