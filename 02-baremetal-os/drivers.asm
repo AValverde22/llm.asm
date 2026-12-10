@@ -25,6 +25,8 @@ global vga_putc_utf8
 global console_write
 global console_write_cstr
 global console_putc
+global console_md_begin
+global console_md_end
 global console_readline
 global ps2_try_getc
 extern usb2ps2_poll
@@ -664,6 +666,8 @@ console_putc:
 ; void console_write(const void *buf in rdi, uint64 len in rsi)
 ; Batches VGA CRTC hardware cursor update to once per write (4x fewer KVM exits).
 console_write:
+    cmp     byte [rel md_active], 0
+    jne     md_console_feed
     push    rbx
     push    r12
     push    r13
@@ -684,6 +688,347 @@ console_write:
     call    vga_update_cursor
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; Markdown output is enabled only while assistant tokens are streamed.
+console_md_begin:
+    mov     qword [rel md_line_len], 0
+    mov     byte [rel md_active], 1
+    ret
+
+; dil=1 keeps an unfinished fenced block so /more can continue it.
+console_md_end:
+    push    rbx
+    mov     bl, dil
+    cmp     qword [rel md_line_len], 0
+    je      .finish_fence
+    xor     edx, edx
+    cmp     byte [rel md_in_code], 0
+    je      .flush_partial
+    mov     edx, 1                      ; keep the code gutter on its own line
+.flush_partial:
+    call    md_render_line
+.finish_fence:
+    cmp     byte [rel md_in_code], 0
+    je      .disable
+    test    bl, bl
+    jnz     .disable
+    mov     dil, 0x1F
+    call    vga_set_color
+    lea     rsi, [rel md_fence_close]
+.close_lp:
+    movzx   edi, byte [rsi]
+    test    dil, dil
+    jz      .closed
+    call    md_emit_char
+    inc     rsi
+    jmp     .close_lp
+.closed:
+    mov     dil, 10
+    call    md_emit_char
+    mov     byte [rel md_in_code], 0
+.disable:
+    mov     byte [rel md_active], 0
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    call    vga_update_cursor
+    pop     rbx
+    ret
+
+; Buffer one line at a time so Markdown delimiters may cross token boundaries.
+md_console_feed:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, rsi
+    xor     ebx, ebx
+.feed_lp:
+    cmp     rbx, r13
+    jae     .feed_done
+    movzx   eax, byte [r12 + rbx]
+    inc     rbx
+    cmp     al, 13
+    je      .feed_lp
+    cmp     al, 10
+    je      .line_end
+    cmp     qword [rel md_line_len], 1024
+    jb      .store
+    push    rax
+    xor     edx, edx
+    call    md_render_line
+    pop     rax
+.store:
+    mov     rcx, [rel md_line_len]
+    lea     rdx, [rel md_line_buf]
+    mov     [rdx + rcx], al
+    inc     rcx
+    mov     [rel md_line_len], rcx
+    jmp     .feed_lp
+.line_end:
+    mov     edx, 1
+    call    md_render_line
+    jmp     .feed_lp
+.feed_done:
+    call    vga_update_cursor
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Render a complete line. edx=1 appends newline; edx=0 flushes a partial line.
+md_render_line:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, md_line_buf
+    mov     r13, [rel md_line_len]
+    mov     r14d, edx
+    mov     qword [rel md_line_len], 0
+    test    r13, r13
+    jnz     .check_fence
+    test    r14d, r14d
+    jz      .render_done
+
+.check_fence:
+    ; Opening/closing fenced code block at the start of a line.
+    cmp     r13, 3
+    jb      .not_fence
+    cmp     byte [r12], 0x60
+    jne     .not_fence
+    cmp     byte [r12 + 1], 0x60
+    jne     .not_fence
+    cmp     byte [r12 + 2], 0x60
+    jne     .not_fence
+    cmp     byte [rel md_in_code], 0
+    jne     .fence_close
+    mov     byte [rel md_in_code], 1
+    mov     dil, 0x1F
+    call    vga_set_color
+    lea     rsi, [rel md_fence_open]
+.fence_open_prefix:
+    movzx   edi, byte [rsi]
+    test    dil, dil
+    jz      .fence_open_language
+    call    md_emit_char
+    inc     rsi
+    jmp     .fence_open_prefix
+.fence_open_language:
+    cmp     r13, 3
+    jne     .fence_lang
+    lea     rsi, [rel md_fence_default]
+.fence_default_lp:
+    movzx   edi, byte [rsi]
+    test    dil, dil
+    jz      .fence_suffix
+    call    md_emit_char
+    inc     rsi
+    jmp     .fence_default_lp
+.fence_lang:
+    mov     ebx, 3
+.fence_lang_lp:
+    cmp     rbx, r13
+    jae     .fence_suffix
+    movzx   edi, byte [r12 + rbx]
+    call    md_emit_char
+    inc     rbx
+    jmp     .fence_lang_lp
+.fence_suffix:
+    lea     rsi, [rel md_fence_suffix]
+.fence_suffix_lp:
+    movzx   edi, byte [rsi]
+    test    dil, dil
+    jz      .fence_line_end
+    call    md_emit_char
+    inc     rsi
+    jmp     .fence_suffix_lp
+.fence_line_end:
+    mov     dil, 10
+    call    md_emit_char
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .render_done
+
+.fence_close:
+    mov     byte [rel md_in_code], 0
+    mov     dil, 0x1F
+    call    vga_set_color
+    lea     rsi, [rel md_fence_close]
+.fence_close_lp:
+    movzx   edi, byte [rsi]
+    test    dil, dil
+    jz      .fence_close_nl
+    call    md_emit_char
+    inc     rsi
+    jmp     .fence_close_lp
+.fence_close_nl:
+    mov     dil, 10
+    call    md_emit_char
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .render_done
+
+.not_fence:
+    cmp     byte [rel md_in_code], 0
+    je      .normal_line
+    mov     dil, 0x1F
+    call    vga_set_color
+    mov     dil, '|'
+    call    md_emit_char
+    mov     dil, ' '
+    call    md_emit_char
+    xor     ebx, ebx
+.code_lp:
+    cmp     rbx, r13
+    jae     .code_end
+    movzx   edi, byte [r12 + rbx]
+    call    md_emit_char
+    inc     rbx
+    jmp     .code_lp
+.code_end:
+    test    r14d, r14d
+    jz      .code_reset
+    mov     dil, 10
+    call    md_emit_char
+.code_reset:
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    jmp     .render_done
+
+.normal_line:
+    xor     r15d, r15d                ; first visible byte
+    mov     ebp, VGA_ATTR_WHITE       ; base color
+    ; Strip one to six heading marks and color the heading.
+    xor     ebx, ebx
+.heading_count:
+    cmp     rbx, 6
+    jae     .heading_check
+    cmp     rbx, r13
+    jae     .heading_check
+    cmp     byte [r12 + rbx], '#'
+    jne     .heading_check
+    inc     rbx
+    jmp     .heading_count
+.heading_check:
+    test    rbx, rbx
+    jz      .bullet_check
+    cmp     rbx, r13
+    jae     .bullet_check
+    cmp     byte [r12 + rbx], ' '
+    jne     .bullet_check
+    lea     r15, [rbx + 1]
+    mov     ebp, VGA_ATTR_YELLOW
+    jmp     .normal_render
+.bullet_check:
+    cmp     r13, 2
+    jb      .normal_render
+    cmp     byte [r12 + 1], ' '
+    jne     .normal_render
+    cmp     byte [r12], '-'
+    je      .bullet_found
+    cmp     byte [r12], '*'
+    je      .bullet_found
+    cmp     byte [r12], '+'
+    jne     .normal_render
+.bullet_found:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     dil, '*'
+    call    md_emit_char
+    mov     dil, ' '
+    call    md_emit_char
+    mov     r15d, 2
+
+.normal_render:
+    mov     dil, bpl
+    call    vga_set_color
+    mov     byte [rel md_inline_code], 0
+    mov     byte [rel md_inline_bold], 0
+.normal_lp:
+    cmp     r15, r13
+    jae     .normal_end
+    movzx   eax, byte [r12 + r15]
+    cmp     al, 0x60
+    jne     .bold_check
+    xor     byte [rel md_inline_code], 1
+    mov     dil, VGA_ATTR_CYAN
+    cmp     byte [rel md_inline_code], 0
+    jne     .inline_color
+    mov     dil, bpl
+.inline_color:
+    call    vga_set_color
+    inc     r15
+    jmp     .normal_lp
+.bold_check:
+    cmp     byte [rel md_inline_code], 0
+    jne     .emit_normal_char
+    cmp     al, '*'
+    jne     .underscore_check
+    lea     rdx, [r15 + 1]
+    cmp     rdx, r13
+    jae     .emit_normal_char
+    cmp     byte [r12 + rdx], '*'
+    jne     .emit_normal_char
+    xor     byte [rel md_inline_bold], 1
+    mov     dil, VGA_ATTR_YELLOW
+    cmp     byte [rel md_inline_bold], 0
+    jne     .inline_bold_color
+    mov     dil, bpl
+.inline_bold_color:
+    call    vga_set_color
+    add     r15, 2
+    jmp     .normal_lp
+.underscore_check:
+    cmp     al, '_'
+    jne     .emit_normal_char
+    lea     rdx, [r15 + 1]
+    cmp     rdx, r13
+    jae     .emit_normal_char
+    cmp     byte [r12 + rdx], '_'
+    jne     .emit_normal_char
+    xor     byte [rel md_inline_bold], 1
+    mov     dil, VGA_ATTR_YELLOW
+    cmp     byte [rel md_inline_bold], 0
+    jne     .inline_underscore_color
+    mov     dil, bpl
+.inline_underscore_color:
+    call    vga_set_color
+    add     r15, 2
+    jmp     .normal_lp
+.emit_normal_char:
+    movzx   edi, byte [r12 + r15]
+    call    md_emit_char
+    inc     r15
+    jmp     .normal_lp
+.normal_end:
+    test    r14d, r14d
+    jz      .normal_reset
+    mov     dil, 10
+    call    md_emit_char
+.normal_reset:
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+
+.render_done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+md_emit_char:
+    push    rbx
+    mov     bl, dil
+    mov     al, bl
+    call    serial_putc
+    movzx   edi, bl
+    call    vga_putc_utf8
     pop     rbx
     ret
 
@@ -1917,6 +2262,11 @@ console_pending_pop:
 section .rodata
 
 align 8
+md_fence_open:   db "+-- ", 0
+md_fence_default: db "code", 0
+md_fence_suffix: db " --+", 0
+md_fence_close: db "+-----------+", 0
+
 null_idt_ptr:   dw 0
                 dq 0
 msg_rst_cf9:    db "rst:cf9", 0
@@ -1972,6 +2322,13 @@ utf8_U_umlaut:       db 0xC3, 0x9C, 0
 ; Driver State (.bss)
 ; ============================================================================
 section .bss
+alignb 8
+md_line_len:    resq 1
+md_line_buf:    resb 1024
+md_active:      resb 1
+md_in_code:     resb 1
+md_inline_code: resb 1
+md_inline_bold: resb 1
 alignb 8
 g_tsc_hz:       resq 1
 g_tsc_mhz:      resq 1

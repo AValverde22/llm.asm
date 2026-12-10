@@ -74,6 +74,8 @@ extern tlog_append
 %endif
 extern console_write
 extern console_write_cstr
+extern console_md_begin
+extern console_md_end
 extern console_readline
 extern timer_init
 extern timer_ns
@@ -1435,6 +1437,7 @@ run_inference:
     ; --- DECODE (streaming directly to COM1 UTF-8 + VGA bright white!) ---
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
+    call    console_md_begin
 
     call    timer_ns
     mov     [rel tm_decode_start], rax
@@ -1491,6 +1494,8 @@ run_inference:
 .decode_cancel:
     mov     dword [rsp], 0              ; discard the sampled token that was not printed
 .decode_done:
+    mov     edi, [rsp]                  ; preserve open code fence only for /more
+    call    console_md_end
     call    timer_ns
     mov     [rel tm_decode_end], rax
     mov     edi, 3
