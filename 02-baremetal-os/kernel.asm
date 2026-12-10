@@ -1277,7 +1277,7 @@ build_hardware_aware_prompt:
     lea     rsi, [rel hw_prompt_total_cores]
     mov     ecx, hw_prompt_total_cores_end - hw_prompt_total_cores
     rep     movsb
-    mov     rsi, [rel g_smp_total_cpus]
+    mov     esi, [rel g_smp_total_cpus] ; stored as uint32 in smp.asm
     call    append_u64_decimal
     mov     rdi, rax
 
