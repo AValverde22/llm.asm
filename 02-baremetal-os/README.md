@@ -198,6 +198,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | Physical keyboard | Latin American layout: `ñ`, `¿`, `¡`, dead acute/diaeresis, and `AltGr+Q` for `@` |
 | Keyboard Left/Right | Move the prompt cursor by one character; Home/End move to the beginning/end; Delete removes the character under the cursor; Backspace removes the character before it |
 | Keyboard Up/Down | Browse the last 16 submitted prompts; Down restores the line that was being typed |
+| Keyboard PageUp/PageDown | Scroll back up to 256 console lines; new output returns the view to the live prompt |
 | `/clear`, `/reset` | Clear the current session's conversation history and return its KV blocks to the pool |
 | `/more` | Continue a reply that was cut at `max_tokens` (the cut leaves the assistant turn open; any other input closes it first). Prints a hint when a reply is cut; "nothing to continue" otherwise |
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |

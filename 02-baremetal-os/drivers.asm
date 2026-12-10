@@ -14,6 +14,11 @@ default rel
 
 %include "os_constants.inc"
 
+%define KEY_PAGEUP          0x107
+%define KEY_PAGEDOWN        0x108
+%define SCROLLBACK_LINES    256
+%define SCROLLBACK_MASK     (SCROLLBACK_LINES - 1)
+
 section .text
 
 global serial_init
@@ -153,6 +158,31 @@ vga_set_color:
 vga_update_cursor:
     cmp     byte [rel g_fb_on], 0
     jne     .ret
+    cmp     byte [rel scrollback_saved], 0
+    je      .show_cursor
+    cmp     byte [rel scrollback_cursor_hidden], 0
+    jne     .ret
+    mov     dx, VGA_CRTC_IDX
+    mov     al, 0x0A
+    out     dx, al
+    mov     dx, VGA_CRTC_DATA
+    in      al, dx
+    or      al, 0x20
+    out     dx, al
+    mov     byte [rel scrollback_cursor_hidden], 1
+    ret
+.show_cursor:
+    cmp     byte [rel scrollback_cursor_hidden], 0
+    je      .position_cursor
+    mov     dx, VGA_CRTC_IDX
+    mov     al, 0x0A
+    out     dx, al
+    mov     dx, VGA_CRTC_DATA
+    in      al, dx
+    and     al, 0xDF
+    out     dx, al
+    mov     byte [rel scrollback_cursor_hidden], 0
+.position_cursor:
     mov     eax, [rel vga_row]
     imul    eax, eax, VGA_COLS
     add     eax, [rel vga_col]
@@ -176,6 +206,7 @@ vga_update_cursor:
 
 ; Internal: scroll VGA screen up by 1 line
 vga_scroll:
+    call    scrollback_save_top
     push    rdi
     push    rsi
     push    rcx
@@ -201,6 +232,170 @@ vga_scroll:
     pop     rcx
     pop     rsi
     pop     rdi
+    ret
+
+; Save the row that is about to scroll off the top of the live console.
+scrollback_save_top:
+    push    rax
+    push    rbx
+    push    rcx
+    push    rdi
+    push    rsi
+    mov     eax, [rel scrollback_head]
+    imul    eax, VGA_COLS * 2
+    lea     rdi, [rel scrollback_buf]
+    add     rdi, rax
+    mov     rsi, [rel g_vga_base]
+    mov     ecx, VGA_COLS
+    cld
+    rep     movsw
+    mov     eax, [rel scrollback_head]
+    inc     eax
+    and     eax, SCROLLBACK_MASK
+    mov     [rel scrollback_head], eax
+    mov     eax, [rel scrollback_count]
+    cmp     eax, SCROLLBACK_LINES
+    jae     .saved
+    inc     eax
+    mov     [rel scrollback_count], eax
+.saved:
+    pop     rsi
+    pop     rdi
+    pop     rcx
+    pop     rbx
+    pop     rax
+    ret
+
+; PageUp/PageDown are consumed by the line editor and do not alter its text.
+scrollback_page_up:
+    mov     eax, [rel scrollback_count]
+    test    eax, eax
+    jz      .ret
+    mov     edx, [rel scrollback_view]
+    add     edx, VGA_ROWS - 1
+    cmp     edx, eax
+    jbe     .store
+    mov     edx, eax
+.store:
+    mov     [rel scrollback_view], edx
+    call    scrollback_redraw
+.ret:
+    ret
+
+scrollback_page_down:
+    mov     eax, [rel scrollback_view]
+    test    eax, eax
+    jz      .ret
+    cmp     eax, VGA_ROWS - 1
+    ja      .subtract
+    xor     eax, eax
+    jmp     .store
+.subtract:
+    sub     eax, VGA_ROWS - 1
+.store:
+    mov     [rel scrollback_view], eax
+    call    scrollback_redraw
+.ret:
+    ret
+
+; Display history_count - view rows before the live bottom. Keep a private
+; snapshot of the live screen so paging never destroys the current prompt.
+scrollback_redraw:
+    cmp     dword [rel scrollback_view], 0
+    jne     .draw_history
+    jmp     scrollback_follow_live
+.draw_history:
+    cmp     byte [rel scrollback_saved], 0
+    jne     .have_live_copy
+    push    rcx
+    push    rdi
+    push    rsi
+    mov     rsi, [rel g_vga_base]
+    lea     rdi, [rel scrollback_live_buf]
+    mov     ecx, VGA_COLS * VGA_ROWS
+    cld
+    rep     movsw
+    pop     rsi
+    pop     rdi
+    pop     rcx
+    mov     byte [rel scrollback_saved], 1
+.have_live_copy:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15, [rel g_vga_base]
+    mov     ebx, [rel scrollback_count]
+    mov     r14d, [rel scrollback_head]
+    sub     r14d, ebx
+    and     r14d, SCROLLBACK_MASK  ; oldest saved row
+    mov     r13d, ebx
+    sub     r13d, [rel scrollback_view] ; first row in the combined history
+    xor     r12d, r12d              ; output row
+.row_lp:
+    cmp     r12d, VGA_ROWS
+    jae     .rows_done
+    mov     eax, r13d
+    cmp     eax, ebx
+    jb      .from_ring
+    sub     eax, ebx
+    imul    eax, VGA_COLS * 2
+    lea     rsi, [rel scrollback_live_buf]
+    add     rsi, rax
+    jmp     .copy_row
+.from_ring:
+    add     eax, r14d
+    and     eax, SCROLLBACK_MASK
+    imul    eax, VGA_COLS * 2
+    lea     rsi, [rel scrollback_buf]
+    add     rsi, rax
+.copy_row:
+    mov     eax, r12d
+    imul    eax, VGA_COLS * 2
+    lea     rdi, [r15 + rax]
+    mov     ecx, VGA_COLS
+    cld
+    rep     movsw
+    inc     r12d
+    inc     r13d
+    jmp     .row_lp
+.rows_done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    cmp     byte [rel g_fb_on], 0
+    je      .cursor
+    call    fb_redraw
+.cursor:
+    call    vga_update_cursor
+    ret
+
+; Restore the live prompt/screen when the user reaches the bottom or new output
+; starts arriving. The scrollback ring itself remains intact.
+scrollback_follow_live:
+    mov     dword [rel scrollback_view], 0
+    cmp     byte [rel scrollback_saved], 0
+    je      .cursor
+    push    rcx
+    push    rdi
+    push    rsi
+    lea     rsi, [rel scrollback_live_buf]
+    mov     rdi, [rel g_vga_base]
+    mov     ecx, VGA_COLS * VGA_ROWS
+    cld
+    rep     movsw
+    pop     rsi
+    pop     rdi
+    pop     rcx
+    mov     byte [rel scrollback_saved], 0
+    cmp     byte [rel g_fb_on], 0
+    je      .cursor
+    call    fb_redraw
+.cursor:
+    call    vga_update_cursor
     ret
 
 ; Internal: move the text cursor to column 0 of the next row (scrolling if
@@ -412,6 +607,12 @@ vga_cell_touched:
 ;   - Common Unicode dashes/quotes map to '-', '\'', '"'
 ;   - Other non-ASCII renders as '?' (COM1 serial ALWAYS gets raw UTF-8!)
 vga_putc_utf8:
+    cmp     dword [rel scrollback_view], 0
+    je      .view_live
+    push    rdi
+    call    scrollback_follow_live
+    pop     rdi
+.view_live:
     movzx   eax, dil
     cmp     eax, 0x80
     jb      .ascii_fast
@@ -1095,6 +1296,10 @@ ps2_try_getc:
     je      .key_end
     cmp     al, 0x53                    ; E0 53: Delete make
     je      .key_delete
+    cmp     al, 0x49                    ; E0 49: PageUp make
+    je      .key_pageup
+    cmp     al, 0x51                    ; E0 51: PageDown make
+    je      .key_pagedown
     jmp     .none                      ; ignore other extended keys and releases
 .ext_prefix:
     mov     byte [rel ps2_extended], 1
@@ -1122,6 +1327,12 @@ ps2_try_getc:
     ret
 .key_delete:
     mov     eax, KEY_DELETE
+    ret
+.key_pageup:
+    mov     eax, KEY_PAGEUP
+    ret
+.key_pagedown:
+    mov     eax, KEY_PAGEDOWN
     ret
 .altgr_on:
     mov     byte [rel ps2_altgr], 1
@@ -1261,6 +1472,10 @@ console_readline:
     jmp     .poll
 
 .got_char:
+    cmp     eax, KEY_PAGEUP
+    je      .page_up
+    cmp     eax, KEY_PAGEDOWN
+    je      .page_down
     cmp     eax, KEY_UP
     je      .history_up
     cmp     eax, KEY_DOWN
@@ -1409,6 +1624,12 @@ console_readline:
     cmp     byte [rel last_was_cr], 0
     je      .enter
     mov     byte [rel last_was_cr], 0
+    jmp     .poll
+.page_up:
+    call    scrollback_page_up
+    jmp     .poll
+.page_down:
+    call    scrollback_page_down
     jmp     .poll
 .history_up:
     cmp     dword [rel history_count], 0
@@ -2322,6 +2543,14 @@ utf8_U_umlaut:       db 0xC3, 0x9C, 0
 ; Driver State (.bss)
 ; ============================================================================
 section .bss
+alignb 8
+scrollback_buf:         resw SCROLLBACK_LINES * VGA_COLS
+scrollback_live_buf:    resw VGA_ROWS * VGA_COLS
+scrollback_head:        resd 1
+scrollback_count:       resd 1
+scrollback_view:        resd 1
+scrollback_saved:       resb 1
+scrollback_cursor_hidden: resb 1
 alignb 8
 md_line_len:    resq 1
 md_line_buf:    resb 1024

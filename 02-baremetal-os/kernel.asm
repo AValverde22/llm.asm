@@ -3486,6 +3486,7 @@ msg_repl_help:  db 10
                 db "Teclado: distribucion Latinoamericana; AltGr+Q escribe @", 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
                 db "Teclas: Esc/Ctrl-C cancela; Flecha arriba repite texto", 10
+                db "Pantalla: Re Pag/Av Pag desplazan el historial (hasta 256 lineas)", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
                 db "Equipo: /hardware muestra CPU, RAM y capacidades del kernel", 10
                 db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
