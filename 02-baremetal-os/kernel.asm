@@ -57,6 +57,8 @@ extern g_smp_online_cpus
 
 extern serial_init
 extern usb2ps2_init
+extern storage_init
+extern g_storage_state
 extern serial_putc
 extern vga_clear
 extern fb_init
@@ -176,6 +178,7 @@ kernel_main:
     call    read_cpu_brand
     mov     edi, [rel g_tsc_mhz]        ; calibrated by timer_init
     call    usb2ps2_init                ; USB keyboard (xHCI) through the PS/2 byte path
+    call    storage_init                ; read-only AHCI probe; issues no disk writes
 
     ; 2. Validate Multiboot 1 magic & extract module + cmdline
     cmp     dword [rel g_mb_magic], MB_BOOTLOADER_MAGIC
@@ -454,6 +457,15 @@ kernel_main:
 .enter_repl:
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
+    cmp     dword [rel g_storage_state], 1
+    jne     .storage_unavailable
+    lea     rsi, [rel msg_hw_ahci_ready]
+    jmp     .storage_print
+.storage_unavailable:
+    lea     rsi, [rel msg_hw_storage_state]
+.storage_print:
+    mov     edi, 1
+    call    write_cstr
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
     call    write_cstr
@@ -3079,8 +3091,14 @@ print_hardware:
     call    write_cstr
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
-    mov     edi, 1
+    cmp     dword [rel g_storage_state], 1
+    jne     .hardware_storage_unavailable
+    lea     rsi, [rel msg_hw_ahci_ready]
+    jmp     .hardware_storage_print
+.hardware_storage_unavailable:
     lea     rsi, [rel msg_hw_storage_state]
+.hardware_storage_print:
+    mov     edi, 1
     call    write_cstr
 
     mov     dil, VGA_ATTR_CYAN
@@ -3646,8 +3664,9 @@ msg_hw_sse2:    db "SSE2", 10, 0
 msg_hw_avx1:    db "AVX + SSSE3 + SSE4.1", 10, 0
 msg_hw_avx2:    db "AVX2 + FMA + F16C", 10, 0
 msg_hw_storage: db "Discos y archivos: ", 0
-msg_hw_storage_state: db "controlador de almacenamiento aun no disponible", 10, 0
-msg_hw_footer:  db "USB: el controlador actual admite teclado; almacenamiento pendiente.", 10
+msg_hw_storage_state: db "controlador SATA/AHCI no detectado; acceso a archivos pendiente", 10, 0
+msg_hw_ahci_ready: db "Intel AHCI detectado; lectura de sectores activa (sistema de archivos pendiente)", 10, 0
+msg_hw_footer:  db "USB: teclado; HDD: controlador AHCI y lectura de sectores.", 10
                 db "==================================================", 10, 0
 msg_status:     db 'LLM_STATUS {"version":1,"ready":true,"cores":', 0
 msg_used:       db ',"context_used":', 0
