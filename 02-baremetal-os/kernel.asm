@@ -908,6 +908,15 @@ kernel_main:
     ; only after model_init has succeeded and the guest is accepting commands.
 .chk_status:
     mov     rdi, r12
+    lea     rsi, [rel cmd_hardware]
+    call    str_eq
+    test    eax, eax
+    jz      .check_status_cmd
+    call    print_hardware
+    jmp     .repl_loop
+
+.check_status_cmd:
+    mov     rdi, r12
     lea     rsi, [rel cmd_status]
     call    str_eq
     test    eax, eax
@@ -2817,6 +2826,134 @@ read_cpu_brand:
     ret
 
 ; ============================================================================
+; /hardware — read-only inventory of what the kernel can currently identify
+; ============================================================================
+print_hardware:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_title]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_cpu]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel g_cpu_brand]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_cores]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    mov     edi, 1
+    mov     rsi, [rel g_active_cores]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    mov     esi, [rel g_smp_total_cpus]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_online]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_ram]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    mov     rsi, [rel g_total_ram_mb]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_mib]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_tsc]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    mov     rsi, [rel g_tsc_mhz]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_mhz]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_boot]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
+    jne     .boot_multiboot
+    lea     rsi, [rel msg_hw_uefi]
+    jmp     .boot_print
+.boot_multiboot:
+    lea     rsi, [rel msg_hw_multiboot]
+.boot_print:
+    mov     edi, 1
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_isa]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+%if SSE2
+    lea     rsi, [rel msg_hw_sse2]
+%elif AVX1
+    lea     rsi, [rel msg_hw_avx1]
+%else
+    lea     rsi, [rel msg_hw_avx2]
+%endif
+    mov     edi, 1
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_storage]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREY
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_storage_state]
+    call    write_cstr
+
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_hw_footer]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    ret
+
+; ============================================================================
 ; Multiboot Kernel Cmdline Parser
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
@@ -3211,6 +3348,7 @@ msg_repl_help:  db 10
                 db "Estado: /status /tokens <texto> /clock /turbo /bench", 10
                 db "Teclas: Esc/Ctrl-C cancela; Flecha arriba repite texto", 10
                 db "Visual: /chart N,N,N dibuja barras (ejemplo: /chart 4,7,2)", 10
+                db "Equipo: /hardware muestra CPU, RAM y capacidades del kernel", 10
                 db "Ayuda: /help     Salir: /halt     Reiniciar: /reboot", 10
 %if MAX_CHAT_SESSIONS > 1
                 db "Sesiones: /new /sessions /use N", 10
@@ -3325,6 +3463,26 @@ cmd_tokens_len   equ $ - cmd_tokens
 msg_token_count: db "Prompt tokens: ", 0
 msg_tokens_usage: db "Usage: /tokens <text>", 10, 0
 cmd_status:     db "/status", 0
+cmd_hardware:   db "/hardware", 0
+msg_hw_title:   db 10, "============== HARDWARE DEL EQUIPO ==============", 10, 0
+msg_hw_cpu:     db "CPU: ", 0
+msg_hw_cores:   db "Nucleos: ", 0
+msg_hw_online:  db " online", 10, 0
+msg_hw_ram:     db "RAM utilizable segun mapa de firmware: ", 0
+msg_hw_mib:     db " MiB", 10, 0
+msg_hw_tsc:     db "Reloj de referencia TSC: ", 0
+msg_hw_mhz:     db " MHz (no equivale a frecuencia instantanea)", 10, 0
+msg_hw_boot:    db "Metodo de arranque: ", 0
+msg_hw_uefi:    db "UEFI", 10, 0
+msg_hw_multiboot: db "GRUB/Multiboot", 10, 0
+msg_hw_isa:     db "Instrucciones requeridas por este kernel: ", 0
+msg_hw_sse2:    db "SSE2", 10, 0
+msg_hw_avx1:    db "AVX + SSSE3 + SSE4.1", 10, 0
+msg_hw_avx2:    db "AVX2 + FMA + F16C", 10, 0
+msg_hw_storage: db "Discos y archivos: ", 0
+msg_hw_storage_state: db "controlador de almacenamiento aun no disponible", 10, 0
+msg_hw_footer:  db "USB: el controlador actual admite teclado; almacenamiento pendiente.", 10
+                db "==================================================", 10, 0
 msg_status:     db 'LLM_STATUS {"version":1,"ready":true,"cores":', 0
 msg_used:       db ',"context_used":', 0
 msg_capacity:   db ',"context_capacity":', 0
